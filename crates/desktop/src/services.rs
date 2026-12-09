@@ -364,7 +364,6 @@ impl FinancialDataProvider for DynamicFinanceProvider {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct UpsertLlmProfileInput {
     pub id: Option<String>,
@@ -379,7 +378,6 @@ pub struct UpsertLlmProfileInput {
     pub fast_model: Option<String>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct WatchlistFastNote {
     pub symbol: String,
@@ -651,7 +649,6 @@ impl AppServices {
             .unwrap_or_default()
     }
 
-    #[allow(dead_code)]
     pub async fn load_artifact_detail_with_explanations(
         &self,
         artifact_id: &str,
@@ -781,7 +778,6 @@ impl AppServices {
         self.load_llm_config_for_role(ModelRole::Primary).await
     }
 
-    #[allow(dead_code)]
     pub async fn load_fast_llm_config(&self) -> LlmProviderConfig {
         self.load_llm_config_for_role(ModelRole::Fast).await
     }
@@ -929,7 +925,6 @@ impl AppServices {
         Ok(self.parse_profile_record(record))
     }
 
-    #[allow(dead_code)]
     pub async fn delete_llm_profile(&self, id: &str) -> Result<(), String> {
         if id == "mock-demo" {
             return Err("内置离线演示模式不可删除".to_string());
@@ -943,7 +938,6 @@ impl AppServices {
         dao.delete(id).await.map_err(|e| e.to_string())
     }
 
-    #[allow(dead_code)]
     pub async fn set_primary_llm_model(
         &self,
         profile_id: &str,
@@ -988,7 +982,6 @@ impl AppServices {
         Ok(self.load_llm_config_for_role(ModelRole::Primary).await)
     }
 
-    #[allow(dead_code)]
     pub async fn set_fast_llm_model(
         &self,
         profile_id: &str,
@@ -1070,7 +1063,6 @@ impl AppServices {
         Ok(self.load_llm_config_for_role(ModelRole::Fast).await)
     }
 
-    #[allow(dead_code)]
     pub async fn fetch_models_for_profile(
         &self,
         kind: LlmProviderKind,
@@ -1188,7 +1180,6 @@ impl AppServices {
         test_provider_connection(&cfg, secret.as_ref()).await
     }
 
-    #[allow(dead_code)]
     pub async fn explain_artifact_evidence(
         &self,
         artifact_id: &str,
@@ -1236,7 +1227,6 @@ impl AppServices {
         Ok(record)
     }
 
-    #[allow(dead_code)]
     pub async fn batch_explain_artifact_evidences(
         &self,
         artifact_id: &str,
@@ -1283,7 +1273,6 @@ impl AppServices {
         Ok(saved)
     }
 
-    #[allow(dead_code)]
     pub async fn quick_explain_financial_cell(
         &self,
         symbol: &str,
@@ -1331,7 +1320,6 @@ impl AppServices {
             .map_err(|e| e.to_string())
     }
 
-    #[allow(dead_code)]
     pub async fn load_cached_watchlist_notes(&self) -> HashMap<String, WatchlistFastNote> {
         let rows = FastInsightDao::new(&self.storage)
             .list_fresh_by_kind("watchlist_scan")
@@ -1352,7 +1340,6 @@ impl AppServices {
         out
     }
 
-    #[allow(dead_code)]
     pub async fn run_watchlist_fast_scan(
         &self,
     ) -> Result<(Vec<WatchlistFastNote>, String), String> {
@@ -1510,7 +1497,6 @@ impl AppServices {
         Ok((out_notes, artifact_id))
     }
 
-    #[allow(dead_code)]
     pub async fn export_artifact_markdown(&self, artifact_id: &str) -> Result<PathBuf, String> {
         let (art, evs, exps) = self
             .load_artifact_detail_with_explanations(artifact_id)
@@ -1570,7 +1556,6 @@ impl AppServices {
         Ok(out_path)
     }
 
-    #[allow(dead_code)]
     pub async fn load_recent_sessions(&self, limit: i64) -> Vec<SessionRecord> {
         SessionDao::new(&self.storage)
             .list_recent(limit)
@@ -1578,7 +1563,6 @@ impl AppServices {
             .unwrap_or_default()
     }
 
-    #[allow(dead_code)]
     pub async fn load_session_events(&self, session_id: &str) -> Vec<AgentEventRecord> {
         SessionDao::new(&self.storage)
             .list_events(session_id)
@@ -1586,7 +1570,6 @@ impl AppServices {
             .unwrap_or_default()
     }
 
-    #[allow(dead_code)]
     pub async fn auto_title_session(
         &self,
         session_id: &str,
@@ -1607,7 +1590,6 @@ impl AppServices {
         }
     }
 
-    #[allow(dead_code)]
     pub fn budget_policy(&self) -> BudgetPolicy {
         self.agent_budget
             .lock()
@@ -1615,7 +1597,6 @@ impl AppServices {
             .unwrap_or_default()
     }
 
-    #[allow(dead_code)]
     pub fn update_budget_policy(&self, policy: BudgetPolicy) -> Result<BudgetPolicy, String> {
         let clamped = BudgetPolicy {
             max_turns: policy.max_turns.clamp(4, 48),

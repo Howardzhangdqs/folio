@@ -44,7 +44,13 @@ cargo test --workspace --locked
 cargo run -p folio-desktop --locked
 ```
 
-> 首次启动即可在内置 **Mock Demo** 模式下体验 `NVDA` / `AAPL` / `MSFT` / `AMD` / `TSM` 的原生 K 线图、三大财报、DCF 估值建模与离线研究闭环；如需接入实时数据与真实大模型，可在软件内 **Settings (BYOK)** 分别配置 FMP API Key（通过 HTTP Header `apikey` 认证）与 OpenAI / Anthropic / Gemini / DeepSeek / OpenRouter / Custom OpenAI / Ollama 密钥（密钥仅保存于系统凭据库）。
+> 首次启动即可在内置 **Mock Demo** 模式下体验 `NVDA` / `AAPL` / `MSFT` / `AMD` / `TSM` 的原生 K 线图、三大财报、DCF 估值建模与离线研究闭环；如需接入实时数据与真实大模型，可在软件内 **Settings (BYOK)** 分别配置 FMP API Key（通过 HTTP Header `apikey` 认证）与多组 AI 模型供应方（支持 OpenAI / Anthropic / Gemini / DeepSeek / OpenRouter / Custom OpenAI / Ollama，自由增删 API 端点、拉取 `/models` 或手动挂载多个模型 ID，如同时配置 `deepseek-chat` 与高速 `qwen` 模型，并分别为「主力投研模型」与「轻量高速模型」分配角色；密钥仅保存于系统凭据库）。
+
+## 核心增强能力（近期演进）
+
+- **动态多 API / 多模型与双角色路由**：设置页支持新建/编辑/删除多组 API 配置，一键拉取远端模型清单或自由增删模型；Agent 面板顶部支持快捷切换主力模型，旁路任务自动路由至轻量高速模型（Fast Model）。
+- **可信追溯链自动核验与大模型解释**：报告生成自动与当轮工具证据池对账；产物视图右侧支持点击任意 `EvidenceRef` 查看确定性核验结论、一键跳转到对应原始财报/K线/DCF 视图，并由轻量高速模型生成“事实与解读分离”的中文口径说明，支持批量审计与导出完整 Markdown 报告。
+- **高速并发批处理与历史会话闭环**：支持财报单元格行内「快速解读」、左侧自选股栏一键并发「巡检」异动归因并生成简报产物、对话首轮自动命名与历史研究会话时间线恢复，以及设置页 `BudgetPolicy` 预算熔断热配置。
 
 ## 文档导航
 

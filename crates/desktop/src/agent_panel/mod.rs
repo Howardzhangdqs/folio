@@ -20,9 +20,10 @@ use gpui_kit::{
 };
 
 use folio_agent::{
-    ApprovalDecision, ApprovalRequest, ArtifactSummary, PlanStepStatus, ResearchPlan,
-    ResearchSkill, TokenUsage,
+    AgentEvent, ApprovalDecision, ApprovalRequest, ArtifactSummary, LlmProviderProfile,
+    PlanStepStatus, ResearchPlan, ResearchSkill, TokenUsage,
 };
+use folio_storage::{AgentEventRecord, SessionRecord, SessionStatus};
 
 use crate::theme;
 
@@ -76,6 +77,14 @@ pub enum ChatEntry {
 pub struct AgentPanelViewProps<'a> {
     pub active_symbol: &'a str,
     pub provider_label: &'a str,
+    pub llm_profiles: &'a [LlmProviderProfile],
+    pub active_primary_profile_id: &'a str,
+    pub active_primary_model: &'a str,
+    pub fast_model_label: &'a str,
+    pub show_model_picker: bool,
+    pub show_history_drawer: bool,
+    pub recent_sessions: &'a [SessionRecord],
+    pub active_session_id: Option<&'a str>,
     pub is_running: bool,
     pub selected_skill: Option<&'a str>,
     pub skills: &'a [ResearchSkill],
@@ -98,6 +107,8 @@ pub type OpenArtifactCb = std::rc::Rc<Box<dyn Fn(String, &mut Window, &mut App)>
 pub type ResolveApprovalCb = std::rc::Rc<Box<dyn Fn(String, ApprovalDecision, &mut App)>>;
 pub type ToggleSegmentCb = std::rc::Rc<Box<dyn Fn(usize, usize, &mut App)>>;
 pub type ScrollWheelCb = Box<dyn Fn(&ScrollEvent, &mut Window, &mut App)>;
+pub type SwitchModelCb = std::rc::Rc<Box<dyn Fn(String, String, &mut App)>>;
+pub type SelectSessionCb = std::rc::Rc<Box<dyn Fn(String, &mut App)>>;
 
 pub struct AgentPanelActions {
     pub on_select_skill: SkillSelectCb,
@@ -107,6 +118,11 @@ pub struct AgentPanelActions {
     pub on_toggle_plan: Box<dyn Fn(&mut App)>,
     pub on_toggle_segment: ToggleSegmentCb,
     pub on_clear_chat: Box<dyn Fn(&mut App)>,
+    pub on_toggle_model_picker: Box<dyn Fn(&mut App)>,
+    pub on_switch_primary_model: SwitchModelCb,
+    pub on_open_model_settings: SendPromptCb,
+    pub on_toggle_history: Box<dyn Fn(&mut App)>,
+    pub on_select_history_session: SelectSessionCb,
     pub on_send: SendPromptCb,
     pub on_cancel: Box<dyn Fn(&mut App)>,
     pub on_open_artifact: OpenArtifactCb,
@@ -160,6 +176,11 @@ pub fn render_agent_panel(
         on_toggle_plan,
         on_toggle_segment,
         on_clear_chat,
+        on_toggle_model_picker,
+        on_switch_primary_model,
+        on_open_model_settings,
+        on_toggle_history,
+        on_select_history_session,
         on_send,
         on_cancel,
         on_open_artifact,
@@ -243,43 +264,340 @@ pub fn render_agent_panel(
                     )
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(theme::text_muted())
-                            .truncate()
-                            .child(props.provider_label.to_string()),
+                            .id("agent-model-picker-btn")
+                            .cursor_pointer()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(if props.show_model_picker {
+                                theme::accent_bg()
+                            } else {
+                                theme::bg_root()
+                            })
+                            .border_1()
+                            .border_color(if props.show_model_picker {
+                                theme::border_focus()
+                            } else {
+                                theme::border_subtle()
+                            })
+                            .hover(|s| s.bg(theme::bg_hover()))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .on_click(move |_, _, cx| on_toggle_model_picker(cx))
+                            .tooltip(|window, cx| {
+                                Tooltip::new("快捷切换主力投研模型或打开模型配置").build(window, cx)
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(if props.show_model_picker {
+                                        theme::accent_text()
+                                    } else {
+                                        theme::text_muted()
+                                    })
+                                    .truncate()
+                                    .child(props.provider_label.to_string()),
+                            )
+                            .child(theme::icon_xs(IconName::ChevronDown, theme::text_muted())),
                     ),
             )
             .child(
                 div()
-                    .id("agent-clear-chat")
                     .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .bg(theme::bg_surface())
-                    .border_1()
-                    .border_color(theme::border_subtle())
-                    .hover(|s| s.bg(theme::bg_hover()).border_color(theme::border_strong()))
-                    .active(|s| s.bg(theme::bg_active_tab()))
                     .flex()
                     .items_center()
                     .gap_1()
-                    .on_click(move |_, _, cx| on_clear_chat(cx))
-                    .tooltip(|window, cx| {
-                        Tooltip::new("清空当前对话时间线并释放本会话 Python 沙箱内核，开启新研究")
-                            .build(window, cx)
-                    })
-                    .child(theme::icon_xs(IconName::RefreshCw, theme::text_secondary()))
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(theme::text_secondary())
-                            .child("新对话"),
+                            .id("agent-history-btn")
+                            .whitespace_nowrap()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .bg(if props.show_history_drawer {
+                                theme::accent_bg()
+                            } else {
+                                theme::bg_surface()
+                            })
+                            .border_1()
+                            .border_color(if props.show_history_drawer {
+                                theme::border_focus()
+                            } else {
+                                theme::border_subtle()
+                            })
+                            .hover(|s| s.bg(theme::bg_hover()).border_color(theme::border_strong()))
+                            .active(|s| s.bg(theme::bg_active_tab()))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .on_click(move |_, _, cx| on_toggle_history(cx))
+                            .tooltip(|window, cx| {
+                                Tooltip::new("浏览并恢复历史研究会话时间线").build(window, cx)
+                            })
+                            .child(theme::icon_xs(
+                                IconName::BookOpen,
+                                if props.show_history_drawer {
+                                    theme::accent_text()
+                                } else {
+                                    theme::text_secondary()
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if props.show_history_drawer {
+                                        theme::accent_text()
+                                    } else {
+                                        theme::text_secondary()
+                                    })
+                                    .child("历史"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("agent-clear-chat")
+                            .whitespace_nowrap()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .bg(theme::bg_surface())
+                            .border_1()
+                            .border_color(theme::border_subtle())
+                            .hover(|s| s.bg(theme::bg_hover()).border_color(theme::border_strong()))
+                            .active(|s| s.bg(theme::bg_active_tab()))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .on_click(move |_, _, cx| on_clear_chat(cx))
+                            .tooltip(|window, cx| {
+                                Tooltip::new(
+                                    "清空当前对话时间线并释放本会话 Python 沙箱内核，开启新研究",
+                                )
+                                .build(window, cx)
+                            })
+                            .child(theme::icon_xs(IconName::RefreshCw, theme::text_secondary()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_secondary())
+                                    .child("新对话"),
+                            ),
                     ),
             ),
     );
+
+    if props.show_model_picker {
+        let mut picker = div()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(theme::border_subtle())
+            .bg(theme::bg_elevated())
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_xs()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text_primary())
+                            .child("快捷切换主力模型 (Primary)"),
+                    )
+                    .child(
+                        div()
+                            .id("btn-picker-open-settings")
+                            .cursor_pointer()
+                            .text_color(theme::accent_text())
+                            .hover(|s| s.underline())
+                            .on_click(move |_, window, cx| on_open_model_settings(window, cx))
+                            .child("配置更多 API / Fast 模型"),
+                    ),
+            );
+
+        let mut list = div()
+            .id("model-picker-scroll")
+            .max_h(px(200.0))
+            .overflow_y_scrollbar()
+            .flex()
+            .flex_col()
+            .gap_1();
+
+        let mut row_idx = 0usize;
+        for prof in props.llm_profiles {
+            for model in &prof.models {
+                let is_curr = prof.id == props.active_primary_profile_id
+                    && model == props.active_primary_model;
+                let pid = prof.id.clone();
+                let m = model.clone();
+                let cb = on_switch_primary_model.clone();
+                let idx = row_idx;
+                row_idx += 1;
+                list = list.child(
+                    div()
+                        .id(("quick-model-opt", idx))
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .bg(if is_curr {
+                            theme::accent_bg()
+                        } else {
+                            theme::bg_surface()
+                        })
+                        .border_1()
+                        .border_color(if is_curr {
+                            theme::border_focus()
+                        } else {
+                            theme::border_subtle()
+                        })
+                        .hover(|s| s.bg(theme::bg_hover()))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .text_xs()
+                        .on_click(move |_, _, cx| cb(pid.clone(), m.clone(), cx))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_family(theme::mono_font())
+                                .text_color(theme::text_primary())
+                                .truncate()
+                                .child(model.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(theme::text_muted())
+                                .child(prof.display_name.clone()),
+                        ),
+                );
+            }
+        }
+        picker = picker.child(list).child(
+            div()
+                .text_xs()
+                .text_color(theme::text_muted())
+                .truncate()
+                .child(format!(
+                    "当前高速旁路模型 (Fast): {}",
+                    props.fast_model_label
+                )),
+        );
+        panel = panel.child(picker);
+    }
+
+    if props.show_history_drawer {
+        let mut drawer = div()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(theme::border_subtle())
+            .bg(theme::bg_elevated())
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text_primary())
+                    .child(format!(
+                        "历史研究会话（最近 {} 条）",
+                        props.recent_sessions.len()
+                    )),
+            );
+
+        if props.recent_sessions.is_empty() {
+            drawer = drawer.child(
+                div()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child("暂无历史研究会话记录。"),
+            );
+        } else {
+            let mut list = div()
+                .id("history-sessions-scroll")
+                .max_h(px(220.0))
+                .overflow_y_scrollbar()
+                .flex()
+                .flex_col()
+                .gap_1();
+            for (idx, sess) in props.recent_sessions.iter().enumerate() {
+                let is_curr = props.active_session_id == Some(sess.id.as_str());
+                let sid = sess.id.clone();
+                let cb = on_select_history_session.clone();
+                let status_label = match SessionStatus::parse(&sess.status) {
+                    SessionStatus::Completed => "已完成",
+                    SessionStatus::Running => "运行中",
+                    SessionStatus::Failed => "失败",
+                    SessionStatus::Cancelled => "已取消",
+                    SessionStatus::Interrupted => "已中断",
+                    SessionStatus::Idle => "空闲",
+                };
+                list = list.child(
+                    div()
+                        .id(("hist-sess-row", idx))
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .bg(if is_curr {
+                            theme::accent_bg()
+                        } else {
+                            theme::bg_surface()
+                        })
+                        .border_1()
+                        .border_color(if is_curr {
+                            theme::border_focus()
+                        } else {
+                            theme::border_subtle()
+                        })
+                        .hover(|s| s.bg(theme::bg_hover()))
+                        .on_click(move |_, _, cx| cb(sid.clone(), cx))
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text_primary())
+                                .truncate()
+                                .child(sess.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .child(format!(
+                                    "{} · {} · {} tok",
+                                    sess.symbol.as_deref().unwrap_or("-"),
+                                    status_label,
+                                    sess.tokens_used
+                                ))
+                                .child(sess.updated_at.chars().take(16).collect::<String>()),
+                        ),
+                );
+            }
+            drawer = drawer.child(list);
+        }
+        panel = panel.child(drawer);
+    }
 
     // 2. Skill 方法论切换栏（空闲时展开，对话中/推演时自动收起为单行模式条）
     let active_skill_label = props
@@ -1906,9 +2224,136 @@ fn render_empty_starter_cards(
     box_el
 }
 
+/// 从持久化 `agent_events` 重放并还原历史研究会话时间线。
+pub fn replay_session_events_to_entries(
+    session: &SessionRecord,
+    events: &[AgentEventRecord],
+) -> Vec<ChatEntry> {
+    let mut entries = vec![ChatEntry::User {
+        text: session.title.clone(),
+    }];
+    let mut turn = AssistantTurnState {
+        turn_id: 1,
+        is_running: false,
+        segments: Vec::new(),
+        artifacts: Vec::new(),
+        error: session.error_message.clone(),
+        cancelled: SessionStatus::parse(&session.status) == SessionStatus::Cancelled,
+    };
+    let mut next_seg_id: usize = 1;
+
+    for row in events {
+        let Ok(evt) = serde_json::from_str::<AgentEvent>(&row.payload_json) else {
+            continue;
+        };
+        match evt {
+            AgentEvent::ReasoningDelta(delta) => {
+                if let Some(TimelineSegment::Thinking { text, .. }) = turn.segments.last_mut() {
+                    text.push_str(&delta);
+                } else {
+                    let id = next_seg_id;
+                    next_seg_id += 1;
+                    turn.segments.push(TimelineSegment::Thinking {
+                        id,
+                        text: delta,
+                        collapsed: true,
+                        finished: true,
+                    });
+                }
+            }
+            AgentEvent::TextDelta(delta) => {
+                if let Some(TimelineSegment::Text { text, .. }) = turn.segments.last_mut() {
+                    text.push_str(&delta);
+                } else {
+                    let id = next_seg_id;
+                    next_seg_id += 1;
+                    turn.segments.push(TimelineSegment::Text {
+                        id,
+                        text: delta,
+                        streaming: false,
+                    });
+                }
+            }
+            AgentEvent::ToolCallStarted(tc) => {
+                let item = ToolCardItem {
+                    call_id: tc.call_id,
+                    tool_name: tc.tool_name,
+                    args_preview: tc.redacted_args.to_string(),
+                    status_text: "执行中".to_string(),
+                    succeeded: None,
+                    duration_ms: None,
+                };
+                if let Some(TimelineSegment::ToolGroup { calls, .. }) = turn.segments.last_mut() {
+                    calls.push(item);
+                } else {
+                    let id = next_seg_id;
+                    next_seg_id += 1;
+                    turn.segments.push(TimelineSegment::ToolGroup {
+                        id,
+                        calls: vec![item],
+                        expanded: false,
+                    });
+                }
+            }
+            AgentEvent::ToolCallCompleted(tr) => {
+                for seg in &mut turn.segments {
+                    if let TimelineSegment::ToolGroup { calls, .. } = seg
+                        && let Some(call) = calls.iter_mut().find(|c| c.call_id == tr.call_id)
+                    {
+                        call.succeeded = Some(tr.succeeded);
+                        call.duration_ms = Some(tr.duration_ms);
+                        call.status_text = tr.summary.clone();
+                    }
+                }
+            }
+            AgentEvent::ArtifactCreated(art) => {
+                if !turn.artifacts.iter().any(|a| a.id == art.id) {
+                    turn.artifacts.push(art);
+                }
+            }
+            AgentEvent::RunCompleted { final_text, .. } => {
+                let has_text = turn.segments.iter().any(
+                    |s| matches!(s, TimelineSegment::Text { text, .. } if !text.trim().is_empty()),
+                );
+                if !has_text && !final_text.trim().is_empty() {
+                    let id = next_seg_id;
+                    next_seg_id += 1;
+                    turn.segments.push(TimelineSegment::Text {
+                        id,
+                        text: final_text,
+                        streaming: false,
+                    });
+                }
+                turn.error = None;
+            }
+            AgentEvent::RunFailed { error, .. } => {
+                turn.error = Some(error);
+            }
+            AgentEvent::Cancelled { .. } => {
+                turn.cancelled = true;
+            }
+            _ => {}
+        }
+    }
+
+    if !turn.segments.is_empty()
+        || !turn.artifacts.is_empty()
+        || turn.error.is_some()
+        || turn.cancelled
+    {
+        entries.push(ChatEntry::AssistantTurn(turn));
+    }
+    entries
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{skill_display_name, skill_tooltip_text};
+    use super::{
+        ChatEntry, TimelineSegment, replay_session_events_to_entries, skill_display_name,
+        skill_tooltip_text,
+    };
+    use folio_agent::{AgentEvent, ArtifactSummary, ToolCallEvent, ToolResultEvent};
+    use folio_storage::{AgentEventRecord, SessionRecord};
 
     #[test]
     fn all_workspace_skills_have_localized_names_and_tooltips() {
@@ -1933,5 +2378,113 @@ mod tests {
             }
         }
         assert!(count >= 7, "expected at least 7 skills, got {count}");
+    }
+
+    #[test]
+    fn replay_session_events_restores_timeline_cleanly() {
+        let session = SessionRecord {
+            id: "sess-replay-1".to_string(),
+            workspace_id: None,
+            title: "NVDA 估值复盘".to_string(),
+            symbol: Some("NVDA".to_string()),
+            skill_name: Some("dcf-valuation".to_string()),
+            provider_id: Some("mock-demo".to_string()),
+            status: "completed".to_string(),
+            token_budget: 400_000,
+            tool_call_budget: 32,
+            tokens_used: 1200,
+            tool_calls_used: 1,
+            error_message: None,
+            created_at: "2026-12-09T00:00:00Z".to_string(),
+            updated_at: "2026-12-09T00:01:00Z".to_string(),
+        };
+        let events = vec![
+            AgentEventRecord {
+                id: 1,
+                session_id: "sess-replay-1".to_string(),
+                seq: 1,
+                event_type: "reasoning_delta".to_string(),
+                payload_json: serde_json::to_string(&AgentEvent::ReasoningDelta(
+                    "核对最新报价".to_string(),
+                ))
+                .unwrap(),
+                created_at: String::new(),
+            },
+            AgentEventRecord {
+                id: 2,
+                session_id: "sess-replay-1".to_string(),
+                seq: 2,
+                event_type: "tool_call_started".to_string(),
+                payload_json: serde_json::to_string(&AgentEvent::ToolCallStarted(ToolCallEvent {
+                    call_id: "c1".to_string(),
+                    tool_name: "get_quote".to_string(),
+                    redacted_args: serde_json::json!({ "symbol": "NVDA" }),
+                    started_at: chrono::Utc::now(),
+                }))
+                .unwrap(),
+                created_at: String::new(),
+            },
+            AgentEventRecord {
+                id: 3,
+                session_id: "sess-replay-1".to_string(),
+                seq: 3,
+                event_type: "tool_call_completed".to_string(),
+                payload_json: serde_json::to_string(&AgentEvent::ToolCallCompleted(
+                    ToolResultEvent {
+                        call_id: "c1".to_string(),
+                        tool_name: "get_quote".to_string(),
+                        succeeded: true,
+                        summary: "NVDA $140.50".to_string(),
+                        artifact_ids: vec![],
+                        evidence: vec![],
+                        duration_ms: 15,
+                    },
+                ))
+                .unwrap(),
+                created_at: String::new(),
+            },
+            AgentEventRecord {
+                id: 4,
+                session_id: "sess-replay-1".to_string(),
+                seq: 4,
+                event_type: "artifact_created".to_string(),
+                payload_json: serde_json::to_string(&AgentEvent::ArtifactCreated(
+                    ArtifactSummary {
+                        id: "art-1".to_string(),
+                        symbol: Some("NVDA".to_string()),
+                        kind: "research_report".to_string(),
+                        title: "NVDA Memo".to_string(),
+                        evidence_count: 3,
+                    },
+                ))
+                .unwrap(),
+                created_at: String::new(),
+            },
+            AgentEventRecord {
+                id: 5,
+                session_id: "sess-replay-1".to_string(),
+                seq: 5,
+                event_type: "run_completed".to_string(),
+                payload_json: serde_json::to_string(&AgentEvent::RunCompleted {
+                    session_id: "sess-replay-1".to_string(),
+                    final_text: "结论：估值处于合理区间。".to_string(),
+                })
+                .unwrap(),
+                created_at: String::new(),
+            },
+        ];
+
+        let entries = replay_session_events_to_entries(&session, &events);
+        assert_eq!(entries.len(), 2);
+        match &entries[1] {
+            ChatEntry::AssistantTurn(turn) => {
+                assert_eq!(turn.artifacts.len(), 1);
+                assert!(turn.segments.iter().any(
+                    |s| matches!(s, TimelineSegment::Text { text, .. } if text.contains("结论"))
+                ));
+                assert!(turn.segments.iter().any(|s| matches!(s, TimelineSegment::ToolGroup { calls, .. } if calls[0].succeeded == Some(true))));
+            }
+            other => panic!("expected AssistantTurn, got {other:?}"),
+        }
     }
 }

@@ -64,14 +64,14 @@ use folio_finance::{
     default_dcf_input_from_fundamentals, localized_display_name, synthesize_intraday_from_daily,
 };
 use folio_sandbox::{KernelStateSnapshot, RuntimeStatus, SandboxConfig};
-use folio_storage::{ArtifactRecord, MarketCacheStats, WatchlistItemRecord};
+use folio_storage::{ArtifactRecord, MarketCacheStats, SessionRecord, WatchlistItemRecord};
 
 use crate::agent_panel::{
     AgentPanelActions, AgentPanelViewProps, AssistantTurnState, ChatAutoScroll, ChatEntry,
-    TimelineSegment, ToolCardItem, render_agent_panel,
+    TimelineSegment, ToolCardItem, render_agent_panel, replay_session_events_to_entries,
 };
 use crate::charts::candlestick::ChartPeriod;
-use crate::services::{AppServices, UpsertLlmProfileInput};
+use crate::services::{AppServices, UpsertLlmProfileInput, WatchlistFastNote};
 use crate::settings::SettingsCategory;
 use crate::theme;
 use dock_renderer::FolioDockRenderer;
@@ -161,14 +161,20 @@ pub struct FolioWorkspace {
     pub(crate) dcf_result: Option<DcfResult>,
     pub(crate) peers: Vec<PeerComparisonRow>,
 
-    // Artifacts
+    // Artifacts & Watchlist fast insights
     recent_artifacts: Vec<ArtifactRecord>,
+    watchlist_notes: HashMap<String, WatchlistFastNote>,
+    watchlist_scanning: bool,
 
     // Watchlist add input
     watchlist_add_input: Entity<InputState>,
 
     // Agent Panel
     active_conversation_id: String,
+    active_session_id: Option<String>,
+    recent_sessions: Vec<SessionRecord>,
+    show_model_picker: bool,
+    show_history_drawer: bool,
     pub(crate) skills: Vec<ResearchSkill>,
     selected_skill: Option<String>,
     include_active_context: bool,
@@ -382,8 +388,14 @@ impl FolioWorkspace {
             dcf_result: None,
             peers: Vec::new(),
             recent_artifacts: Vec::new(),
+            watchlist_notes: HashMap::new(),
+            watchlist_scanning: false,
             watchlist_add_input,
             active_conversation_id,
+            active_session_id: None,
+            recent_sessions: Vec::new(),
+            show_model_picker: false,
+            show_history_drawer: false,
             skills,
             selected_skill: Some("investment-memo".to_string()),
             include_active_context: true,
@@ -443,6 +455,8 @@ impl FolioWorkspace {
         let active_sym = self.active_symbol.clone();
         self.load_symbol_data(active_sym, cx);
         self.load_recent_artifacts(cx);
+        self.load_recent_sessions(cx);
+        self.load_cached_watchlist_notes(cx);
         self.load_llm_config(window, cx);
         self.refresh_market_cache_stats(cx);
     }
@@ -1319,6 +1333,9 @@ impl FolioWorkspace {
         self.services
             .clear_conversation_outputs(&self.active_conversation_id);
         self.active_conversation_id = format!("conv-{}", Uuid::new_v4().simple());
+        self.active_session_id = None;
+        self.show_history_drawer = false;
+        self.show_model_picker = false;
         self.kernel_snapshot = self.services.kernel_snapshot(&self.active_conversation_id);
         self.show_kernel_popover = false;
         self.agent_entries.clear();
@@ -1436,6 +1453,9 @@ impl FolioWorkspace {
         let (evt_tx, mut evt_rx) = mpsc::unbounded_channel::<AgentEvent>();
         let (done_tx, done_rx) = oneshot::channel();
 
+        let is_first_turn = history_messages.is_empty();
+        let prompt_for_title = trimmed.clone();
+        let sym_for_title = active_sym.clone();
         let budget = self.agent_budget.clone();
         self.services.runtime.spawn(async move {
             let res = services
@@ -1470,22 +1490,36 @@ impl FolioWorkspace {
                         turn.is_running = false;
                         Self::finalize_turn_segments(turn);
                     }
-                    if let Err(err) = outcome_res {
-                        if let Some(plan) = &mut ws.agent_plan {
-                            for step in &mut plan.steps {
-                                if matches!(step.status, PlanStepStatus::InProgress) {
-                                    step.status = PlanStepStatus::Failed;
-                                }
+                    match outcome_res {
+                        Ok(outcome) => {
+                            ws.active_session_id = Some(outcome.session_id.clone());
+                            if is_first_turn {
+                                ws.spawn_auto_title_session(
+                                    outcome.session_id,
+                                    prompt_for_title,
+                                    sym_for_title,
+                                    cx,
+                                );
                             }
                         }
-                        if let Some(turn) = ws.active_assistant_turn_mut()
-                            && turn.error.is_none()
-                            && !turn.cancelled
-                        {
-                            turn.error = Some(err.to_string());
+                        Err(err) => {
+                            if let Some(plan) = &mut ws.agent_plan {
+                                for step in &mut plan.steps {
+                                    if matches!(step.status, PlanStepStatus::InProgress) {
+                                        step.status = PlanStepStatus::Failed;
+                                    }
+                                }
+                            }
+                            if let Some(turn) = ws.active_assistant_turn_mut()
+                                && turn.error.is_none()
+                                && !turn.cancelled
+                            {
+                                turn.error = Some(err.to_string());
+                            }
                         }
                     }
                     ws.load_recent_artifacts(cx);
+                    ws.load_recent_sessions(cx);
                     ws.kernel_snapshot = ws.services.kernel_snapshot(&ws.active_conversation_id);
                     ws.pin_agent_scroll_if_following();
                     cx.notify();
@@ -1494,6 +1528,152 @@ impl FolioWorkspace {
         })
         .detach();
         cx.notify();
+    }
+
+    fn spawn_auto_title_session(
+        &self,
+        session_id: String,
+        prompt: String,
+        symbol: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let services = Arc::clone(&self.services);
+        let (tx, rx) = oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let title = services
+                .auto_title_session(&session_id, &prompt, symbol.as_deref())
+                .await;
+            let _ = tx.send(title);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Some(_)) = rx.await {
+                let _ = this.update(cx, |ws, cx| {
+                    ws.load_recent_sessions(cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn load_recent_sessions(&self, cx: &mut Context<Self>) {
+        let services = Arc::clone(&self.services);
+        let (tx, rx) = oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let list = services.load_recent_sessions(20).await;
+            let _ = tx.send(list);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(list) = rx.await {
+                let _ = this.update(cx, |ws, cx| {
+                    ws.recent_sessions = list;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn restore_history_session(&mut self, session_id: String, cx: &mut Context<Self>) {
+        if self.agent_running {
+            return;
+        }
+        let Some(session) = self
+            .recent_sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .cloned()
+        else {
+            return;
+        };
+        let services = Arc::clone(&self.services);
+        let sid = session_id.clone();
+        let (tx, rx) = oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let events = services.load_session_events(&sid).await;
+            let _ = tx.send(events);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(events) = rx.await {
+                let _ = this.update(cx, |ws, cx| {
+                    ws.agent_entries = replay_session_events_to_entries(&session, &events);
+                    ws.active_session_id = Some(session.id.clone());
+                    ws.show_history_drawer = false;
+                    ws.agent_skills_expanded = false;
+                    ws.agent_plan = None;
+                    ws.agent_usage = TokenUsage {
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        total_tokens: session.tokens_used.max(0) as u64,
+                        tool_calls_used: session.tool_calls_used.max(0) as u32,
+                    };
+                    if let Some(sym) = session.symbol.clone() {
+                        ws.switch_active_symbol(sym, cx);
+                    }
+                    ws.force_scroll_agent_to_bottom();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn load_cached_watchlist_notes(&self, cx: &mut Context<Self>) {
+        let services = Arc::clone(&self.services);
+        let (tx, rx) = oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let notes = services.load_cached_watchlist_notes().await;
+            let _ = tx.send(notes);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(notes) = rx.await {
+                let _ = this.update(cx, |ws, cx| {
+                    ws.watchlist_notes = notes;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn run_watchlist_fast_scan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.watchlist_scanning {
+            return;
+        }
+        self.watchlist_scanning = true;
+        cx.notify();
+
+        let services = Arc::clone(&self.services);
+        let win_handle = window.window_handle();
+        let (tx, rx) = oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let res = services.run_watchlist_fast_scan().await;
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = win_handle.update(cx, |_, window, cx| {
+                    let _ = this.update(cx, |ws, cx| {
+                        ws.watchlist_scanning = false;
+                        match res {
+                            Ok((notes, artifact_id)) => {
+                                for n in notes {
+                                    ws.watchlist_notes.insert(n.symbol.clone(), n);
+                                }
+                                ws.load_recent_artifacts(cx);
+                                ws.open_artifact(artifact_id, window, cx);
+                            }
+                            Err(err) => {
+                                ws.agent_entries.push(ChatEntry::System {
+                                    text: format!("自选股快速巡检失败: {err}"),
+                                });
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            }
+        })
+        .detach();
     }
 
     fn alloc_seg_id(&mut self) -> usize {
@@ -1533,6 +1713,9 @@ impl FolioWorkspace {
 
     fn apply_agent_event(&mut self, evt: AgentEvent, cx: &mut Context<Self>) {
         match evt {
+            AgentEvent::RunStarted { session_id, .. } => {
+                self.active_session_id = Some(session_id);
+            }
             AgentEvent::PlanUpdated(plan) => {
                 self.agent_plan = Some(plan);
             }
@@ -1710,7 +1893,6 @@ impl FolioWorkspace {
                     turn.cancelled = true;
                 }
             }
-            _ => {}
         }
         self.pin_agent_scroll_if_following();
         cx.notify();
@@ -2743,6 +2925,21 @@ impl Render for FolioWorkspace {
             .as_ref()
             .map(|c| format!("{} · {}", c.display_name, c.model))
             .unwrap_or_else(|| "离线演示模型 (未配置 Key)".to_string());
+        let active_primary_profile_id = self
+            .active_llm_cfg
+            .as_ref()
+            .map(|c| c.id.as_str())
+            .unwrap_or("mock-demo");
+        let active_primary_model = self
+            .active_llm_cfg
+            .as_ref()
+            .map(|c| c.model.as_str())
+            .unwrap_or("folio-mock-analyst-v1");
+        let fast_model_label = self
+            .fast_llm_cfg
+            .as_ref()
+            .map(|c| format!("{} · {}", c.display_name, c.model))
+            .unwrap_or_else(|| provider_label.clone());
 
         let e_skill = entity.clone();
         let e_toggle_skills = entity.clone();
@@ -2751,6 +2948,11 @@ impl Render for FolioWorkspace {
         let e_plan = entity.clone();
         let e_seg = entity.clone();
         let e_clear = entity.clone();
+        let e_picker = entity.clone();
+        let e_switch_model = entity.clone();
+        let e_open_model_set = entity.clone();
+        let e_history = entity.clone();
+        let e_sel_hist = entity.clone();
         let e_send = entity.clone();
         let e_cancel = entity.clone();
         let e_art = entity.clone();
@@ -2762,6 +2964,14 @@ impl Render for FolioWorkspace {
             AgentPanelViewProps {
                 active_symbol: &self.active_symbol,
                 provider_label: &provider_label,
+                llm_profiles: &self.llm_profiles,
+                active_primary_profile_id,
+                active_primary_model,
+                fast_model_label: &fast_model_label,
+                show_model_picker: self.show_model_picker,
+                show_history_drawer: self.show_history_drawer,
+                recent_sessions: &self.recent_sessions,
+                active_session_id: self.active_session_id.as_deref(),
                 is_running: self.agent_running,
                 selected_skill: self.selected_skill.as_deref(),
                 skills: &self.skills,
@@ -2843,6 +3053,42 @@ impl Render for FolioWorkspace {
                         ws.clear_agent_chat(cx);
                     });
                 }),
+                on_toggle_model_picker: Box::new(move |cx| {
+                    e_picker.update(cx, |ws, cx| {
+                        ws.show_model_picker = !ws.show_model_picker;
+                        if ws.show_model_picker {
+                            ws.show_history_drawer = false;
+                        }
+                        cx.notify();
+                    });
+                }),
+                on_switch_primary_model: std::rc::Rc::new(Box::new(move |pid, model, cx| {
+                    e_switch_model.update(cx, |ws, cx| {
+                        ws.show_model_picker = false;
+                        ws.assign_profile_model_role(pid, model, ModelRole::Primary, cx);
+                    });
+                })),
+                on_open_model_settings: Box::new(move |window, cx| {
+                    e_open_model_set.update(cx, |ws, cx| {
+                        ws.show_model_picker = false;
+                        ws.open_settings(Some(SettingsCategory::AiProviders), window, cx);
+                    });
+                }),
+                on_toggle_history: Box::new(move |cx| {
+                    e_history.update(cx, |ws, cx| {
+                        ws.show_history_drawer = !ws.show_history_drawer;
+                        if ws.show_history_drawer {
+                            ws.show_model_picker = false;
+                            ws.load_recent_sessions(cx);
+                        }
+                        cx.notify();
+                    });
+                }),
+                on_select_history_session: std::rc::Rc::new(Box::new(move |sid, cx| {
+                    e_sel_hist.update(cx, |ws, cx| {
+                        ws.restore_history_session(sid, cx);
+                    });
+                })),
                 on_send: Box::new(move |window, cx| {
                     e_send.update(cx, |ws, cx| ws.send_agent_prompt(window, cx));
                 }),
@@ -3762,7 +4008,45 @@ impl FolioWorkspace {
                                     e_add.update(cx, |ws, cx| ws.add_watchlist_symbol(window, cx));
                                 })
                                 .child(theme::icon_xs(IconName::Plus, theme::text_primary())),
-                        ),
+                        )
+                        .child({
+                            let e_scan = entity.clone();
+                            div()
+                                .id("btn-wl-fast-scan")
+                                .h(px(28.0))
+                                .px_2()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .bg(theme::button_surface())
+                                .border_1()
+                                .border_color(theme::border_strong())
+                                .hover(|s| s.bg(theme::button_surface_hover()))
+                                .active(|s| s.bg(theme::button_surface_active()))
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .text_xs()
+                                .text_color(theme::text_primary())
+                                .on_click(move |_, window, cx| {
+                                    e_scan.update(cx, |ws, cx| {
+                                        ws.run_watchlist_fast_scan(window, cx);
+                                    });
+                                })
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("用高速轻量模型并发扫描自选股行情与新闻，生成一句话归因简报")
+                                        .build(window, cx)
+                                })
+                                .child(if self.watchlist_scanning {
+                                    Spinner::new()
+                                        .with_size(Size::XSmall)
+                                        .color(theme::accent_text())
+                                        .into_any_element()
+                                } else {
+                                    theme::icon_xs(IconName::Activity, theme::accent_text())
+                                        .into_any_element()
+                                })
+                                .child("巡检")
+                        }),
                 )
                 .child(
                     div()
@@ -3993,6 +4277,7 @@ impl FolioWorkspace {
                     let chg_prefix = if is_up { "▲" } else { "▼" };
                     let sym = item.symbol.clone();
                     let sym_del = item.symbol.clone();
+                    let note_opt = self.watchlist_notes.get(&item.symbol).cloned();
                     let e = entity.clone();
                     let e_del = entity.clone();
 
@@ -4026,101 +4311,136 @@ impl FolioWorkspace {
                                 e.update(cx, |ws, cx| ws.select_symbol(sym.clone(), window, cx));
                             })
                             .flex()
-                            .items_center()
+                            .flex_col()
                             .gap_1()
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
                                     .flex()
-                                    .flex_col()
+                                    .items_center()
+                                    .gap_1()
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .font_weight(if is_active {
-                                                FontWeight::SEMIBOLD
-                                            } else {
-                                                FontWeight::MEDIUM
-                                            })
-                                            .text_color(theme::text_primary())
-                                            .truncate()
-                                            .child(item.symbol.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
+                                            .flex_1()
                                             .min_w_0()
+                                            .overflow_hidden()
+                                            .flex()
+                                            .flex_col()
                                             .child(
                                                 div()
-                                                    .flex_shrink_0()
-                                                    .px_1()
-                                                    .py(px(1.0))
-                                                    .rounded_sm()
-                                                    .bg(theme::bg_elevated())
-                                                    .font_family(theme::mono_font())
                                                     .text_xs()
-                                                    .text_color(theme::text_muted())
-                                                    .child(row_tag),
+                                                    .font_weight(if is_active {
+                                                        FontWeight::SEMIBOLD
+                                                    } else {
+                                                        FontWeight::MEDIUM
+                                                    })
+                                                    .text_color(theme::text_primary())
+                                                    .truncate()
+                                                    .child(item.symbol.clone()),
                                             )
                                             .child(
                                                 div()
-                                                    .flex_1()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
                                                     .min_w_0()
-                                                    .text_xs()
-                                                    .text_color(theme::text_muted())
-                                                    .truncate()
-                                                    .child(display_label),
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .px_1()
+                                                            .py(px(1.0))
+                                                            .rounded_sm()
+                                                            .bg(theme::bg_elevated())
+                                                            .font_family(theme::mono_font())
+                                                            .text_xs()
+                                                            .text_color(theme::text_muted())
+                                                            .child(row_tag),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .text_xs()
+                                                            .text_color(theme::text_muted())
+                                                            .truncate()
+                                                            .child(display_label),
+                                                    ),
                                             ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(68.0))
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .font_family(theme::mono_font())
+                                            .text_right()
+                                            .text_color(theme::text_primary())
+                                            .child(price_str),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(66.0))
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .font_family(theme::mono_font())
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_right()
+                                            .text_color(if is_up {
+                                                theme::market_gain_color(row_region)
+                                            } else {
+                                                theme::market_loss_color(row_region)
+                                            })
+                                            .child(format!("{chg_prefix}{chg_pct:+.2}%")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("wl-del", idx))
+                                            .w(px(18.0))
+                                            .flex_shrink_0()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .hover(|s| s.bg(theme::loss_bg()))
+                                            .on_click(move |_, _, cx| {
+                                                cx.stop_propagation();
+                                                e_del.update(cx, |ws, cx| {
+                                                    ws.remove_watchlist_symbol(sym_del.clone(), cx);
+                                                });
+                                            })
+                                            .child(theme::icon_xs(
+                                                IconName::X,
+                                                theme::text_muted(),
+                                            )),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .w(px(68.0))
-                                    .flex_shrink_0()
-                                    .text_xs()
-                                    .font_family(theme::mono_font())
-                                    .text_right()
-                                    .text_color(theme::text_primary())
-                                    .child(price_str),
-                            )
-                            .child(
-                                div()
-                                    .w(px(66.0))
-                                    .flex_shrink_0()
-                                    .text_xs()
-                                    .font_family(theme::mono_font())
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_right()
-                                    .text_color(if is_up {
-                                        theme::market_gain_color(row_region)
-                                    } else {
-                                        theme::market_loss_color(row_region)
-                                    })
-                                    .child(format!("{chg_prefix}{chg_pct:+.2}%")),
-                            )
-                            .child(
-                                div()
-                                    .id(("wl-del", idx))
-                                    .w(px(18.0))
-                                    .flex_shrink_0()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .hover(|s| s.bg(theme::loss_bg()))
-                                    .on_click(move |_, _, cx| {
-                                        cx.stop_propagation();
-                                        e_del.update(cx, |ws, cx| {
-                                            ws.remove_watchlist_symbol(sym_del.clone(), cx);
-                                        });
-                                    })
-                                    .child(theme::icon_xs(IconName::X, theme::text_muted())),
-                            ),
+                            .when_some(note_opt, |el, note| {
+                                let badge_color = match note.sentiment.as_str() {
+                                    "positive" => theme::status_ok(),
+                                    "caution" => theme::status_err(),
+                                    _ => theme::text_muted(),
+                                };
+                                let tip = format!(
+                                    "{} (模型: {} · {})",
+                                    note.summary_text,
+                                    note.model_id,
+                                    note.created_at.chars().take(16).collect::<String>()
+                                );
+                                el.child(
+                                    div()
+                                        .id(("wl-note", idx))
+                                        .w_full()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(badge_color)
+                                        .truncate()
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(tip.clone()).build(window, cx)
+                                        })
+                                        .child(note.summary_text),
+                                )
+                            }),
                     );
                 }
 
