@@ -82,6 +82,90 @@ impl SkillsRegistry {
     pub fn get(&self, id: &str) -> Option<&ResearchSkill> {
         self.skills.iter().find(|s| s.id == id)
     }
+
+    /// 根据用户自然语言指令自动匹配最契合的投研方法论 Skill，通用指令返回 `None`。
+    pub fn auto_route(&self, prompt: &str) -> Option<&ResearchSkill> {
+        let lower = prompt.to_lowercase();
+        let target_id = if lower.contains("dcf")
+            || lower.contains("贴现")
+            || lower.contains("折现")
+            || lower.contains("内在价值")
+            || lower.contains("wacc")
+            || lower.contains("自由现金流估值")
+        {
+            Some("dcf-valuation")
+        } else if lower.contains("备忘录")
+            || lower.contains("memo")
+            || lower.contains("深度报告")
+            || lower.contains("投研报告")
+            || lower.contains("投资报告")
+            || lower.contains("完整分析")
+        {
+            Some("investment-memo")
+        } else if lower.contains("蒙特卡洛")
+            || lower.contains("python")
+            || lower.contains("量化")
+            || lower.contains("相关性")
+            || lower.contains("回归")
+            || lower.contains("quant")
+            || lower.contains("回测")
+            || lower.contains("沙箱")
+        {
+            Some("quant-analysis")
+        } else if lower.contains("同业")
+            || lower.contains("对标")
+            || lower.contains("peer")
+            || lower.contains("竞品")
+            || lower.contains("行业")
+            || lower.contains("可比公司")
+            || lower.contains("横向对比")
+        {
+            Some("sector-research")
+        } else if lower.contains("业绩")
+            || lower.contains("财报季")
+            || lower.contains("earnings")
+            || lower.contains("季报")
+            || lower.contains("预期差")
+            || lower.contains("指引")
+        {
+            Some("earnings-analysis")
+        } else if lower.contains("k线")
+            || lower.contains("k 线")
+            || lower.contains("技术")
+            || lower.contains("均线")
+            || lower.contains("rsi")
+            || lower.contains("macd")
+            || lower.contains("布林")
+            || lower.contains("量价")
+            || lower.contains("支撑")
+            || lower.contains("阻力")
+        {
+            Some("technical-analysis")
+        } else if lower.contains("组合")
+            || lower.contains("持仓")
+            || lower.contains("portfolio")
+            || lower.contains("自选股体检")
+            || lower.contains("风险暴露")
+            || lower.contains("分散度")
+        {
+            Some("portfolio-analysis")
+        } else if lower.contains("报表")
+            || lower.contains("财报")
+            || lower.contains("资产负债")
+            || lower.contains("现金流")
+            || lower.contains("利润表")
+            || lower.contains("基本面")
+            || lower.contains("roe")
+            || lower.contains("roic")
+            || lower.contains("护城河")
+        {
+            Some("fundamental-analysis")
+        } else {
+            None
+        };
+
+        target_id.and_then(|id| self.get(id))
+    }
 }
 
 fn user_skills_dir() -> Option<PathBuf> {
@@ -185,4 +269,56 @@ fn builtin_embedded_skills() -> Vec<ResearchSkill> {
             None,
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SkillsRegistry;
+
+    #[test]
+    fn auto_route_matches_domain_prompts_and_skips_generic_queries() {
+        let reg = SkillsRegistry::load_default(None);
+
+        assert_eq!(
+            reg.auto_route("请用 DCF 和 WACC 敏感性测算 NVDA 内在价值")
+                .map(|s| s.id.as_str()),
+            Some("dcf-valuation")
+        );
+        assert_eq!(
+            reg.auto_route("帮我写一份 AAPL 的深度投研报告与投资备忘录")
+                .map(|s| s.id.as_str()),
+            Some("investment-memo")
+        );
+        assert_eq!(
+            reg.auto_route("用 Python 蒙特卡洛运行相关性与量化回测")
+                .map(|s| s.id.as_str()),
+            Some("quant-analysis")
+        );
+        assert_eq!(
+            reg.auto_route("横向对比 NVDA 与 AMD、TSM 的同业估值")
+                .map(|s| s.id.as_str()),
+            Some("sector-research")
+        );
+        assert_eq!(
+            reg.auto_route("拆解最新季报业绩与利润率指引")
+                .map(|s| s.id.as_str()),
+            Some("earnings-analysis")
+        );
+        assert_eq!(
+            reg.auto_route("查看近期 K线、MACD 与 RSI 量价技术形态")
+                .map(|s| s.id.as_str()),
+            Some("technical-analysis")
+        );
+        assert_eq!(
+            reg.auto_route("体检我的自选股持仓组合风险暴露")
+                .map(|s| s.id.as_str()),
+            Some("portfolio-analysis")
+        );
+        assert_eq!(
+            reg.auto_route("分析三大财务报表、ROE 与自由现金流质量")
+                .map(|s| s.id.as_str()),
+            Some("fundamental-analysis")
+        );
+        assert!(reg.auto_route("今天 NVDA 现价是多少").is_none());
+    }
 }

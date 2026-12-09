@@ -11,9 +11,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::{
-    AppContext, Context, Decorations, Entity, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Render, ScrollHandle,
-    StatefulInteractiveElement, Styled, Subscription, Window,
+    AppContext, Context, Decorations, Entity, Focusable as _, FontWeight, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Render,
+    ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Window,
     assets::IconName,
     component::dock::{DockArea, DockLayout, DockPlacement, PanelId},
     component::input::{InputEvent, InputState},
@@ -185,7 +185,7 @@ pub struct FolioWorkspace {
     agent_cancel: Option<CancellationToken>,
     agent_plan: Option<ResearchPlan>,
     agent_plan_expanded: bool,
-    agent_skills_expanded: bool,
+    agent_composer_expanded: bool,
     agent_entries: Vec<ChatEntry>,
     agent_next_turn_id: usize,
     agent_next_seg_id: usize,
@@ -397,7 +397,7 @@ impl FolioWorkspace {
             show_model_picker: false,
             show_history_drawer: false,
             skills,
-            selected_skill: Some("investment-memo".to_string()),
+            selected_skill: None,
             include_active_context: true,
             active_llm_cfg: None,
             fast_llm_cfg: None,
@@ -405,8 +405,8 @@ impl FolioWorkspace {
             agent_running: false,
             agent_cancel: None,
             agent_plan: None,
-            agent_plan_expanded: true,
-            agent_skills_expanded: true,
+            agent_plan_expanded: false,
+            agent_composer_expanded: false,
             agent_entries: Vec::new(),
             agent_next_turn_id: 1,
             agent_next_seg_id: 1,
@@ -1340,8 +1340,9 @@ impl FolioWorkspace {
         self.show_kernel_popover = false;
         self.agent_entries.clear();
         self.agent_plan = None;
-        self.agent_plan_expanded = true;
-        self.agent_skills_expanded = true;
+        self.agent_plan_expanded = false;
+        self.agent_composer_expanded = false;
+        self.selected_skill = None;
         self.pending_approvals.clear();
         self.force_scroll_agent_to_bottom();
         cx.notify();
@@ -1369,6 +1370,7 @@ impl FolioWorkspace {
         }
         self.agent_prompt_input
             .update(cx, |s, cx| s.set_value("", window, cx));
+        self.agent_composer_expanded = false;
         self.trigger_agent_prompt(trimmed, None, cx);
     }
 
@@ -1434,8 +1436,8 @@ impl FolioWorkspace {
             }));
         self.agent_running = true;
         self.agent_plan = None;
-        self.agent_plan_expanded = true;
-        self.agent_skills_expanded = false;
+        self.agent_plan_expanded = false;
+        self.agent_composer_expanded = false;
         self.pending_approvals.clear();
         self.force_scroll_agent_to_bottom();
 
@@ -1449,7 +1451,7 @@ impl FolioWorkspace {
         } else {
             None
         };
-        let active_skill = self.selected_skill.clone();
+        let active_skill = self.selected_skill.take();
         let (evt_tx, mut evt_rx) = mpsc::unbounded_channel::<AgentEvent>();
         let (done_tx, done_rx) = oneshot::channel();
 
@@ -1598,7 +1600,7 @@ impl FolioWorkspace {
                     ws.agent_entries = replay_session_events_to_entries(&session, &events);
                     ws.active_session_id = Some(session.id.clone());
                     ws.show_history_drawer = false;
-                    ws.agent_skills_expanded = false;
+                    ws.agent_composer_expanded = false;
                     ws.agent_plan = None;
                     ws.agent_usage = TokenUsage {
                         input_tokens: 0,
@@ -1851,6 +1853,7 @@ impl FolioWorkspace {
             }
             AgentEvent::RunCompleted { final_text, .. } => {
                 self.pending_approvals.clear();
+                self.agent_plan_expanded = false;
                 self.kernel_snapshot = self.services.kernel_snapshot(&self.active_conversation_id);
                 let seg_id = self.alloc_seg_id();
                 if let Some(turn) = self.active_assistant_turn_mut() {
@@ -2947,8 +2950,6 @@ impl Render for FolioWorkspace {
             .map(|c| format!("{} · {}", c.display_name, c.model))
             .unwrap_or_else(|| provider_label.clone());
 
-        let e_skill = entity.clone();
-        let e_toggle_skills = entity.clone();
         let e_ctx = entity.clone();
         let e_quick = entity.clone();
         let e_plan = entity.clone();
@@ -2959,6 +2960,8 @@ impl Render for FolioWorkspace {
         let e_open_model_set = entity.clone();
         let e_history = entity.clone();
         let e_sel_hist = entity.clone();
+        let e_expand_composer = entity.clone();
+        let e_collapse_composer = entity.clone();
         let e_send = entity.clone();
         let e_cancel = entity.clone();
         let e_art = entity.clone();
@@ -2979,11 +2982,9 @@ impl Render for FolioWorkspace {
                 recent_sessions: &self.recent_sessions,
                 active_session_id: self.active_session_id.as_deref(),
                 is_running: self.agent_running,
-                selected_skill: self.selected_skill.as_deref(),
-                skills: &self.skills,
                 plan: self.agent_plan.as_ref(),
                 plan_expanded: self.agent_plan_expanded,
-                skills_expanded: self.agent_skills_expanded,
+                composer_expanded: self.agent_composer_expanded,
                 entries: &self.agent_entries,
                 usage: &self.agent_usage,
                 prompt_input: &self.agent_prompt_input,
@@ -2993,23 +2994,6 @@ impl Render for FolioWorkspace {
                 show_jump_to_bottom,
             },
             AgentPanelActions {
-                on_select_skill: Box::new(move |sk, cx| {
-                    e_skill.update(cx, |ws, cx| {
-                        ws.selected_skill = sk;
-                        if !ws.agent_entries.is_empty() {
-                            ws.agent_skills_expanded = false;
-                        }
-                        cx.notify();
-                    });
-                }),
-                on_toggle_skills: Box::new(move |cx| {
-                    e_toggle_skills.update(cx, |ws, cx| {
-                        if !ws.agent_running {
-                            ws.agent_skills_expanded = !ws.agent_skills_expanded;
-                            cx.notify();
-                        }
-                    });
-                }),
                 on_toggle_context: Box::new(move |cx| {
                     e_ctx.update(cx, |ws, cx| {
                         ws.include_active_context = !ws.include_active_context;
@@ -3095,6 +3079,20 @@ impl Render for FolioWorkspace {
                         ws.restore_history_session(sid, cx);
                     });
                 })),
+                on_expand_composer: Box::new(move |window, cx| {
+                    e_expand_composer.update(cx, |ws, cx| {
+                        ws.agent_composer_expanded = true;
+                        let fh = ws.agent_prompt_input.read(cx).focus_handle(cx);
+                        fh.focus(window, cx);
+                        cx.notify();
+                    });
+                }),
+                on_collapse_composer: Box::new(move |cx| {
+                    e_collapse_composer.update(cx, |ws, cx| {
+                        ws.agent_composer_expanded = false;
+                        cx.notify();
+                    });
+                }),
                 on_send: Box::new(move |window, cx| {
                     e_send.update(cx, |ws, cx| ws.send_agent_prompt(window, cx));
                 }),
@@ -3324,7 +3322,10 @@ impl Render for FolioWorkspace {
             .on_key_down(move |ev: &KeyDownEvent, _, cx| {
                 if ev.keystroke.key.as_str().eq_ignore_ascii_case("escape") {
                     e_esc.update(cx, |ws, cx| {
-                        if ws.show_layout_popover {
+                        if ws.agent_composer_expanded {
+                            ws.agent_composer_expanded = false;
+                            cx.notify();
+                        } else if ws.show_layout_popover {
                             ws.show_layout_popover = false;
                             cx.notify();
                         } else if ws.show_kernel_popover {
@@ -3340,32 +3341,29 @@ impl Render for FolioWorkspace {
                     });
                 }
             })
-            .when(
-                matches!(window.window_decorations(), Decorations::Client { .. }),
-                |this| {
-                    let title_text = format!("Folio · {}", self.active_symbol);
-                    this.child(
-                        TitleBar::new()
-                            .bg(theme::bg_sidebar())
-                            .border_color(theme::border_subtle())
-                            .on_close_window(|_, window, cx| {
-                                window.remove_window();
-                                cx.quit();
-                            })
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::text_secondary())
-                                    .child(title_text),
-                            ),
-                    )
-                },
-            )
-            .child(top_command_bar)
+            .map(|this| match window.window_decorations() {
+                Decorations::Client { .. } => this.child(
+                    TitleBar::new()
+                        .h(px(42.0))
+                        .bg(theme::bg_sidebar())
+                        .border_color(theme::border_subtle())
+                        .on_close_window(|_, window, cx| {
+                            window.remove_window();
+                            cx.quit();
+                        })
+                        .child(top_command_bar),
+                ),
+                Decorations::Server => this.child(
+                    div()
+                        .h(px(42.0))
+                        .px_3()
+                        .overflow_hidden()
+                        .bg(theme::bg_sidebar())
+                        .border_b_1()
+                        .border_color(theme::border_subtle())
+                        .child(top_command_bar),
+                ),
+            })
             .child(workspace_shell)
             .child(status_bar);
 
@@ -3426,12 +3424,11 @@ impl FolioWorkspace {
         let settings_open = self.visible_panel_keys.contains_key(&TabKey::Settings);
 
         div()
-            .h(px(44.0))
-            .px_3()
+            .w_full()
+            .h_full()
+            .min_w_0()
+            .pr_2()
             .overflow_hidden()
-            .bg(theme::bg_sidebar())
-            .border_b_1()
-            .border_color(theme::border_subtle())
             .flex()
             .items_center()
             .justify_between()
@@ -3442,6 +3439,10 @@ impl FolioWorkspace {
                     .flex()
                     .items_center()
                     .gap_2p5()
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                    })
                     .child(
                         div()
                             .id("top-toggle-left")
@@ -3607,6 +3608,10 @@ impl FolioWorkspace {
                     .flex()
                     .items_center()
                     .gap_1p5()
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                    })
                     .child(
                         div()
                             .id("top-views-popover")

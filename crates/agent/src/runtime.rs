@@ -80,6 +80,10 @@ impl AgentRuntime {
         let title: String = prompt.chars().take(60).collect();
         let now = now_iso8601();
 
+        let resolved_skill = active_skill
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.skills.auto_route(&prompt).map(|s| s.id.clone()));
+
         let session_dao = SessionDao::new(&self.storage);
         session_dao
             .create(&SessionRecord {
@@ -91,7 +95,7 @@ impl AgentRuntime {
                     title.clone()
                 },
                 symbol: active_symbol.clone(),
-                skill_name: active_skill.clone(),
+                skill_name: resolved_skill.clone(),
                 provider_id: Some(provider.id.clone()),
                 status: SessionStatus::Running.as_str().to_string(),
                 token_budget: budget.max_total_tokens as i64,
@@ -105,7 +109,7 @@ impl AgentRuntime {
             .await
             .map_err(|e| AgentError::Storage(e.to_string()))?;
 
-        let skill_obj = active_skill.as_deref().and_then(|id| self.skills.get(id));
+        let skill_obj = resolved_skill.as_deref().and_then(|id| self.skills.get(id));
         let preamble = build_system_preamble_with_kernel(
             active_symbol.as_deref(),
             &watchlist_symbols,
@@ -119,7 +123,7 @@ impl AgentRuntime {
             prompt,
             active_symbol,
             watchlist_symbols,
-            active_skill,
+            active_skill: resolved_skill,
             history_messages,
             provider,
             budget: budget.clone(),

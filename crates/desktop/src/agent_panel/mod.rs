@@ -21,7 +21,7 @@ use gpui_kit::{
 
 use folio_agent::{
     AgentEvent, ApprovalDecision, ApprovalRequest, ArtifactSummary, LlmProviderProfile,
-    PlanStepStatus, ResearchPlan, ResearchSkill, TokenUsage,
+    PlanStepStatus, ResearchPlan, TokenUsage,
 };
 use folio_storage::{AgentEventRecord, SessionRecord, SessionStatus};
 
@@ -86,11 +86,9 @@ pub struct AgentPanelViewProps<'a> {
     pub recent_sessions: &'a [SessionRecord],
     pub active_session_id: Option<&'a str>,
     pub is_running: bool,
-    pub selected_skill: Option<&'a str>,
-    pub skills: &'a [ResearchSkill],
     pub plan: Option<&'a ResearchPlan>,
     pub plan_expanded: bool,
-    pub skills_expanded: bool,
+    pub composer_expanded: bool,
     pub entries: &'a [ChatEntry],
     pub usage: &'a TokenUsage,
     pub prompt_input: &'a Entity<InputState>,
@@ -100,7 +98,6 @@ pub struct AgentPanelViewProps<'a> {
     pub show_jump_to_bottom: bool,
 }
 
-pub type SkillSelectCb = Box<dyn Fn(Option<String>, &mut App)>;
 pub type QuickPromptCb = Box<dyn Fn(String, Option<String>, &mut App)>;
 pub type SendPromptCb = Box<dyn Fn(&mut Window, &mut App)>;
 pub type OpenArtifactCb = std::rc::Rc<Box<dyn Fn(String, &mut Window, &mut App)>>;
@@ -111,8 +108,6 @@ pub type SwitchModelCb = std::rc::Rc<Box<dyn Fn(String, String, &mut App)>>;
 pub type SelectSessionCb = std::rc::Rc<Box<dyn Fn(String, &mut App)>>;
 
 pub struct AgentPanelActions {
-    pub on_select_skill: SkillSelectCb,
-    pub on_toggle_skills: Box<dyn Fn(&mut App)>,
     pub on_toggle_context: Box<dyn Fn(&mut App)>,
     pub on_quick_prompt: QuickPromptCb,
     pub on_toggle_plan: Box<dyn Fn(&mut App)>,
@@ -123,6 +118,8 @@ pub struct AgentPanelActions {
     pub on_open_model_settings: SendPromptCb,
     pub on_toggle_history: Box<dyn Fn(&mut App)>,
     pub on_select_history_session: SelectSessionCb,
+    pub on_expand_composer: SendPromptCb,
+    pub on_collapse_composer: Box<dyn Fn(&mut App)>,
     pub on_send: SendPromptCb,
     pub on_cancel: Box<dyn Fn(&mut App)>,
     pub on_open_artifact: OpenArtifactCb,
@@ -131,6 +128,7 @@ pub struct AgentPanelActions {
     pub on_jump_to_bottom: Box<dyn Fn(&mut App)>,
 }
 
+#[allow(dead_code)]
 pub fn skill_display_name<'a>(id: &str, fallback: &'a str) -> &'a str {
     match id {
         "dcf-valuation" => "DCF 估值",
@@ -145,9 +143,10 @@ pub fn skill_display_name<'a>(id: &str, fallback: &'a str) -> &'a str {
     }
 }
 
+#[allow(dead_code)]
 pub fn skill_tooltip_text(id: Option<&str>) -> &'static str {
     match id {
-        None => "不固定方法论，由智能体按你的提问自动匹配分析路径与任务清单",
+        None => "根据提问自动匹配分析方法论与步骤清单",
         Some("fundamental-analysis") => {
             "深度拆解利润表、资产负债表与现金流，排查财务质量与潜在风险"
         }
@@ -160,7 +159,7 @@ pub fn skill_tooltip_text(id: Option<&str>) -> &'static str {
             "串联财报、同业对标与 DCF 估值，生成带可追溯证据链的完整投研报告"
         }
         Some("quant-analysis") => "在 Python Wasm 沙箱中运行蒙特卡洛模拟、统计回归与多标的量化分析",
-        Some(_) => "启用该投研方法论指导智能体的分析步骤与输出格式",
+        Some(_) => "自动加载该投研方法论指导智能体的分析步骤与输出格式",
     }
 }
 
@@ -169,8 +168,6 @@ pub fn render_agent_panel(
     actions: AgentPanelActions,
 ) -> impl IntoElement + use<> {
     let AgentPanelActions {
-        on_select_skill,
-        on_toggle_skills,
         on_toggle_context,
         on_quick_prompt,
         on_toggle_plan,
@@ -181,6 +178,8 @@ pub fn render_agent_panel(
         on_open_model_settings,
         on_toggle_history,
         on_select_history_session,
+        on_expand_composer,
+        on_collapse_composer,
         on_send,
         on_cancel,
         on_open_artifact,
@@ -189,8 +188,6 @@ pub fn render_agent_panel(
         on_jump_to_bottom,
     } = actions;
 
-    let on_select_skill = std::rc::Rc::new(on_select_skill);
-    let on_toggle_skills = std::rc::Rc::new(on_toggle_skills);
     let on_quick_prompt = std::rc::Rc::new(on_quick_prompt);
 
     let mut panel = div()
@@ -204,105 +201,68 @@ pub fn render_agent_panel(
         .flex()
         .flex_col();
 
-    // 1. 顶部投研助手控制头
+    // 1. 极简单行顶部控制栏（模型快捷切换 + 历史 + 新对话）
     panel = panel.child(
         div()
-            .px_3()
-            .py_2p5()
+            .px_2p5()
+            .py_1p5()
             .border_b_1()
             .border_color(theme::border_subtle())
             .flex()
             .items_center()
             .justify_between()
-            .gap_2()
+            .gap_1p5()
             .child(
                 div()
+                    .id("agent-model-picker-btn")
                     .flex_1()
                     .min_w_0()
-                    .overflow_hidden()
+                    .cursor_pointer()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(if props.show_model_picker {
+                        theme::accent_bg()
+                    } else {
+                        theme::bg_root()
+                    })
+                    .border_1()
+                    .border_color(if props.show_model_picker {
+                        theme::border_focus()
+                    } else {
+                        theme::border_subtle()
+                    })
+                    .hover(|s| s.bg(theme::bg_hover()))
                     .flex()
-                    .flex_col()
-                    .gap_0p5()
+                    .items_center()
+                    .gap_1p5()
+                    .on_click(move |_, _, cx| on_toggle_model_picker(cx))
+                    .tooltip(|window, cx| {
+                        Tooltip::new("快捷切换主力投研模型或打开模型配置").build(window, cx)
+                    })
+                    .child(if props.is_running {
+                        Spinner::new()
+                            .with_size(Size::XSmall)
+                            .color(theme::accent_text())
+                            .into_any_element()
+                    } else {
+                        theme::icon_xs(IconName::Cpu, theme::accent_text()).into_any_element()
+                    })
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::text_primary())
-                                    .child("Folio 投研分析"),
-                            )
-                            .when(props.is_running, |el| {
-                                el.child(
-                                    div()
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_sm()
-                                        .bg(theme::accent_bg())
-                                        .border_1()
-                                        .border_color(theme::border_focus())
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(
-                                            Spinner::new()
-                                                .with_size(Size::XSmall)
-                                                .color(theme::accent_text()),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(theme::accent_text())
-                                                .child("推演中"),
-                                        ),
-                                )
-                            }),
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if props.show_model_picker {
+                                theme::accent_text()
+                            } else {
+                                theme::text_secondary()
+                            })
+                            .truncate()
+                            .child(props.provider_label.to_string()),
                     )
-                    .child(
-                        div()
-                            .id("agent-model-picker-btn")
-                            .cursor_pointer()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_sm()
-                            .bg(if props.show_model_picker {
-                                theme::accent_bg()
-                            } else {
-                                theme::bg_root()
-                            })
-                            .border_1()
-                            .border_color(if props.show_model_picker {
-                                theme::border_focus()
-                            } else {
-                                theme::border_subtle()
-                            })
-                            .hover(|s| s.bg(theme::bg_hover()))
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .on_click(move |_, _, cx| on_toggle_model_picker(cx))
-                            .tooltip(|window, cx| {
-                                Tooltip::new("快捷切换主力投研模型或打开模型配置").build(window, cx)
-                            })
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_xs()
-                                    .text_color(if props.show_model_picker {
-                                        theme::accent_text()
-                                    } else {
-                                        theme::text_muted()
-                                    })
-                                    .truncate()
-                                    .child(props.provider_label.to_string()),
-                            )
-                            .child(theme::icon_xs(IconName::ChevronDown, theme::text_muted())),
-                    ),
+                    .child(theme::icon_xs(IconName::ChevronDown, theme::text_muted())),
             )
             .child(
                 div()
@@ -604,226 +564,7 @@ pub fn render_agent_panel(
         panel = panel.child(drawer);
     }
 
-    // 2. Skill 方法论切换栏（空闲时展开，对话中/推演时自动收起为单行模式条）
-    let active_skill_label = props
-        .selected_skill
-        .map(|id| skill_display_name(id, id).to_string())
-        .unwrap_or_else(|| "智能路由".to_string());
-    let active_skill_tip = skill_tooltip_text(props.selected_skill);
-
-    if props.skills_expanded && !props.is_running {
-        let mut skills_section = div()
-            .px_3()
-            .py_2()
-            .border_b_1()
-            .border_color(theme::border_subtle())
-            .bg(theme::bg_root())
-            .flex()
-            .flex_col()
-            .gap_1p5();
-
-        if !props.entries.is_empty() {
-            let toggle_collapse_cb = on_toggle_skills.clone();
-            skills_section = skills_section.child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme::text_muted())
-                            .child("投研方法论"),
-                    )
-                    .child(
-                        div()
-                            .id("collapse-skills-bar")
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme::bg_hover()))
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .text_xs()
-                            .text_color(theme::text_muted())
-                            .on_click(move |_, _, cx| toggle_collapse_cb(cx))
-                            .tooltip(|window, cx| Tooltip::new("收起方法论栏").build(window, cx))
-                            .child("收起")
-                            .child(theme::icon_xs(IconName::ChevronDown, theme::text_muted())),
-                    ),
-            );
-        }
-
-        let mut skills_bar = div().flex().items_center().gap_1p5().flex_wrap();
-        let clear_cb = on_select_skill.clone();
-        let none_sel = props.selected_skill.is_none();
-        let none_tip = skill_tooltip_text(None);
-        skills_bar = skills_bar.child(
-            div()
-                .id("skill-none")
-                .px_2p5()
-                .py_1()
-                .rounded_md()
-                .cursor_pointer()
-                .border_1()
-                .border_color(if none_sel {
-                    theme::border_focus()
-                } else {
-                    theme::border_subtle()
-                })
-                .bg(if none_sel {
-                    theme::accent_bg()
-                } else {
-                    theme::bg_surface()
-                })
-                .hover(|s| s.bg(theme::bg_hover()).border_color(theme::border_strong()))
-                .active(|s| s.bg(theme::bg_active_tab()))
-                .text_xs()
-                .font_weight(if none_sel {
-                    FontWeight::MEDIUM
-                } else {
-                    FontWeight::NORMAL
-                })
-                .text_color(if none_sel {
-                    theme::accent_text()
-                } else {
-                    theme::text_secondary()
-                })
-                .on_click(move |_, _, cx| clear_cb(None, cx))
-                .tooltip(move |window, cx| Tooltip::new(none_tip).build(window, cx))
-                .child("智能路由"),
-        );
-
-        for (idx, sk) in props.skills.iter().enumerate() {
-            let is_sel = props.selected_skill == Some(sk.id.as_str());
-            let sk_id = sk.id.clone();
-            let cb = on_select_skill.clone();
-            let label = skill_display_name(&sk.id, &sk.name).to_string();
-            let tip = skill_tooltip_text(Some(&sk.id));
-            skills_bar = skills_bar.child(
-                div()
-                    .id(("skill-pill", idx))
-                    .px_2p5()
-                    .py_1()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .border_1()
-                    .border_color(if is_sel {
-                        theme::border_focus()
-                    } else {
-                        theme::border_subtle()
-                    })
-                    .bg(if is_sel {
-                        theme::accent_bg()
-                    } else {
-                        theme::bg_surface()
-                    })
-                    .hover(|s| s.bg(theme::bg_hover()).border_color(theme::border_strong()))
-                    .active(|s| s.bg(theme::bg_active_tab()))
-                    .text_xs()
-                    .font_weight(if is_sel {
-                        FontWeight::MEDIUM
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(if is_sel {
-                        theme::accent_text()
-                    } else {
-                        theme::text_secondary()
-                    })
-                    .on_click(move |_, _, cx| cb(Some(sk_id.clone()), cx))
-                    .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-                    .child(label),
-            );
-        }
-        skills_section = skills_section.child(skills_bar);
-        panel = panel.child(skills_section);
-    } else {
-        let is_running = props.is_running;
-        let toggle_cb = on_toggle_skills;
-        let compact_tip = if is_running {
-            format!(
-                "当前轮次推演中（方法论：{active_skill_label} 已锁定）；完成后可点击切换下一轮方法论"
-            )
-        } else {
-            format!("当前方法论：{active_skill_label}（{active_skill_tip}）。点击展开切换")
-        };
-
-        let mut bar = div()
-            .id("toggle-skills-bar")
-            .w_full()
-            .min_w_0()
-            .px_3()
-            .py_1p5()
-            .border_b_1()
-            .border_color(theme::border_subtle())
-            .bg(theme::bg_root())
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .tooltip(move |window, cx| Tooltip::new(compact_tip.clone()).build(window, cx))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_xs()
-                            .text_color(theme::text_muted())
-                            .child("方法论"),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_sm()
-                            .bg(theme::accent_bg())
-                            .border_1()
-                            .border_color(theme::border_subtle())
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme::accent_text())
-                            .truncate()
-                            .child(active_skill_label),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .text_xs()
-                    .text_color(theme::text_muted())
-                    .child(if is_running { "本轮锁定" } else { "切换" })
-                    .when(!is_running, |el| {
-                        el.child(theme::icon_xs(IconName::ChevronRight, theme::text_muted()))
-                    }),
-            );
-
-        if !is_running {
-            bar = bar
-                .cursor_pointer()
-                .hover(|s| s.bg(theme::bg_hover()))
-                .active(|s| s.bg(theme::bg_active_tab()))
-                .on_click(move |_, _, cx| toggle_cb(cx));
-        }
-
-        panel = panel.child(bar);
-    }
-
-    // 3. 顶部固定可折叠 Todo List（不随长对话滚动丢失）
+    // 2. 顶部紧凑可折叠 Todo List（自动按任务匹配方法论并默认折叠展示当前进度）
     if let Some(plan) = props.plan {
         panel = panel.child(render_sticky_todo_bar(
             plan,
@@ -1004,47 +745,7 @@ pub fn render_agent_panel(
 
     panel = panel.child(scroll_shell);
 
-    // 5. 底部审批条与指令输入区
-    let composer_actions = div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_xs()
-                .text_color(theme::text_muted())
-                .truncate()
-                .child("Enter 直接发送研究指令"),
-        )
-        .child({
-            let mut btns = div().flex_shrink_0().flex().items_center().gap_2();
-            if props.is_running {
-                btns = btns.child(
-                    Button::new("agent-stop")
-                        .compact()
-                        .danger()
-                        .label("停止")
-                        .on_click(move |_, _, cx| on_cancel(cx)),
-                );
-            }
-            btns.child(
-                Button::new("agent-send")
-                    .compact()
-                    .primary()
-                    .label(if props.is_running {
-                        "推演中..."
-                    } else {
-                        "发送研究"
-                    })
-                    .on_click(move |_, window, cx| on_send(window, cx)),
-            )
-        });
-
+    // 4. 底部审批条与可折叠指令输入区
     if !props.pending_approvals.is_empty() {
         let mut ap_box = div()
             .px_3()
@@ -1118,88 +819,265 @@ pub fn render_agent_panel(
         panel = panel.child(ap_box);
     }
 
-    panel = panel.child(
-        div()
-            .p_3()
-            .border_t_1()
-            .border_color(theme::border_subtle())
-            .bg(theme::bg_surface())
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_xs()
-                    .child(
-                        div()
-                            .id("btn-toggle-ctx")
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .border_1()
-                            .border_color(if props.include_active_context {
-                                theme::border_focus()
-                            } else {
-                                theme::border_subtle()
-                            })
-                            .bg(if props.include_active_context {
-                                theme::accent_bg()
-                            } else {
-                                theme::bg_elevated()
-                            })
-                            .hover(|s| s.bg(theme::bg_hover()))
-                            .active(|s| s.bg(theme::bg_active_tab()))
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .font_weight(if props.include_active_context {
-                                FontWeight::MEDIUM
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(if props.include_active_context {
+    if !props.composer_expanded {
+        let on_expand = on_expand_composer;
+        let usage_text = format!(
+            "{} tok · {} 工具",
+            props.usage.total_tokens, props.usage.tool_calls_used
+        );
+        panel = panel.child(
+            div()
+                .px_2p5()
+                .py_1p5()
+                .border_t_1()
+                .border_color(theme::border_subtle())
+                .bg(theme::bg_surface())
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .id("agent-composer-collapsed")
+                        .flex_1()
+                        .min_w_0()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .bg(theme::bg_root())
+                        .border_1()
+                        .border_color(theme::border_subtle())
+                        .hover(|s| s.bg(theme::bg_hover()).border_color(theme::border_focus()))
+                        .active(|s| s.bg(theme::bg_active_tab()))
+                        .on_click(move |_, window, cx| on_expand(window, cx))
+                        .tooltip(|window, cx| {
+                            Tooltip::new("点击展开研究指令输入框").build(window, cx)
+                        })
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(theme::icon_xs(
+                            IconName::Database,
+                            if props.include_active_context {
                                 theme::accent_text()
                             } else {
                                 theme::text_muted()
-                            })
-                            .on_click(move |_, _, cx| on_toggle_context(cx))
-                            .tooltip(|window, cx| {
-                                Tooltip::new(
-                                    "开启时自动将当前标的与自选股清单注入智能体上下文，点击可切换开关",
-                                )
-                                .build(window, cx)
-                            })
-                            .child(theme::icon_xs(
-                                IconName::Database,
-                                if props.include_active_context {
+                            },
+                        ))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if props.include_active_context {
                                     theme::accent_text()
                                 } else {
                                     theme::text_muted()
-                                },
-                            ))
-                            .child(if props.include_active_context {
-                                format!("上下文: {}", props.active_symbol)
-                            } else {
-                                "上下文: 关闭".to_string()
-                            }),
-                    )
-                    .child(
-                        div()
-                            .font_family(theme::mono_font())
-                            .text_color(theme::text_muted())
-                            .child(format!(
-                                "{} tokens · {} 工具",
-                                props.usage.total_tokens, props.usage.tool_calls_used
-                            )),
-                    ),
+                                })
+                                .child(if props.include_active_context {
+                                    props.active_symbol.to_string()
+                                } else {
+                                    "无上下文".to_string()
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .truncate()
+                                .child(if props.is_running {
+                                    "推演中，点击可输入新指令..."
+                                } else {
+                                    "点击输入研究指令..."
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .when(props.is_running, |el| {
+                            let on_stop = on_cancel;
+                            el.child(
+                                Button::new("agent-stop")
+                                    .compact()
+                                    .danger()
+                                    .label("停止")
+                                    .on_click(move |_, _, cx| on_stop(cx)),
+                            )
+                        })
+                        .when(!props.is_running && props.usage.total_tokens > 0, |el| {
+                            let tip_usage = usage_text.clone();
+                            el.child(
+                                div()
+                                    .id("agent-collapsed-usage")
+                                    .text_xs()
+                                    .font_family(theme::mono_font())
+                                    .text_color(theme::text_muted())
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(tip_usage.clone()).build(window, cx)
+                                    })
+                                    .child(format!("{} tok", props.usage.total_tokens)),
+                            )
+                        }),
+                ),
+        );
+    } else {
+        let composer_actions = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .truncate()
+                    .child("Enter 发送 · Esc 收起"),
             )
-            .child(Input::new(props.prompt_input).cleanable(true))
-            .child(composer_actions),
-    );
+            .child({
+                let mut btns = div().flex_shrink_0().flex().items_center().gap_2();
+                if props.is_running {
+                    let on_stop = on_cancel;
+                    btns = btns.child(
+                        Button::new("agent-stop")
+                            .compact()
+                            .danger()
+                            .label("停止")
+                            .on_click(move |_, _, cx| on_stop(cx)),
+                    );
+                }
+                btns.child(
+                    Button::new("agent-send")
+                        .compact()
+                        .primary()
+                        .label(if props.is_running {
+                            "推演中..."
+                        } else {
+                            "发送研究"
+                        })
+                        .on_click(move |_, window, cx| on_send(window, cx)),
+                )
+            });
+
+        panel = panel.child(
+            div()
+                .p_2p5()
+                .border_t_1()
+                .border_color(theme::border_strong())
+                .bg(theme::bg_surface())
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .text_xs()
+                        .child(
+                            div()
+                                .id("btn-toggle-ctx")
+                                .px_2()
+                                .py_0p5()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .border_1()
+                                .border_color(if props.include_active_context {
+                                    theme::border_focus()
+                                } else {
+                                    theme::border_subtle()
+                                })
+                                .bg(if props.include_active_context {
+                                    theme::accent_bg()
+                                } else {
+                                    theme::bg_elevated()
+                                })
+                                .hover(|s| s.bg(theme::bg_hover()))
+                                .active(|s| s.bg(theme::bg_active_tab()))
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .font_weight(if props.include_active_context {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if props.include_active_context {
+                                    theme::accent_text()
+                                } else {
+                                    theme::text_muted()
+                                })
+                                .on_click(move |_, _, cx| on_toggle_context(cx))
+                                .tooltip(|window, cx| {
+                                    Tooltip::new(
+                                        "开启时自动将当前标的与自选股清单注入智能体上下文，点击可切换开关",
+                                    )
+                                    .build(window, cx)
+                                })
+                                .child(theme::icon_xs(
+                                    IconName::Database,
+                                    if props.include_active_context {
+                                        theme::accent_text()
+                                    } else {
+                                        theme::text_muted()
+                                    },
+                                ))
+                                .child(if props.include_active_context {
+                                    format!("上下文: {}", props.active_symbol)
+                                } else {
+                                    "上下文: 关闭".to_string()
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .font_family(theme::mono_font())
+                                        .text_color(theme::text_muted())
+                                        .child(format!(
+                                            "{} tok · {} 工具",
+                                            props.usage.total_tokens, props.usage.tool_calls_used
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .id("agent-composer-collapse")
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme::bg_hover()))
+                                        .flex()
+                                        .items_center()
+                                        .gap_0p5()
+                                        .text_color(theme::text_muted())
+                                        .on_click(move |_, _, cx| on_collapse_composer(cx))
+                                        .child("收起")
+                                        .child(theme::icon_xs(
+                                            IconName::ChevronDown,
+                                            theme::text_muted(),
+                                        )),
+                                ),
+                        ),
+                )
+                .child(Input::new(props.prompt_input).cleanable(true))
+                .child(composer_actions),
+        );
+    }
 
     panel
 }
@@ -1216,16 +1094,17 @@ fn render_sticky_todo_bar(
         .filter(|s| matches!(s.status, PlanStepStatus::Done | PlanStepStatus::Skipped))
         .count();
     let all_done = done_steps == plan.steps.len() && !plan.steps.is_empty();
-    let progress_ratio = (done_steps as f32 / total_steps as f32).clamp(0.0, 1.0);
-
-    let current_hint = plan
+    let in_progress_step = plan
         .steps
         .iter()
-        .find(|s| matches!(s.status, PlanStepStatus::InProgress))
-        .map(|s| s.title.clone())
+        .find(|s| matches!(s.status, PlanStepStatus::InProgress));
+    let progress_ratio = (done_steps as f32 / total_steps as f32).clamp(0.0, 1.0);
+
+    let current_hint = in_progress_step
+        .map(|s| format!("进行中: {}", s.title))
         .or_else(|| {
             if all_done {
-                Some("全部步骤已完成".to_string())
+                Some("任务已完成".to_string())
             } else {
                 plan.steps.first().map(|s| s.title.clone())
             }
@@ -1241,13 +1120,24 @@ fn render_sticky_todo_bar(
         .flex()
         .flex_col();
 
+    let status_icon = if in_progress_step.is_some() {
+        Spinner::new()
+            .with_size(Size::XSmall)
+            .color(theme::accent_text())
+            .into_any_element()
+    } else if all_done {
+        theme::icon_xs(IconName::Check, theme::status_ok()).into_any_element()
+    } else {
+        theme::icon_xs(IconName::Layers, theme::accent_text()).into_any_element()
+    };
+
     let mut header_left = div()
         .flex_1()
         .min_w_0()
         .flex()
         .items_center()
         .gap_1p5()
-        .child(theme::icon_xs(IconName::Layers, theme::accent_text()));
+        .child(status_icon);
 
     if let Some(task_type) = &plan.task_type {
         header_left = header_left.child(
@@ -1270,7 +1160,7 @@ fn render_sticky_todo_bar(
             .flex_1()
             .min_w_0()
             .text_xs()
-            .font_weight(FontWeight::SEMIBOLD)
+            .font_weight(FontWeight::MEDIUM)
             .text_color(theme::text_primary())
             .truncate()
             .child(if expanded {
@@ -1286,14 +1176,14 @@ fn render_sticky_todo_bar(
                 .id("toggle-sticky-todo")
                 .w_full()
                 .min_w_0()
-                .px_3()
-                .py_2()
+                .px_2p5()
+                .py_1p5()
                 .cursor_pointer()
                 .hover(|s| s.bg(theme::bg_hover()))
                 .active(|s| s.bg(theme::bg_active_tab()))
                 .on_click(move |_, _, cx| on_toggle_plan(cx))
                 .tooltip(|window, cx| {
-                    Tooltip::new("点击展开或收起任务清单（智能体可在推演过程中动态更新步骤）")
+                    Tooltip::new("点击展开或收起任务清单（自动按任务匹配投研方法论并动态更新）")
                         .build(window, cx)
                 })
                 .flex()
@@ -1307,7 +1197,7 @@ fn render_sticky_todo_bar(
                         .whitespace_nowrap()
                         .flex()
                         .items_center()
-                        .gap_1p5()
+                        .gap_1()
                         .child(
                             div()
                                 .text_xs()
@@ -1317,7 +1207,7 @@ fn render_sticky_todo_bar(
                                 } else {
                                     theme::text_secondary()
                                 })
-                                .child(format!("{done_steps}/{}", plan.steps.len())),
+                                .child(format!("已完成 {done_steps}/{}", plan.steps.len())),
                         )
                         .child(theme::icon_xs(
                             if expanded {
@@ -1332,7 +1222,7 @@ fn render_sticky_todo_bar(
         .child(
             div()
                 .w_full()
-                .h(px(3.0))
+                .h(px(2.0))
                 .bg(theme::bg_root())
                 .overflow_hidden()
                 .child(div().h_full().w(relative(progress_ratio)).bg(if all_done {

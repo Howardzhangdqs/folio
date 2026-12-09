@@ -15,7 +15,7 @@ use folio_finance::{
     StatementRequest, Symbol,
 };
 use gpui_kit::{
-    AppContext as _, WindowBounds, WindowOptions, bounds,
+    AppContext as _, WindowBounds, WindowDecorations, WindowOptions, bounds,
     component::{ThemeMode, TitleBar},
     point, px, size,
 };
@@ -439,6 +439,7 @@ fn main() -> anyhow::Result<()> {
             titlebar.title = Some("Folio".into());
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(window_bounds)),
+                window_decorations: Some(WindowDecorations::Client),
                 titlebar: Some(titlebar),
                 ..TitleBar::window_options()
             };
