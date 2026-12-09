@@ -97,6 +97,7 @@ pub struct ToolRuntimeEnv {
     pub approval_gate: Arc<dyn ApprovalGate>,
     pub current_plan: Arc<Mutex<ResearchPlan>>,
     pub plan_edited_by_agent: Arc<AtomicBool>,
+    pub session_evidences: Arc<Mutex<Vec<EvidenceRef>>>,
 }
 
 impl ToolRuntimeEnv {
@@ -264,6 +265,11 @@ impl ToolRuntimeEnv {
 
         match &res {
             Ok(out) => {
+                if !out.evidence.is_empty()
+                    && let Ok(mut guard) = self.session_evidences.lock()
+                {
+                    guard.extend(out.evidence.iter().cloned());
+                }
                 let _ = session_dao
                     .record_tool_audit(
                         &self.session_id,

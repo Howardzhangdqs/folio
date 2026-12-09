@@ -12,7 +12,10 @@ use tokio_util::sync::CancellationToken;
 use folio_agent::{
     AgentBackend, AgentEvent, AgentOutcome, AgentRuntime, ApprovalDecision, ApprovalRequest,
     BudgetPolicy, ConnectionTestReport, KernelPromptContext, LlmProviderConfig, LlmProviderKind,
-    MockAgentBackend, RigBackend, SkillsRegistry, ToolOutputStore, WorkspaceCommand,
+    LlmProviderProfile, LlmProviderProfileMeta, MockAgentBackend, ModelRole, RigBackend,
+    SkillsRegistry, ToolOutputStore, WatchlistScanInputItem, WorkspaceCommand,
+    audit_artifact_evidences_batch, audit_evidence_record, explain_evidence_item,
+    explain_financial_cell, fetch_remote_models, generate_session_title, scan_watchlist_movers,
     test_provider_connection, tools::ApprovalGate,
 };
 use folio_credentials::{CredentialManager, CredentialRef, CredentialStatus};
@@ -28,9 +31,10 @@ use folio_sandbox::{
     SandboxConfig,
 };
 use folio_storage::{
-    ArtifactDao, ArtifactRecord, CacheDao, DEFAULT_WATCHLIST_ID, EvidenceRefRecord,
-    MarketCacheStats, ProviderCategory, ProviderConfigRecord, ProviderDao, StoragePool,
-    WatchlistDao, WatchlistItemRecord, now_iso8601,
+    AgentEventRecord, ArtifactDao, ArtifactKind, ArtifactRecord, CacheDao, DEFAULT_WATCHLIST_ID,
+    EvidenceExplanationRecord, EvidenceRefRecord, FastInsightDao, FastInsightRecord,
+    MarketCacheStats, NewFastInsight, ProviderCategory, ProviderConfigRecord, ProviderDao,
+    SessionDao, SessionRecord, StoragePool, WatchlistDao, WatchlistItemRecord, now_iso8601,
 };
 
 use crate::market_cache::MarketDataCache;
@@ -360,6 +364,31 @@ impl FinancialDataProvider for DynamicFinanceProvider {
     }
 }
 
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct UpsertLlmProfileInput {
+    pub id: Option<String>,
+    pub kind: LlmProviderKind,
+    pub display_name: String,
+    pub base_url: Option<String>,
+    pub default_model: String,
+    pub models: Vec<String>,
+    pub api_key: Option<String>,
+    pub set_as_primary: bool,
+    pub set_as_fast: bool,
+    pub fast_model: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct WatchlistFastNote {
+    pub symbol: String,
+    pub summary_text: String,
+    pub sentiment: String,
+    pub model_id: String,
+    pub created_at: String,
+}
+
 /// 进程级唯一后台服务容器：
 /// - 独占单个全局 Tokio Runtime（禁止在 GPUI UI 主线程调用 `block_on()`）；
 /// - 管理 SQLite、Keyring/Secrecy 凭据、FMP/Mock 金融数据服务与 Agent 运行时。
@@ -373,8 +402,11 @@ pub struct AppServices {
     pub agent_runtime: Arc<AgentRuntime>,
     pub workspace_tx: mpsc::UnboundedSender<WorkspaceCommand>,
     pub workspace_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<WorkspaceCommand>>>,
+    pub data_dir: PathBuf,
     pub db_path: PathBuf,
     sandbox_config_path: PathBuf,
+    budget_config_path: PathBuf,
+    agent_budget: Mutex<BudgetPolicy>,
     pending_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>>,
 }
 
@@ -428,8 +460,9 @@ impl AppServices {
             );
         }
 
-        // 清理已过期行情缓存并确保默认自选股与演示标的存在
+        // 清理已过期行情缓存与高速洞察缓存，并确保默认自选股与演示标的存在
         let _ = runtime.block_on(CacheDao::new(&storage).purge_expired());
+        let _ = runtime.block_on(FastInsightDao::new(&storage).purge_expired());
         runtime.block_on(seed_default_watchlist(&storage))?;
 
         let credentials = Arc::new(CredentialManager::initialize());
@@ -465,6 +498,11 @@ impl AppServices {
             .ok()
             .and_then(|raw| serde_json::from_str::<SandboxConfig>(&raw).ok())
             .unwrap_or_default();
+        let budget_config_path = data_dir.join("agent_budget.json");
+        let agent_budget = std::fs::read_to_string(&budget_config_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<BudgetPolicy>(&raw).ok())
+            .unwrap_or_default();
         let sandbox = Arc::new(PythonSandbox::from_data_dir(&data_dir, sandbox_cfg)?);
         let output_store = Arc::new(ToolOutputStore::new(data_dir.join("tool_outputs")));
 
@@ -482,8 +520,11 @@ impl AppServices {
             agent_runtime,
             workspace_tx,
             workspace_rx: Arc::new(tokio::sync::Mutex::new(workspace_rx)),
+            data_dir,
             db_path,
             sandbox_config_path,
+            budget_config_path,
+            agent_budget: Mutex::new(agent_budget),
             pending_approvals: Arc::new(Mutex::new(HashMap::new())),
         }))
     }
@@ -620,42 +661,159 @@ impl AppServices {
         Some((art, evs))
     }
 
-    pub async fn load_active_llm_config(&self) -> LlmProviderConfig {
-        let dao = ProviderDao::new(&self.storage);
-        if let Ok(Some(rec)) = dao.get_default(ProviderCategory::Llm).await {
-            return LlmProviderConfig {
-                id: rec.id,
-                kind: LlmProviderKind::parse(&rec.provider_kind),
-                display_name: rec.display_name,
-                base_url: rec.base_url,
-                model: rec.default_model.unwrap_or_else(|| "gpt-4.1".to_string()),
-                credential_ref: CredentialRef::parse(&rec.credential_ref)
-                    .unwrap_or_else(|_| CredentialRef::llm_provider("default").unwrap()),
-                anthropic_version: None,
-            };
-        }
+    #[allow(dead_code)]
+    pub async fn load_artifact_detail_with_explanations(
+        &self,
+        artifact_id: &str,
+    ) -> Option<(
+        ArtifactRecord,
+        Vec<EvidenceRefRecord>,
+        HashMap<String, EvidenceExplanationRecord>,
+    )> {
+        let dao = ArtifactDao::new(&self.storage);
+        let art = dao.get(artifact_id).await.ok().flatten()?;
+        let evs = dao.list_evidence(artifact_id).await.unwrap_or_default();
+        let exps = dao
+            .list_evidence_explanations(artifact_id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| (e.evidence_id.clone(), e))
+            .collect();
+        Some((art, evs, exps))
+    }
 
-        LlmProviderConfig {
-            id: "mock-demo".to_string(),
-            kind: LlmProviderKind::MockDemo,
-            display_name: "Mock Research Demo (No Key)".to_string(),
-            base_url: None,
-            model: LlmProviderKind::MockDemo.default_model().to_string(),
-            credential_ref: CredentialRef::llm_provider("mock-demo").unwrap(),
-            anthropic_version: None,
+    fn resolve_secret_for_config(&self, cfg: &LlmProviderConfig) -> Option<SecretString> {
+        self.credentials
+            .get_secret(&cfg.credential_ref)
+            .ok()
+            .flatten()
+    }
+
+    fn parse_profile_record(&self, rec: ProviderConfigRecord) -> LlmProviderProfile {
+        let kind = LlmProviderKind::parse(&rec.provider_kind);
+        let meta: LlmProviderProfileMeta = rec
+            .capabilities_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<LlmProviderProfileMeta>(raw).ok())
+            .unwrap_or_default();
+        let default_model = rec
+            .default_model
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| kind.default_model().to_string());
+        let mut models = meta.models;
+        if !models.iter().any(|m| m == &default_model) {
+            models.insert(0, default_model.clone());
+        }
+        if let Some(ref fm) = meta.fast_model
+            && !fm.trim().is_empty()
+            && !models.iter().any(|m| m == fm)
+        {
+            models.push(fm.clone());
+        }
+        let cred_ref = CredentialRef::parse(&rec.credential_ref)
+            .unwrap_or_else(|_| CredentialRef::llm_provider("default").unwrap());
+        let masked_key_preview = self.credentials.masked_preview(&cred_ref).ok().flatten();
+
+        LlmProviderProfile {
+            id: rec.id,
+            kind,
+            display_name: rec.display_name,
+            base_url: rec.base_url,
+            default_model,
+            models,
+            credential_ref: cred_ref,
+            masked_key_preview,
+            is_primary: rec.is_default != 0,
+            is_fast: meta.is_fast_default,
+            fast_model: meta.fast_model,
+            anthropic_version: meta.anthropic_version,
         }
     }
 
-    pub async fn save_llm_provider(
+    pub async fn list_llm_profiles(&self) -> Vec<LlmProviderProfile> {
+        let rows = ProviderDao::new(&self.storage)
+            .list_by_category(ProviderCategory::Llm)
+            .await
+            .unwrap_or_default();
+        let mut out: Vec<LlmProviderProfile> = rows
+            .into_iter()
+            .map(|r| self.parse_profile_record(r))
+            .collect();
+        if !out.iter().any(|p| p.kind == LlmProviderKind::MockDemo) {
+            let has_primary = out.iter().any(|p| p.is_primary);
+            out.push(LlmProviderProfile {
+                id: "mock-demo".to_string(),
+                kind: LlmProviderKind::MockDemo,
+                display_name: LlmProviderKind::MockDemo.display_name().to_string(),
+                base_url: None,
+                default_model: LlmProviderKind::MockDemo.default_model().to_string(),
+                models: vec![
+                    "folio-mock-analyst-v1".to_string(),
+                    "folio-mock-fast-v1".to_string(),
+                ],
+                credential_ref: CredentialRef::llm_provider("mock-demo").unwrap(),
+                masked_key_preview: None,
+                is_primary: !has_primary,
+                is_fast: !out.iter().any(|p| p.is_fast),
+                fast_model: Some("folio-mock-fast-v1".to_string()),
+                anthropic_version: None,
+            });
+        }
+        out
+    }
+
+    pub async fn load_llm_config_for_role(&self, role: ModelRole) -> LlmProviderConfig {
+        let profiles = self.list_llm_profiles().await;
+        match role {
+            ModelRole::Primary => profiles
+                .iter()
+                .find(|p| p.is_primary)
+                .or_else(|| profiles.first())
+                .map(|p| p.to_config(None))
+                .unwrap_or_else(mock_demo_llm_config),
+            ModelRole::Fast => {
+                if let Some(fast_prof) = profiles.iter().find(|p| p.is_fast) {
+                    return fast_prof.to_config(fast_prof.fast_model.as_deref());
+                }
+                profiles
+                    .iter()
+                    .find(|p| p.is_primary)
+                    .or_else(|| profiles.first())
+                    .map(|p| p.to_config(None))
+                    .unwrap_or_else(mock_demo_llm_config)
+            }
+        }
+    }
+
+    pub async fn load_active_llm_config(&self) -> LlmProviderConfig {
+        self.load_llm_config_for_role(ModelRole::Primary).await
+    }
+
+    #[allow(dead_code)]
+    pub async fn load_fast_llm_config(&self) -> LlmProviderConfig {
+        self.load_llm_config_for_role(ModelRole::Fast).await
+    }
+
+    pub async fn upsert_llm_profile(
         &self,
-        kind: LlmProviderKind,
-        model: String,
-        base_url: Option<String>,
-        api_key_opt: Option<String>,
-    ) -> Result<LlmProviderConfig, String> {
-        let id = format!("llm-{}", kind.as_str());
+        input: UpsertLlmProfileInput,
+    ) -> Result<LlmProviderProfile, String> {
+        let dao = ProviderDao::new(&self.storage);
+        let id = input
+            .id
+            .as_deref()
+            .map(sanitize_profile_id)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                let suffix = &uuid::Uuid::new_v4().simple().to_string()[..6];
+                format!("llm-{}-{suffix}", input.kind.as_str())
+            });
+
         let cred_ref = CredentialRef::llm_provider(&id).map_err(|e| e.to_string())?;
-        if let Some(raw_key) = api_key_opt
+        if let Some(raw_key) = input
+            .api_key
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -666,43 +824,336 @@ impl AppServices {
                 .map_err(|e| e.to_string())?;
         }
 
+        let existing = dao.get(&id).await.ok().flatten();
+        let existing_meta: LlmProviderProfileMeta = existing
+            .as_ref()
+            .and_then(|r| r.capabilities_json.as_deref())
+            .and_then(|raw| serde_json::from_str::<LlmProviderProfileMeta>(raw).ok())
+            .unwrap_or_default();
+
+        let clean_model = {
+            let trimmed = input.default_model.trim();
+            if trimmed.is_empty() {
+                input.kind.default_model().to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+
+        let mut models = Vec::new();
+        for m in input.models {
+            let clean = m.trim().to_string();
+            if !clean.is_empty() && !models.contains(&clean) {
+                models.push(clean);
+            }
+        }
+        if !models.contains(&clean_model) {
+            models.insert(0, clean_model.clone());
+        }
+
+        let clean_fast_model = input
+            .fast_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or(existing_meta.fast_model);
+        if let Some(ref fm) = clean_fast_model
+            && !models.contains(fm)
+        {
+            models.push(fm.clone());
+        }
+
+        // 若设为 Fast 默认，先清除其他配置的 is_fast_default 标记
+        if input.set_as_fast {
+            let all = dao
+                .list_by_category(ProviderCategory::Llm)
+                .await
+                .unwrap_or_default();
+            for row in all {
+                if row.id != id
+                    && let Some(raw) = row.capabilities_json.as_deref()
+                    && let Ok(mut meta) = serde_json::from_str::<LlmProviderProfileMeta>(raw)
+                    && meta.is_fast_default
+                {
+                    meta.is_fast_default = false;
+                    if let Ok(json_str) = serde_json::to_string(&meta) {
+                        let _ = dao.update_capabilities(&row.id, &json_str).await;
+                    }
+                }
+            }
+        }
+
+        let meta = LlmProviderProfileMeta {
+            models,
+            is_fast_default: if input.set_as_fast {
+                true
+            } else {
+                existing_meta.is_fast_default
+            },
+            fast_model: if input.set_as_fast {
+                clean_fast_model.or_else(|| Some(clean_model.clone()))
+            } else {
+                clean_fast_model
+            },
+            anthropic_version: existing_meta.anthropic_version,
+        };
+        let meta_json = serde_json::to_string(&meta).map_err(|e| e.to_string())?;
         let now = now_iso8601();
-        let clean_base = base_url
+        let clean_base = input
+            .base_url
             .map(|b| b.trim().to_string())
             .filter(|b| !b.is_empty());
+        let display_name = {
+            let trimmed = input.display_name.trim();
+            if trimmed.is_empty() {
+                input.kind.display_name().to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+
+        let is_primary = if input.set_as_primary {
+            1
+        } else {
+            existing.as_ref().map(|r| r.is_default).unwrap_or(0)
+        };
 
         let record = ProviderConfigRecord {
             id: id.clone(),
             category: ProviderCategory::Llm.as_str().to_string(),
-            provider_kind: kind.as_str().to_string(),
-            display_name: kind.display_name().to_string(),
-            base_url: clean_base.clone(),
-            default_model: Some(model.trim().to_string()),
+            provider_kind: input.kind.as_str().to_string(),
+            display_name,
+            base_url: clean_base,
+            default_model: Some(clean_model),
             credential_ref: cred_ref.as_str().to_string(),
-            capabilities_json: None,
+            capabilities_json: Some(meta_json),
             is_enabled: 1,
-            is_default: 1,
-            created_at: now.clone(),
+            is_default: is_primary,
+            created_at: existing
+                .map(|r| r.created_at)
+                .unwrap_or_else(|| now.clone()),
             updated_at: now,
         };
-        ProviderDao::new(&self.storage)
-            .upsert(&record)
+        dao.upsert(&record).await.map_err(|e| e.to_string())?;
+        Ok(self.parse_profile_record(record))
+    }
+
+    #[allow(dead_code)]
+    pub async fn delete_llm_profile(&self, id: &str) -> Result<(), String> {
+        if id == "mock-demo" {
+            return Err("内置离线演示模式不可删除".to_string());
+        }
+        let dao = ProviderDao::new(&self.storage);
+        if let Some(rec) = dao.get(id).await.map_err(|e| e.to_string())?
+            && let Ok(cred) = CredentialRef::parse(&rec.credential_ref)
+        {
+            let _ = self.credentials.delete_secret(&cred);
+        }
+        dao.delete(id).await.map_err(|e| e.to_string())
+    }
+
+    #[allow(dead_code)]
+    pub async fn set_primary_llm_model(
+        &self,
+        profile_id: &str,
+        model: &str,
+    ) -> Result<LlmProviderConfig, String> {
+        let model = model.trim();
+        if model.is_empty() {
+            return Err("模型 ID 不能为空".to_string());
+        }
+        if profile_id == "mock-demo" {
+            return self
+                .save_llm_provider(LlmProviderKind::MockDemo, model.to_string(), None, None)
+                .await;
+        }
+        let dao = ProviderDao::new(&self.storage);
+        let rec = dao
+            .get(profile_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("未找到配置 `{profile_id}`"))?;
+        let mut prof = self.parse_profile_record(rec);
+        if !prof.models.iter().any(|m| m == model) {
+            prof.models.push(model.to_string());
+        }
+        let meta = LlmProviderProfileMeta {
+            models: prof.models,
+            is_fast_default: prof.is_fast,
+            fast_model: prof.fast_model,
+            anthropic_version: prof.anthropic_version,
+        };
+        if let Ok(json_str) = serde_json::to_string(&meta) {
+            dao.update_capabilities(profile_id, &json_str)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        dao.update_default_model(profile_id, model)
+            .await
+            .map_err(|e| e.to_string())?;
+        dao.set_default(ProviderCategory::Llm, profile_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(self.load_llm_config_for_role(ModelRole::Primary).await)
+    }
+
+    #[allow(dead_code)]
+    pub async fn set_fast_llm_model(
+        &self,
+        profile_id: &str,
+        model: &str,
+    ) -> Result<LlmProviderConfig, String> {
+        let model = model.trim();
+        if model.is_empty() {
+            return Err("Fast 模型 ID 不能为空".to_string());
+        }
+        let dao = ProviderDao::new(&self.storage);
+        let all = dao
+            .list_by_category(ProviderCategory::Llm)
             .await
             .map_err(|e| e.to_string())?;
 
-        Ok(LlmProviderConfig {
+        if profile_id == "mock-demo" {
+            for row in all {
+                if let Some(raw) = row.capabilities_json.as_deref()
+                    && let Ok(mut meta) = serde_json::from_str::<LlmProviderProfileMeta>(raw)
+                    && meta.is_fast_default
+                {
+                    meta.is_fast_default = false;
+                    if let Ok(json_str) = serde_json::to_string(&meta) {
+                        let _ = dao.update_capabilities(&row.id, &json_str).await;
+                    }
+                }
+            }
+            let saved = self
+                .upsert_llm_profile(UpsertLlmProfileInput {
+                    id: Some("mock-demo".to_string()),
+                    kind: LlmProviderKind::MockDemo,
+                    display_name: LlmProviderKind::MockDemo.display_name().to_string(),
+                    base_url: None,
+                    default_model: LlmProviderKind::MockDemo.default_model().to_string(),
+                    models: vec![
+                        "folio-mock-analyst-v1".to_string(),
+                        "folio-mock-fast-v1".to_string(),
+                    ],
+                    api_key: None,
+                    set_as_primary: false,
+                    set_as_fast: true,
+                    fast_model: Some(model.to_string()),
+                })
+                .await?;
+            return Ok(saved.to_config(Some(model)));
+        }
+
+        let rec = dao
+            .get(profile_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("未找到配置 `{profile_id}`"))?;
+        for row in all {
+            if row.id != profile_id
+                && let Some(raw) = row.capabilities_json.as_deref()
+                && let Ok(mut meta) = serde_json::from_str::<LlmProviderProfileMeta>(raw)
+                && meta.is_fast_default
+            {
+                meta.is_fast_default = false;
+                if let Ok(json_str) = serde_json::to_string(&meta) {
+                    let _ = dao.update_capabilities(&row.id, &json_str).await;
+                }
+            }
+        }
+        let mut prof = self.parse_profile_record(rec);
+        if !prof.models.iter().any(|m| m == model) {
+            prof.models.push(model.to_string());
+        }
+        let meta = LlmProviderProfileMeta {
+            models: prof.models,
+            is_fast_default: true,
+            fast_model: Some(model.to_string()),
+            anthropic_version: prof.anthropic_version,
+        };
+        let json_str = serde_json::to_string(&meta).map_err(|e| e.to_string())?;
+        dao.update_capabilities(profile_id, &json_str)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(self.load_llm_config_for_role(ModelRole::Fast).await)
+    }
+
+    #[allow(dead_code)]
+    pub async fn fetch_models_for_profile(
+        &self,
+        kind: LlmProviderKind,
+        base_url: Option<String>,
+        profile_id_opt: Option<String>,
+        transient_key_opt: Option<String>,
+    ) -> Result<Vec<String>, String> {
+        let id = profile_id_opt
+            .as_deref()
+            .map(sanitize_profile_id)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("llm-{}", kind.as_str()));
+        let cred_ref = CredentialRef::llm_provider(&id).map_err(|e| e.to_string())?;
+        let secret = transient_key_opt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| SecretString::new(s.to_owned().into_boxed_str()))
+            .or_else(|| self.credentials.get_secret(&cred_ref).ok().flatten());
+
+        let cfg = LlmProviderConfig {
             id,
             kind,
             display_name: kind.display_name().to_string(),
-            base_url: clean_base,
-            model: model.trim().to_string(),
+            base_url: base_url.filter(|s| !s.trim().is_empty()),
+            model: kind.default_model().to_string(),
             credential_ref: cred_ref,
             anthropic_version: None,
-        })
+        };
+        fetch_remote_models(&cfg, secret.as_ref())
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn save_llm_provider(
+        &self,
+        kind: LlmProviderKind,
+        model: String,
+        base_url: Option<String>,
+        api_key_opt: Option<String>,
+    ) -> Result<LlmProviderConfig, String> {
+        let id = format!("llm-{}", kind.as_str());
+        let saved = self
+            .upsert_llm_profile(UpsertLlmProfileInput {
+                id: Some(id),
+                kind,
+                display_name: kind.display_name().to_string(),
+                base_url,
+                default_model: model.clone(),
+                models: vec![model],
+                api_key: api_key_opt,
+                set_as_primary: true,
+                set_as_fast: false,
+                fast_model: None,
+            })
+            .await?;
+        Ok(saved.to_config(None))
     }
 
     pub async fn test_llm_connection(
         &self,
+        kind: LlmProviderKind,
+        model: String,
+        base_url: Option<String>,
+        transient_key: Option<String>,
+    ) -> ConnectionTestReport {
+        self.test_llm_profile_connection(None, kind, model, base_url, transient_key)
+            .await
+    }
+
+    pub async fn test_llm_profile_connection(
+        &self,
+        profile_id_opt: Option<String>,
         kind: LlmProviderKind,
         model: String,
         base_url: Option<String>,
@@ -717,11 +1168,15 @@ impl AppServices {
                 streaming_ok: true,
                 streaming_detail: "Simulated streaming deltas active".to_string(),
                 tool_calling_ok: true,
-                tool_calling_detail: "All 23 typed tools verified offline".to_string(),
+                tool_calling_detail: "All 24 typed tools verified offline".to_string(),
             };
         }
 
-        let id = format!("llm-{}", kind.as_str());
+        let id = profile_id_opt
+            .as_deref()
+            .map(sanitize_profile_id)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("llm-{}", kind.as_str()));
         let cred_ref = CredentialRef::llm_provider(&id).unwrap();
         let secret = transient_key
             .as_deref()
@@ -741,6 +1196,454 @@ impl AppServices {
         };
 
         test_provider_connection(&cfg, secret.as_ref()).await
+    }
+
+    #[allow(dead_code)]
+    pub async fn explain_artifact_evidence(
+        &self,
+        artifact_id: &str,
+        evidence_id: &str,
+        force_refresh: bool,
+    ) -> Result<EvidenceExplanationRecord, String> {
+        let dao = ArtifactDao::new(&self.storage);
+        if !force_refresh
+            && let Ok(Some(existing)) = dao.get_evidence_explanation(evidence_id).await
+        {
+            return Ok(existing);
+        }
+        let art = dao
+            .get(artifact_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("未找到研究产物 `{artifact_id}`"))?;
+        let evs = dao
+            .list_evidence(artifact_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let ev = evs
+            .into_iter()
+            .find(|e| e.id == evidence_id)
+            .ok_or_else(|| format!("未找到证据记录 `{evidence_id}`"))?;
+
+        let cfg = self.load_fast_llm_config().await;
+        let secret = self.resolve_secret_for_config(&cfg);
+        let draft = explain_evidence_item(&cfg, secret.as_ref(), &ev, &art.title)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let record = EvidenceExplanationRecord {
+            evidence_id: draft.evidence_id,
+            artifact_id: artifact_id.to_string(),
+            verification_status: draft.verification_status.as_str().to_string(),
+            verification_note: Some(draft.verification_note),
+            explanation_markdown: draft.explanation_markdown,
+            model_id: draft.model_id,
+            generated_at: now_iso8601(),
+        };
+        dao.upsert_evidence_explanation(&record)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(record)
+    }
+
+    #[allow(dead_code)]
+    pub async fn batch_explain_artifact_evidences(
+        &self,
+        artifact_id: &str,
+    ) -> Result<Vec<EvidenceExplanationRecord>, String> {
+        let dao = ArtifactDao::new(&self.storage);
+        let art = dao
+            .get(artifact_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("未找到研究产物 `{artifact_id}`"))?;
+        let evs = dao
+            .list_evidence(artifact_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        if evs.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let cfg = self.load_fast_llm_config().await;
+        let secret = self.resolve_secret_for_config(&cfg);
+        let drafts = audit_artifact_evidences_batch(&cfg, secret.as_ref(), &evs, &art.title).await;
+
+        let mut saved = Vec::new();
+        for res in drafts {
+            match res {
+                Ok(draft) => {
+                    let rec = EvidenceExplanationRecord {
+                        evidence_id: draft.evidence_id,
+                        artifact_id: artifact_id.to_string(),
+                        verification_status: draft.verification_status.as_str().to_string(),
+                        verification_note: Some(draft.verification_note),
+                        explanation_markdown: draft.explanation_markdown,
+                        model_id: draft.model_id,
+                        generated_at: now_iso8601(),
+                    };
+                    dao.upsert_evidence_explanation(&rec)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    saved.push(rec);
+                }
+                Err(err) => return Err(err.to_string()),
+            }
+        }
+        Ok(saved)
+    }
+
+    #[allow(dead_code)]
+    pub async fn quick_explain_financial_cell(
+        &self,
+        symbol: &str,
+        metric: &str,
+        period: &str,
+        value: &str,
+        history_summary: &str,
+    ) -> Result<FastInsightRecord, String> {
+        let cache_key = format!(
+            "cell:{}:{}:{}",
+            symbol.trim().to_uppercase(),
+            metric.trim().to_ascii_lowercase(),
+            period.trim()
+        );
+        let insight_dao = FastInsightDao::new(&self.storage);
+        if let Ok(Some(cached)) = insight_dao.get_fresh(&cache_key).await {
+            return Ok(cached);
+        }
+
+        let cfg = self.load_fast_llm_config().await;
+        let secret = self.resolve_secret_for_config(&cfg);
+        let (summary, sentiment) = explain_financial_cell(
+            &cfg,
+            secret.as_ref(),
+            symbol,
+            metric,
+            period,
+            value,
+            history_summary,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+        insight_dao
+            .upsert(NewFastInsight {
+                cache_key: &cache_key,
+                task_kind: "financial_cell",
+                symbol: Some(symbol),
+                summary_text: &summary,
+                sentiment: sentiment.as_deref(),
+                model_id: &cfg.model,
+                ttl: chrono::Duration::hours(12),
+            })
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    #[allow(dead_code)]
+    pub async fn load_cached_watchlist_notes(&self) -> HashMap<String, WatchlistFastNote> {
+        let rows = FastInsightDao::new(&self.storage)
+            .list_fresh_by_kind("watchlist_scan")
+            .await
+            .unwrap_or_default();
+        let mut out = HashMap::new();
+        for rec in rows {
+            if let Some(sym) = rec.symbol {
+                out.entry(sym.clone()).or_insert(WatchlistFastNote {
+                    symbol: sym,
+                    summary_text: rec.summary_text,
+                    sentiment: rec.sentiment.unwrap_or_else(|| "neutral".to_string()),
+                    model_id: rec.model_id,
+                    created_at: rec.created_at,
+                });
+            }
+        }
+        out
+    }
+
+    #[allow(dead_code)]
+    pub async fn run_watchlist_fast_scan(
+        &self,
+    ) -> Result<(Vec<WatchlistFastNote>, String), String> {
+        let items = self.load_watchlist().await;
+        if items.is_empty() {
+            return Err("自选股列表为空，请先添加标的".to_string());
+        }
+
+        let mut scan_inputs = Vec::new();
+        let mut evidences = Vec::new();
+        for item in items.iter().take(20) {
+            let sym = Symbol::new(&item.symbol);
+            let quote = self
+                .finance
+                .quote(&sym, CancellationToken::new())
+                .await
+                .ok();
+            let news = self
+                .finance
+                .stock_news(&sym, 3, CancellationToken::new())
+                .await
+                .unwrap_or_default();
+            let cur = quote
+                .as_ref()
+                .map(|q| folio_finance::currency_symbol(&q.currency))
+                .unwrap_or("$");
+            let price_text = quote
+                .as_ref()
+                .map(|q| format!("{cur}{:.2}", q.price))
+                .unwrap_or_else(|| "-".to_string());
+            let change_pct_text = quote
+                .as_ref()
+                .and_then(|q| q.change_percent)
+                .map(|p| format!("{p:+.2}%"))
+                .unwrap_or_else(|| "-".to_string());
+
+            if let Some(ref q) = quote {
+                evidences.push(EvidenceRefRecord {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    artifact_id: String::new(),
+                    symbol: sym.as_str().to_string(),
+                    metric: "Spot Price & Change".to_string(),
+                    value_text: format!("{price_text} ({change_pct_text})"),
+                    currency: Some(q.currency.clone()),
+                    period: Some("Realtime".to_string()),
+                    fiscal_year: None,
+                    formula: None,
+                    source: q.source.clone(),
+                    endpoint: q.endpoint.clone(),
+                    retrieved_at: q.retrieved_at.to_rfc3339(),
+                });
+            }
+
+            scan_inputs.push(WatchlistScanInputItem {
+                symbol: item.symbol.clone(),
+                display_name: item
+                    .display_name
+                    .clone()
+                    .unwrap_or_else(|| item.symbol.clone()),
+                price_text,
+                change_pct_text,
+                news_headlines: news.into_iter().map(|n| n.title).collect(),
+            });
+        }
+
+        let input_by_symbol: HashMap<String, WatchlistScanInputItem> = scan_inputs
+            .iter()
+            .cloned()
+            .map(|item| (item.symbol.clone(), item))
+            .collect();
+        let cfg = self.load_fast_llm_config().await;
+        let secret = self.resolve_secret_for_config(&cfg);
+        let notes = scan_watchlist_movers(&cfg, secret.as_ref(), scan_inputs).await;
+
+        let insight_dao = FastInsightDao::new(&self.storage);
+        let now = now_iso8601();
+        let mut out_notes = Vec::new();
+        let mut md = format!(
+            "# 自选股快速巡检简报\n\n> 生成模型: `{}` · 扫描标的: {} 只 · 时间: {}\n\n| 标的 | 最新价 | 涨跌幅 | 信号 | 一句话驱动归因 |\n|---|---:|---:|---|---|\n",
+            cfg.model,
+            notes.len(),
+            now.chars().take(19).collect::<String>()
+        );
+
+        for note in notes {
+            let Some(inp) = input_by_symbol.get(&note.symbol) else {
+                continue;
+            };
+            let cache_key = format!("wl_scan:{}", note.symbol);
+            let _ = insight_dao
+                .upsert(NewFastInsight {
+                    cache_key: &cache_key,
+                    task_kind: "watchlist_scan",
+                    symbol: Some(&note.symbol),
+                    summary_text: &note.summary_text,
+                    sentiment: Some(&note.sentiment),
+                    model_id: &note.model_id,
+                    ttl: chrono::Duration::hours(6),
+                })
+                .await;
+
+            let badge = match note.sentiment.as_str() {
+                "positive" => "偏多",
+                "caution" => "留意",
+                _ => "中性",
+            };
+            let clean_summary = note.summary_text.replace('|', "/");
+            md.push_str(&format!(
+                "| {} ({}) | {} | {} | {} | {} |\n",
+                note.symbol,
+                inp.display_name,
+                inp.price_text,
+                inp.change_pct_text,
+                badge,
+                clean_summary
+            ));
+
+            out_notes.push(WatchlistFastNote {
+                symbol: note.symbol,
+                summary_text: note.summary_text,
+                sentiment: note.sentiment,
+                model_id: note.model_id,
+                created_at: now.clone(),
+            });
+        }
+
+        let artifact_id = format!("art-{}", uuid::Uuid::new_v4().simple());
+        for ev in &mut evidences {
+            ev.artifact_id = artifact_id.clone();
+        }
+        let art = ArtifactRecord {
+            id: artifact_id.clone(),
+            session_id: None,
+            symbol: out_notes.first().map(|n| n.symbol.clone()),
+            kind: ArtifactKind::ResearchReport.as_str().to_string(),
+            title: format!(
+                "自选股快速巡检简报 ({})",
+                now.chars().take(10).collect::<String>()
+            ),
+            content_json: serde_json::json!({
+                "kind": "watchlist_fast_scan",
+                "model": cfg.model,
+                "count": out_notes.len(),
+            })
+            .to_string(),
+            markdown_body: Some(md),
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        ArtifactDao::new(&self.storage)
+            .save_with_evidence(&art, &evidences)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        Ok((out_notes, artifact_id))
+    }
+
+    #[allow(dead_code)]
+    pub async fn export_artifact_markdown(&self, artifact_id: &str) -> Result<PathBuf, String> {
+        let (art, evs, exps) = self
+            .load_artifact_detail_with_explanations(artifact_id)
+            .await
+            .ok_or_else(|| format!("未找到研究产物 `{artifact_id}`"))?;
+        let export_dir = self.data_dir.join("exports");
+        std::fs::create_dir_all(&export_dir).map_err(|e| e.to_string())?;
+
+        let sym_prefix = art
+            .symbol
+            .as_deref()
+            .unwrap_or("FOLIO")
+            .replace(['/', '\\', ' '], "_");
+        let short_id: String = art.id.chars().take(16).collect();
+        let out_path = export_dir.join(format!("{sym_prefix}-{short_id}.md"));
+
+        let mut content = format!(
+            "# {}\n\n- 标的: {}\n- 类型: {}\n- 导出时间: {}\n\n---\n\n{}\n",
+            art.title,
+            art.symbol.as_deref().unwrap_or("-"),
+            art.kind,
+            now_iso8601(),
+            art.markdown_body
+                .unwrap_or_else(|| format!("```json\n{}\n```", art.content_json))
+        );
+
+        if !evs.is_empty() {
+            content.push_str("\n---\n\n## 可验证证据链与审计说明\n\n");
+            for (idx, ev) in evs.iter().enumerate() {
+                let (status, note) = audit_evidence_record(ev);
+                content.push_str(&format!(
+                    "### [E{}] {} · {} ({})\n- 数值: `{}`\n- 来源: `{}` · 接口: `{}`\n- 核验状态: **{}** ({})\n",
+                    idx + 1,
+                    ev.symbol,
+                    ev.metric,
+                    ev.period.as_deref().unwrap_or("-"),
+                    ev.value_text,
+                    ev.source,
+                    ev.endpoint,
+                    status.label_zh(),
+                    note
+                ));
+                if let Some(ref formula) = ev.formula {
+                    content.push_str(&format!("- 计算公式: `{formula}`\n"));
+                }
+                if let Some(exp) = exps.get(&ev.id) {
+                    content.push_str(&format!(
+                        "\n> 模型辅助解读 ({}):\n\n{}\n",
+                        exp.model_id, exp.explanation_markdown
+                    ));
+                }
+                content.push('\n');
+            }
+        }
+
+        std::fs::write(&out_path, content).map_err(|e| e.to_string())?;
+        Ok(out_path)
+    }
+
+    #[allow(dead_code)]
+    pub async fn load_recent_sessions(&self, limit: i64) -> Vec<SessionRecord> {
+        SessionDao::new(&self.storage)
+            .list_recent(limit)
+            .await
+            .unwrap_or_default()
+    }
+
+    #[allow(dead_code)]
+    pub async fn load_session_events(&self, session_id: &str) -> Vec<AgentEventRecord> {
+        SessionDao::new(&self.storage)
+            .list_events(session_id)
+            .await
+            .unwrap_or_default()
+    }
+
+    #[allow(dead_code)]
+    pub async fn auto_title_session(
+        &self,
+        session_id: &str,
+        first_prompt: &str,
+        symbol: Option<&str>,
+    ) -> Option<String> {
+        let cfg = self.load_fast_llm_config().await;
+        let secret = self.resolve_secret_for_config(&cfg);
+        let title = generate_session_title(&cfg, secret.as_ref(), first_prompt, symbol).await;
+        if SessionDao::new(&self.storage)
+            .update_title(session_id, &title)
+            .await
+            .is_ok()
+        {
+            Some(title)
+        } else {
+            None
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn budget_policy(&self) -> BudgetPolicy {
+        self.agent_budget
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    #[allow(dead_code)]
+    pub fn update_budget_policy(&self, policy: BudgetPolicy) -> Result<BudgetPolicy, String> {
+        let clamped = BudgetPolicy {
+            max_turns: policy.max_turns.clamp(4, 48),
+            max_tool_calls: policy.max_tool_calls.clamp(8, 96),
+            max_total_tokens: policy.max_total_tokens.clamp(50_000, 2_000_000),
+            step_timeout_secs: policy.step_timeout_secs.clamp(15, 180),
+            total_timeout_secs: policy.total_timeout_secs.clamp(60, 900),
+            require_approval_for_writes: policy.require_approval_for_writes,
+        };
+        if let Ok(mut guard) = self.agent_budget.lock() {
+            *guard = clamped.clone();
+        }
+        let json = serde_json::to_string_pretty(&clamped).map_err(|e| e.to_string())?;
+        if let Some(parent) = self.budget_config_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::write(&self.budget_config_path, json).map_err(|e| e.to_string())?;
+        Ok(clamped)
     }
 
     pub async fn validate_and_save_fmp_key(
@@ -922,4 +1825,25 @@ fn resolve_data_dir() -> PathBuf {
             .join("folio");
     }
     PathBuf::from(".folio-data")
+}
+
+fn mock_demo_llm_config() -> LlmProviderConfig {
+    LlmProviderConfig {
+        id: "mock-demo".to_string(),
+        kind: LlmProviderKind::MockDemo,
+        display_name: "Mock Research Demo (No Key)".to_string(),
+        base_url: None,
+        model: LlmProviderKind::MockDemo.default_model().to_string(),
+        credential_ref: CredentialRef::llm_provider("mock-demo").unwrap(),
+        anthropic_version: None,
+    }
+}
+
+fn sanitize_profile_id(raw: &str) -> String {
+    raw.trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(40)
+        .collect()
 }

@@ -117,6 +117,7 @@ impl AgentBackend for MockAgentBackend {
             approval_gate: Arc::clone(&self.approval_gate),
             current_plan: Arc::clone(&current_plan),
             plan_edited_by_agent,
+            session_evidences: Arc::new(Mutex::new(Vec::new())),
         });
 
         let mut steps = initial_plan.steps;

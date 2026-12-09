@@ -290,6 +290,7 @@ fn run_sandbox_smoke(services: Arc<AppServices>) -> anyhow::Result<()> {
             approval_gate: Arc::new(folio_agent::tools::AutoApproveGate),
             current_plan: Arc::new(std::sync::Mutex::new(folio_agent::ResearchPlan::default())),
             plan_edited_by_agent: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            session_evidences: Arc::new(std::sync::Mutex::new(Vec::new())),
         });
 
         let now = folio_storage::now_iso8601();

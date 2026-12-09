@@ -580,6 +580,7 @@ impl AgentBackend for RigBackend {
             approval_gate: Arc::clone(&self.approval_gate),
             current_plan: Arc::clone(&current_plan),
             plan_edited_by_agent: Arc::clone(&plan_edited_by_agent),
+            session_evidences: Arc::new(Mutex::new(Vec::new())),
         });
 
         let mut full_preamble = request.system_preamble.clone();

@@ -104,11 +104,49 @@ pub async fn run_create_research_report(
     input: CreateResearchReportInput,
 ) -> Result<ToolOutput, String> {
     let sym = Symbol::new(&input.symbol);
-    let evidence_refs: Vec<EvidenceRef> = input
-        .evidence
-        .unwrap_or_default()
-        .into_iter()
-        .map(|item| {
+    let session_pool: Vec<EvidenceRef> = env
+        .session_evidences
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+
+    let mut evidence_refs: Vec<EvidenceRef> = Vec::new();
+    let mut seen_keys = std::collections::HashSet::<String>::new();
+
+    for item in input.evidence.unwrap_or_default() {
+        let matched = find_matching_session_evidence(
+            &session_pool,
+            sym.as_str(),
+            &item.metric,
+            &item.value,
+            item.period.as_deref(),
+        );
+        let ev = if let Some(real_ev) = matched {
+            EvidenceRef {
+                id: uuid::Uuid::new_v4().to_string(),
+                symbol: real_ev.symbol.clone(),
+                metric: real_ev.metric.clone(),
+                value_text: real_ev.value_text.clone(),
+                currency: item.currency.or_else(|| real_ev.currency.clone()),
+                period: item.period.or_else(|| real_ev.period.clone()),
+                fiscal_year: item.fiscal_year.or(real_ev.fiscal_year),
+                formula: item.formula.or_else(|| real_ev.formula.clone()),
+                source: real_ev.source.clone(),
+                endpoint: real_ev.endpoint.clone(),
+                origin_kind: real_ev.origin_kind.clone(),
+                retrieved_at: real_ev.retrieved_at,
+            }
+        } else {
+            let inferred_origin = if item.source.as_deref().is_some_and(|s| s.contains("User"))
+                || item
+                    .endpoint
+                    .as_deref()
+                    .is_some_and(|e| e.contains("assumption"))
+            {
+                DataOriginKind::UserAssumption
+            } else {
+                DataOriginKind::ModelEstimate
+            };
             make_evidence(
                 sym.as_str(),
                 &item.metric,
@@ -117,12 +155,32 @@ pub async fn run_create_research_report(
                 item.period,
                 item.fiscal_year,
                 item.formula,
-                item.source.as_deref().unwrap_or("FMP"),
+                item.source.as_deref().unwrap_or("Agent Synthesis"),
                 item.endpoint.as_deref().unwrap_or("research-synthesis"),
-                DataOriginKind::HistoricalFiling,
+                inferred_origin,
             )
-        })
-        .collect();
+        };
+        let key = evidence_dedup_key(&ev);
+        if seen_keys.insert(key) {
+            evidence_refs.push(ev);
+        }
+    }
+
+    // 自动补录本次会话中针对同一标的已验证的底层数据与计算证据（上限补足至 12 条，去重）
+    for real_ev in session_pool
+        .iter()
+        .filter(|e| e.symbol.eq_ignore_ascii_case(sym.as_str()))
+    {
+        if evidence_refs.len() >= 12 {
+            break;
+        }
+        let key = evidence_dedup_key(real_ev);
+        if seen_keys.insert(key) {
+            let mut cloned = real_ev.clone();
+            cloned.id = uuid::Uuid::new_v4().to_string();
+            evidence_refs.push(cloned);
+        }
+    }
 
     let artifact_id = env
         .persist_artifact(
@@ -353,4 +411,46 @@ pub async fn run_read_artifact(
             "updated_at": rec.updated_at,
         }),
     })
+}
+
+fn find_matching_session_evidence<'a>(
+    pool: &'a [EvidenceRef],
+    symbol: &str,
+    metric: &str,
+    value: &str,
+    period: Option<&str>,
+) -> Option<&'a EvidenceRef> {
+    let norm_metric = metric.trim().to_ascii_lowercase();
+    let norm_val = value.trim().replace(',', "").to_ascii_lowercase();
+    pool.iter().rev().find(|ev| {
+        if !ev.symbol.eq_ignore_ascii_case(symbol) {
+            return false;
+        }
+        let ev_metric = ev.metric.trim().to_ascii_lowercase();
+        let metric_match = ev_metric == norm_metric
+            || ev_metric.contains(&norm_metric)
+            || norm_metric.contains(&ev_metric);
+        let period_match = match (period, ev.period.as_deref()) {
+            (Some(a), Some(b)) => a.trim().eq_ignore_ascii_case(b.trim()),
+            _ => true,
+        };
+        let ev_val = ev.value_text.trim().replace(',', "").to_ascii_lowercase();
+        let value_match =
+            ev_val == norm_val || ev_val.contains(&norm_val) || norm_val.contains(&ev_val);
+        metric_match && (period_match || value_match)
+    })
+}
+
+fn evidence_dedup_key(ev: &EvidenceRef) -> String {
+    format!(
+        "{}|{}|{}|{}",
+        ev.symbol.to_ascii_uppercase(),
+        ev.metric.trim().to_ascii_lowercase(),
+        ev.period
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase(),
+        ev.value_text.trim().to_ascii_lowercase()
+    )
 }

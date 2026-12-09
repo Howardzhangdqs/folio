@@ -1,6 +1,7 @@
 pub mod backend;
 pub mod context;
 pub mod events;
+pub mod fast_tasks;
 pub mod mock_backend;
 pub mod models;
 pub mod output_store;
@@ -15,6 +16,12 @@ pub use context::KernelPromptContext;
 pub use events::{
     AgentEvent, ApprovalDecision, ApprovalRequest, ArtifactSummary, PlanStep, PlanStepStatus,
     ResearchPlan, TokenUsage, ToolCallEvent, ToolResultEvent,
+};
+pub use fast_tasks::{
+    EvidenceExplanationDraft, EvidenceVerificationStatus, WatchlistScanInputItem,
+    WatchlistScanNote, audit_artifact_evidences_batch, audit_evidence_record,
+    explain_evidence_item, explain_financial_cell, generate_session_title, scan_watchlist_movers,
+    summarize_stock_news_batch,
 };
 pub use mock_backend::{MockAgentBackend, MockFaultMode};
 pub use models::{
@@ -89,6 +96,7 @@ mod tests {
             approval_gate: Arc::new(tools::AutoApproveGate),
             current_plan: Arc::new(Mutex::new(ResearchPlan::default())),
             plan_edited_by_agent: Arc::new(AtomicBool::new(false)),
+            session_evidences: Arc::new(Mutex::new(Vec::new())),
         });
 
         for kind in [
@@ -328,6 +336,7 @@ mod tests {
             approval_gate: Arc::new(RejectAllGate),
             current_plan: Arc::new(Mutex::new(ResearchPlan::default())),
             plan_edited_by_agent: Arc::new(AtomicBool::new(false)),
+            session_evidences: Arc::new(Mutex::new(Vec::new())),
         });
 
         // 1. get_watchlist
@@ -533,6 +542,7 @@ folio.emit_series("Curve", ["T0", "T1", "T2"], {"Baseline": [100.0, 105.0, 112.0
             approval_gate: Arc::new(tools::AutoApproveGate),
             current_plan: Arc::new(Mutex::new(ResearchPlan::default())),
             plan_edited_by_agent: Arc::new(AtomicBool::new(false)),
+            session_evidences: Arc::new(Mutex::new(Vec::new())),
         });
 
         // 构造超过 12 KiB 的 200 根模拟 K 线产物（含中文备注测试 UTF-8 截断安全）
@@ -708,6 +718,7 @@ folio.emit_series("Curve", ["T0", "T1", "T2"], {"Baseline": [100.0, 105.0, 112.0
             approval_gate: Arc::new(tools::AutoApproveGate),
             current_plan: Arc::new(Mutex::new(ResearchPlan::default())),
             plan_edited_by_agent: Arc::new(AtomicBool::new(false)),
+            session_evidences: Arc::new(Mutex::new(Vec::new())),
         });
         let cross_err = run_q(serde_json::json!({ "ref": "out-1", "op": "wc" }), other_env)
             .await
@@ -757,6 +768,7 @@ folio.emit_series("Curve", ["T0", "T1", "T2"], {"Baseline": [100.0, 105.0, 112.0
             approval_gate: Arc::new(tools::AutoApproveGate),
             current_plan: Arc::new(Mutex::new(dcf_plan)),
             plan_edited_by_agent: Arc::new(AtomicBool::new(false)),
+            session_evidences: Arc::new(Mutex::new(Vec::new())),
         });
 
         let out = tools::todo_tools::run_update_todo_list(
@@ -813,5 +825,97 @@ folio.emit_series("Curve", ["T0", "T1", "T2"], {"Baseline": [100.0, 105.0, 112.0
 
         let plain = "无思考标签的普通输出";
         assert_eq!(strip_think_blocks(plain), "无思考标签的普通输出");
+    }
+
+    #[tokio::test]
+    async fn fast_tasks_evidence_audit_and_watchlist_scan_work_offline() {
+        let cfg = test_provider_cfg();
+        let ev_fact = folio_storage::EvidenceRefRecord {
+            id: "ev-fact-1".to_string(),
+            artifact_id: "art-1".to_string(),
+            symbol: "NVDA".to_string(),
+            metric: "revenue".to_string(),
+            value_text: "130.50B".to_string(),
+            currency: Some("USD".to_string()),
+            period: Some("FY2025".to_string()),
+            fiscal_year: Some(2025),
+            formula: None,
+            source: "Financial Modeling Prep".to_string(),
+            endpoint: "income-statement".to_string(),
+            retrieved_at: "2026-12-09T02:00:00Z".to_string(),
+        };
+        let ev_calc = folio_storage::EvidenceRefRecord {
+            id: "ev-calc-1".to_string(),
+            artifact_id: "art-1".to_string(),
+            symbol: "NVDA".to_string(),
+            metric: "DCF Intrinsic Value".to_string(),
+            value_text: "$152.40".to_string(),
+            currency: Some("USD".to_string()),
+            period: Some("10Y".to_string()),
+            fiscal_year: None,
+            formula: Some("sum(PV(FCF)) + PV(TV)".to_string()),
+            source: "Folio DCF Engine".to_string(),
+            endpoint: "calculate_dcf".to_string(),
+            retrieved_at: "2026-12-09T02:00:00Z".to_string(),
+        };
+        let ev_synth = folio_storage::EvidenceRefRecord {
+            id: "ev-synth-1".to_string(),
+            artifact_id: "art-1".to_string(),
+            symbol: "NVDA".to_string(),
+            metric: "Custom Margin".to_string(),
+            value_text: "74.0%".to_string(),
+            currency: None,
+            period: Some("FY2025".to_string()),
+            fiscal_year: Some(2025),
+            formula: None,
+            source: "Agent Synthesis".to_string(),
+            endpoint: "research-synthesis".to_string(),
+            retrieved_at: "2026-12-09T02:00:00Z".to_string(),
+        };
+
+        assert_eq!(
+            audit_evidence_record(&ev_fact).0,
+            EvidenceVerificationStatus::VerifiedFact
+        );
+        assert_eq!(
+            audit_evidence_record(&ev_calc).0,
+            EvidenceVerificationStatus::DeterministicCalc
+        );
+        assert_eq!(
+            audit_evidence_record(&ev_synth).0,
+            EvidenceVerificationStatus::NeedsReview
+        );
+
+        let batch = audit_artifact_evidences_batch(
+            &cfg,
+            None,
+            &[ev_fact, ev_calc, ev_synth],
+            "NVDA 深度估值报告",
+        )
+        .await;
+        assert_eq!(batch.len(), 3);
+        for item in batch {
+            let draft = item.unwrap();
+            assert!(draft.explanation_markdown.contains("口径与含义"));
+        }
+
+        let scan = scan_watchlist_movers(
+            &cfg,
+            None,
+            vec![WatchlistScanInputItem {
+                symbol: "NVDA".to_string(),
+                display_name: "NVIDIA".to_string(),
+                price_text: "$140.50".to_string(),
+                change_pct_text: "+2.45%".to_string(),
+                news_headlines: vec!["Data center demand remains strong".to_string()],
+            }],
+        )
+        .await;
+        assert_eq!(scan.len(), 1);
+        assert_eq!(scan[0].sentiment, "positive");
+
+        let title =
+            generate_session_title(&cfg, None, "分析英伟达估值与现金流", Some("NVDA")).await;
+        assert!(title.contains("NVDA"));
     }
 }
