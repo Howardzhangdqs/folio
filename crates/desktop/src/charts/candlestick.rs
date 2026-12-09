@@ -2,9 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use gpui_kit::{
     Bounds, FontWeight, Hsla, IntoElement, ParentElement, PathBuilder, Pixels, Point, Styled,
-    canvas, div, fill,
-    prelude::FluentBuilder as _,
-    px, relative,
+    canvas, div, fill, prelude::FluentBuilder as _, px, relative,
 };
 use rust_decimal::prelude::ToPrimitive;
 
@@ -342,8 +340,14 @@ pub fn render_candlestick_canvas(props: CandlestickChartProps) -> impl IntoEleme
                                                 snap.bollinger_lower_20.get(src_idx),
                                             ) {
                                                 let x = chart_left + slot_w * (i as f32 + 0.5);
-                                                upper_pts.push(Point { x, y: price_to_y(*u) });
-                                                lower_pts.push(Point { x, y: price_to_y(*l) });
+                                                upper_pts.push(Point {
+                                                    x,
+                                                    y: price_to_y(*u),
+                                                });
+                                                lower_pts.push(Point {
+                                                    x,
+                                                    y: price_to_y(*l),
+                                                });
                                             }
                                         }
                                         if upper_pts.len() >= 2 {
@@ -535,7 +539,9 @@ pub fn render_candlestick_canvas(props: CandlestickChartProps) -> impl IntoEleme
                                             .map(price_to_y);
                                         let hy = hover_pos
                                             .map(|hp| hp.y)
-                                            .filter(|y| *y >= price_top && *y <= price_top + price_h)
+                                            .filter(|y| {
+                                                *y >= price_top && *y <= price_top + price_h
+                                            })
                                             .or(close_y);
 
                                         if let Some(y_line) = hy {

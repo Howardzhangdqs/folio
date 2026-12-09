@@ -4,10 +4,15 @@ use std::sync::{Arc, Mutex};
 use gpui_kit::{
     App, Bounds, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, ScrollEvent,
-    StatefulInteractiveElement, Styled, assets::IconName,
-    component::scroll::ScrollableElement, component::spinner::Spinner,
-    component::{Sizable as _, Size}, component::tooltip::Tooltip, div,
-    prelude::FluentBuilder as _, px, relative,
+    StatefulInteractiveElement, Styled,
+    assets::IconName,
+    component::scroll::ScrollableElement,
+    component::spinner::Spinner,
+    component::tooltip::Tooltip,
+    component::{Sizable as _, Size},
+    div,
+    prelude::FluentBuilder as _,
+    px, relative,
 };
 use rust_decimal::prelude::ToPrimitive;
 
@@ -367,58 +372,52 @@ pub fn render_chart_view(props: ChartViewProps<'_>, actions: ChartViewActions) -
         .flex_wrap()
         .gap_4()
         .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
-                        .child(
-                            div()
-                                .text_2xl()
-                                .font_weight(FontWeight::BOLD)
-                                .font_family(theme::mono_font())
-                                .text_color(chg_color)
-                                .child(price_str),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .child(
-                                    div()
-                                        .px_1p5()
-                                        .py(px(1.0))
-                                        .rounded_sm()
-                                        .font_family(theme::mono_font())
-                                        .bg(if is_up {
-                                            theme::gain_bg()
-                                        } else {
-                                            theme::loss_bg()
-                                        })
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(chg_color)
-                                        .child(format!(
-                                            "{chg_prefix} {chg_amt_str} ({chg_pct:+.2}%)"
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .px_1p5()
-                                        .py(px(1.0))
-                                        .rounded_sm()
-                                        .bg(theme::bg_elevated())
-                                        .text_xs()
-                                        .text_color(theme::text_muted())
-                                        .child(region.label_zh()),
-                                ),
-                        ),
-                ),
+            div().flex().items_center().gap_3().child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_2xl()
+                            .font_weight(FontWeight::BOLD)
+                            .font_family(theme::mono_font())
+                            .text_color(chg_color)
+                            .child(price_str),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py(px(1.0))
+                                    .rounded_sm()
+                                    .font_family(theme::mono_font())
+                                    .bg(if is_up {
+                                        theme::gain_bg()
+                                    } else {
+                                        theme::loss_bg()
+                                    })
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(chg_color)
+                                    .child(format!("{chg_prefix} {chg_amt_str} ({chg_pct:+.2}%)")),
+                            )
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py(px(1.0))
+                                    .rounded_sm()
+                                    .bg(theme::bg_elevated())
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child(region.label_zh()),
+                            ),
+                    ),
+            ),
         )
         .child(
             // 3 列 × 3 行紧凑盘口矩阵（高/低/开相对昨收独立着色）
@@ -600,11 +599,36 @@ pub fn render_chart_view(props: ChartViewProps<'_>, actions: ChartViewActions) -
             );
     } else {
         let overlay_items = [
-            ("MA5", props.show_sma5, theme::ma_sma5(), actions.on_toggle_sma5),
-            ("MA10", props.show_sma10, theme::ma_sma10(), actions.on_toggle_sma10),
-            ("MA20", props.show_sma20, theme::ma_sma20(), actions.on_toggle_sma20),
-            ("MA50", props.show_sma50, theme::ma_sma50(), actions.on_toggle_sma50),
-            ("BOLL", props.show_boll, theme::ma_sma20(), actions.on_toggle_boll),
+            (
+                "MA5",
+                props.show_sma5,
+                theme::ma_sma5(),
+                actions.on_toggle_sma5,
+            ),
+            (
+                "MA10",
+                props.show_sma10,
+                theme::ma_sma10(),
+                actions.on_toggle_sma10,
+            ),
+            (
+                "MA20",
+                props.show_sma20,
+                theme::ma_sma20(),
+                actions.on_toggle_sma20,
+            ),
+            (
+                "MA50",
+                props.show_sma50,
+                theme::ma_sma50(),
+                actions.on_toggle_sma50,
+            ),
+            (
+                "BOLL",
+                props.show_boll,
+                theme::ma_sma20(),
+                actions.on_toggle_boll,
+            ),
         ];
         for (idx, (label, active, color, toggle_cb)) in overlay_items.into_iter().enumerate() {
             left_controls = left_controls.child(
@@ -642,8 +666,8 @@ pub fn render_chart_view(props: ChartViewProps<'_>, actions: ChartViewActions) -
         }
     }
 
-    let viewport_modified = !props.chart_period.is_intraday()
-        && (props.pan_offset > 0 || props.visible_bars != 90);
+    let viewport_modified =
+        !props.chart_period.is_intraday() && (props.pan_offset > 0 || props.visible_bars != 90);
     let sym_tech = props.symbol.to_string();
     let period_lbl = props.chart_period.label();
     let on_ask_agent = actions.on_ask_agent;
@@ -806,11 +830,11 @@ pub fn render_chart_view(props: ChartViewProps<'_>, actions: ChartViewActions) -
                 c.date.as_str()
             };
             bar = bar
-                .child(
-                    div()
-                        .text_color(theme::text_muted())
-                        .child(format!("[{}] {}", props.chart_period.label(), time_disp)),
-                )
+                .child(div().text_color(theme::text_muted()).child(format!(
+                    "[{}] {}",
+                    props.chart_period.label(),
+                    time_disp
+                )))
                 .child(
                     div()
                         .text_color(theme::ma_sma5())
@@ -1195,8 +1219,7 @@ pub fn render_chart_view(props: ChartViewProps<'_>, actions: ChartViewActions) -
                     && ev.position.x >= b.origin.x
                     && ev.position.x <= b.origin.x + b.size.width
                 {
-                    let rel_x =
-                        ((ev.position.x - b.origin.x) / b.size.width).clamp(0.0, 0.9999);
+                    let rel_x = ((ev.position.x - b.origin.x) / b.size.width).clamp(0.0, 0.9999);
                     let idx = ((rel_x * point_count as f32).floor() as usize)
                         .min(point_count.saturating_sub(1));
                     on_hover_change(idx, ev.position, cx);
@@ -1217,44 +1240,46 @@ pub fn render_chart_view(props: ChartViewProps<'_>, actions: ChartViewActions) -
             .flex()
             .items_center()
             .gap_1()
-            .children([ChartSideRailTab::Tape, ChartSideRailTab::Overview].into_iter().map(
-                |tab| {
-                    let active = props.side_rail_tab == tab;
-                    let cb = Rc::clone(&on_tab);
-                    div()
-                        .id(("side-rail-tab", tab as usize))
-                        .flex_1()
-                        .py_1()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .text_center()
-                        .text_xs()
-                        .font_weight(if active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .bg(if active {
-                            theme::bg_active_tab()
-                        } else {
-                            theme::bg_root()
-                        })
-                        .border_b_2()
-                        .border_color(if active {
-                            theme::accent_primary()
-                        } else {
-                            theme::bg_root()
-                        })
-                        .hover(|s| s.bg(theme::bg_hover()))
-                        .text_color(if active {
-                            theme::text_primary()
-                        } else {
-                            theme::text_muted()
-                        })
-                        .on_click(move |_, _, cx| cb(tab, cx))
-                        .child(tab.label())
-                },
-            ));
+            .children(
+                [ChartSideRailTab::Tape, ChartSideRailTab::Overview]
+                    .into_iter()
+                    .map(|tab| {
+                        let active = props.side_rail_tab == tab;
+                        let cb = Rc::clone(&on_tab);
+                        div()
+                            .id(("side-rail-tab", tab as usize))
+                            .flex_1()
+                            .py_1()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_center()
+                            .text_xs()
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .bg(if active {
+                                theme::bg_active_tab()
+                            } else {
+                                theme::bg_root()
+                            })
+                            .border_b_2()
+                            .border_color(if active {
+                                theme::accent_primary()
+                            } else {
+                                theme::bg_root()
+                            })
+                            .hover(|s| s.bg(theme::bg_hover()))
+                            .text_color(if active {
+                                theme::text_primary()
+                            } else {
+                                theme::text_muted()
+                            })
+                            .on_click(move |_, _, cx| cb(tab, cx))
+                            .child(tab.label())
+                    }),
+            );
 
         let rail_body = match props.side_rail_tab {
             ChartSideRailTab::Tape => render_side_rail_tape(
@@ -1529,8 +1554,20 @@ fn render_side_rail_tape(
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(render_range_bar("今日区间", cur_sym, day_low, day_high, latest_price))
-                .child(render_range_bar("52周区间", cur_sym, yr_low, yr_high, latest_price))
+                .child(render_range_bar(
+                    "今日区间",
+                    cur_sym,
+                    day_low,
+                    day_high,
+                    latest_price,
+                ))
+                .child(render_range_bar(
+                    "52周区间",
+                    cur_sym,
+                    yr_low,
+                    yr_high,
+                    latest_price,
+                ))
                 .child(
                     div()
                         .flex()
@@ -1548,11 +1585,7 @@ fn render_side_rail_tape(
                                         .text_color(theme::gain_color())
                                         .child(format!("买量 {up_pct:.0}%")),
                                 )
-                                .child(
-                                    div()
-                                        .text_color(theme::text_muted())
-                                        .child("周期量能"),
-                                )
+                                .child(div().text_color(theme::text_muted()).child("周期量能"))
                                 .child(
                                     div()
                                         .font_family(theme::mono_font())
@@ -1628,12 +1661,7 @@ fn render_side_rail_overview(
             .justify_between()
             .text_xs()
             .child(div().text_color(theme::text_muted()).child(k))
-            .child(
-                div()
-                    .font_family(theme::mono_font())
-                    .text_color(c)
-                    .child(v),
-            )
+            .child(div().font_family(theme::mono_font()).text_color(c).child(v))
     };
 
     // 技术信号诊断
@@ -1667,10 +1695,7 @@ fn render_side_rail_overview(
         None => ("--".to_string(), theme::text_muted()),
     };
 
-    let kdj_signal = match (
-        sum.and_then(|s| s.kdj_k),
-        sum.and_then(|s| s.kdj_d),
-    ) {
+    let kdj_signal = match (sum.and_then(|s| s.kdj_k), sum.and_then(|s| s.kdj_d)) {
         (Some(k), Some(d)) if k > d => (format!("金叉 {k:.0}/{d:.0}"), theme::gain_color()),
         (Some(k), Some(d)) => (format!("死叉 {k:.0}/{d:.0}"), theme::loss_color()),
         _ => ("--".to_string(), theme::text_muted()),
@@ -1683,10 +1708,7 @@ fn render_side_rail_overview(
     ) {
         (Some(p), Some(u), Some(_)) if p >= u => ("触及上轨".to_string(), theme::gain_color()),
         (Some(p), Some(_), Some(l)) if p <= l => ("触及下轨".to_string(), theme::loss_color()),
-        (Some(_), Some(u), Some(l)) => (
-            format!("{cur_sym}{l:.1}~{u:.1}"),
-            theme::text_secondary(),
-        ),
+        (Some(_), Some(u), Some(l)) => (format!("{cur_sym}{l:.1}~{u:.1}"), theme::text_secondary()),
         _ => ("--".to_string(), theme::text_muted()),
     };
 

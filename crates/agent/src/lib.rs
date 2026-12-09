@@ -19,10 +19,14 @@ pub use events::{
 pub use mock_backend::{MockAgentBackend, MockFaultMode};
 pub use models::{
     AgentError, AgentOutcome, AgentRequest, BudgetPolicy, ConnectionTestReport, LlmProviderConfig,
-    LlmProviderKind, ToolOutput, WorkspaceCommand,
+    LlmProviderKind, LlmProviderProfile, LlmProviderProfileMeta, ModelRole, ToolOutput,
+    WorkspaceCommand,
 };
 pub use output_store::ToolOutputStore;
-pub use rig_backend::{RigBackend, test_provider_connection};
+pub use rig_backend::{
+    RigBackend, fetch_remote_models, run_lightweight_completion, strip_think_blocks,
+    test_provider_connection,
+};
 pub use runtime::AgentRuntime;
 pub use skills::{ResearchSkill, SkillsRegistry};
 pub use tools::todo_tools::{build_preset_plan, format_plan_for_prompt};
@@ -800,5 +804,14 @@ folio.emit_series("Curve", ["T0", "T1", "T2"], {"Baseline": [100.0, 105.0, 112.0
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn strip_think_blocks_removes_reasoning_tags_cleanly() {
+        let raw = "<think>内部推演过程\n第二行</think>\n\n**核心结论**：营收同比增长 38%。";
+        assert_eq!(strip_think_blocks(raw), "**核心结论**：营收同比增长 38%。");
+
+        let plain = "无思考标签的普通输出";
+        assert_eq!(strip_think_blocks(plain), "无思考标签的普通输出");
     }
 }

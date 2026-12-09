@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use gpui_kit::{
     AppContext, Context, Decorations, Entity, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Render,
-    ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Window,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Render, ScrollHandle,
+    StatefulInteractiveElement, Styled, Subscription, Window,
     assets::IconName,
     component::dock::{DockArea, DockLayout, DockPlacement, PanelId},
     component::input::{InputEvent, InputState},
@@ -276,14 +276,7 @@ impl FolioWorkspace {
         let active_symbol = "NVDA".to_string();
         let ws_entity = cx.entity().clone();
         let chart_panel = cx.new(|cx| {
-            WorkspaceTabPanel::new(
-                TabKey::Chart,
-                &active_symbol,
-                None,
-                &ws_entity,
-                None,
-                cx,
-            )
+            WorkspaceTabPanel::new(TabKey::Chart, &active_symbol, None, &ws_entity, None, cx)
         });
         let financials_panel = cx.new(|cx| {
             WorkspaceTabPanel::new(
@@ -945,9 +938,8 @@ impl FolioWorkspace {
         let ws_entity = cx.entity().clone();
         let sym = self.active_symbol.clone();
         let key_clone = key.clone();
-        let panel = cx.new(|cx| {
-            WorkspaceTabPanel::new(key_clone, &sym, hint, &ws_entity, services, cx)
-        });
+        let panel =
+            cx.new(|cx| WorkspaceTabPanel::new(key_clone, &sym, hint, &ws_entity, services, cx));
         self.open_panels.insert(key, panel.clone());
         panel
     }
@@ -1202,10 +1194,7 @@ impl FolioWorkspace {
 
     fn select_symbol(&mut self, sym: String, window: &mut Window, cx: &mut Context<Self>) {
         self.switch_active_symbol(sym, cx);
-        let has_visible_symbol_view = self
-            .visible_panel_keys
-            .keys()
-            .any(|k| k.is_symbol_bound());
+        let has_visible_symbol_view = self.visible_panel_keys.keys().any(|k| k.is_symbol_bound());
         if !has_visible_symbol_view {
             self.open_or_focus_tab(TabKey::Chart, window, cx);
         } else {
@@ -1854,7 +1843,12 @@ impl FolioWorkspace {
         cx.notify();
     }
 
-    pub(crate) fn load_intraday_data(&mut self, symbol: String, force: bool, cx: &mut Context<Self>) {
+    pub(crate) fn load_intraday_data(
+        &mut self,
+        symbol: String,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.is_loading_intraday && !force {
             return;
         }
@@ -4665,8 +4659,7 @@ impl FolioWorkspace {
                                     .border_1()
                                     .border_color(theme::border_subtle())
                                     .hover(|s| {
-                                        s.bg(theme::bg_hover())
-                                            .border_color(theme::border_strong())
+                                        s.bg(theme::bg_hover()).border_color(theme::border_strong())
                                     })
                                     .active(|s| s.bg(theme::bg_active_tab()))
                                     .flex()
@@ -4695,8 +4688,7 @@ impl FolioWorkspace {
                                     .border_1()
                                     .border_color(theme::border_subtle())
                                     .hover(|s| {
-                                        s.bg(theme::bg_hover())
-                                            .border_color(theme::border_strong())
+                                        s.bg(theme::bg_hover()).border_color(theme::border_strong())
                                     })
                                     .active(|s| s.bg(theme::bg_active_tab()))
                                     .flex()
@@ -4710,10 +4702,7 @@ impl FolioWorkspace {
                                             ws.apply_split_preset(window, cx);
                                         });
                                     })
-                                    .child(theme::icon_xs(
-                                        IconName::Columns2,
-                                        theme::accent_text(),
-                                    ))
+                                    .child(theme::icon_xs(IconName::Columns2, theme::accent_text()))
                                     .child("左右双栏对比"),
                             ),
                     ),
@@ -4725,7 +4714,9 @@ impl FolioWorkspace {
                     .border_color(theme::border_subtle())
                     .text_xs()
                     .text_color(theme::text_muted())
-                    .child("提示: 拖动标签可排序，拖至画布边缘可自由分屏，中键或点击 × 可关闭标签。"),
+                    .child(
+                        "提示: 拖动标签可排序，拖至画布边缘可自由分屏，中键或点击 × 可关闭标签。",
+                    ),
             )
     }
 }

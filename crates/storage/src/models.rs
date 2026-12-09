@@ -197,6 +197,29 @@ pub struct EvidenceRefRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct EvidenceExplanationRecord {
+    pub evidence_id: String,
+    pub artifact_id: String,
+    pub verification_status: String,
+    pub verification_note: Option<String>,
+    pub explanation_markdown: String,
+    pub model_id: String,
+    pub generated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct FastInsightRecord {
+    pub cache_key: String,
+    pub task_kind: String,
+    pub symbol: Option<String>,
+    pub summary_text: String,
+    pub sentiment: Option<String>,
+    pub model_id: String,
+    pub created_at: String,
+    pub expires_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct ToolAuditLogRecord {
     pub id: i64,
     pub session_id: String,

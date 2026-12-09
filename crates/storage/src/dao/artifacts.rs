@@ -1,5 +1,5 @@
 use crate::db::{StorageError, StoragePool};
-use crate::models::{ArtifactRecord, EvidenceRefRecord, now_iso8601};
+use crate::models::{ArtifactRecord, EvidenceExplanationRecord, EvidenceRefRecord, now_iso8601};
 
 pub struct ArtifactDao<'a> {
     pool: &'a StoragePool,
@@ -130,5 +130,71 @@ impl<'a> ArtifactDao<'a> {
         .fetch_all(self.pool.pool())
         .await?;
         Ok(rows)
+    }
+
+    pub async fn upsert_evidence_explanation(
+        &self,
+        record: &EvidenceExplanationRecord,
+    ) -> Result<(), StorageError> {
+        let now = if record.generated_at.is_empty() {
+            now_iso8601()
+        } else {
+            record.generated_at.clone()
+        };
+        sqlx::query(
+            "INSERT INTO evidence_explanations (
+                evidence_id, artifact_id, verification_status, verification_note,
+                explanation_markdown, model_id, generated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(evidence_id) DO UPDATE SET
+                verification_status = excluded.verification_status,
+                verification_note = excluded.verification_note,
+                explanation_markdown = excluded.explanation_markdown,
+                model_id = excluded.model_id,
+                generated_at = excluded.generated_at",
+        )
+        .bind(&record.evidence_id)
+        .bind(&record.artifact_id)
+        .bind(&record.verification_status)
+        .bind(&record.verification_note)
+        .bind(&record.explanation_markdown)
+        .bind(&record.model_id)
+        .bind(&now)
+        .execute(self.pool.pool())
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_evidence_explanations(
+        &self,
+        artifact_id: &str,
+    ) -> Result<Vec<EvidenceExplanationRecord>, StorageError> {
+        let rows = sqlx::query_as::<_, EvidenceExplanationRecord>(
+            "SELECT evidence_id, artifact_id, verification_status, verification_note,
+                    explanation_markdown, model_id, generated_at
+             FROM evidence_explanations
+             WHERE artifact_id = ?1
+             ORDER BY generated_at DESC",
+        )
+        .bind(artifact_id)
+        .fetch_all(self.pool.pool())
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn get_evidence_explanation(
+        &self,
+        evidence_id: &str,
+    ) -> Result<Option<EvidenceExplanationRecord>, StorageError> {
+        let row = sqlx::query_as::<_, EvidenceExplanationRecord>(
+            "SELECT evidence_id, artifact_id, verification_status, verification_note,
+                    explanation_markdown, model_id, generated_at
+             FROM evidence_explanations
+             WHERE evidence_id = ?1",
+        )
+        .bind(evidence_id)
+        .fetch_optional(self.pool.pool())
+        .await?;
+        Ok(row)
     }
 }

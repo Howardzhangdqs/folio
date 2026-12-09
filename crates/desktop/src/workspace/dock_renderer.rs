@@ -9,8 +9,8 @@ use gpui_kit::{
     assets::IconName,
     base::{Placement, ResizeHandleContext, ResizeHandleState},
     component::dock::{
-        DockArea, DockAreaRenderer, DockPlacement, DragPanel, DropIndicator, InsertTarget,
-        NodeId, PaneRef, TabGroupContext, TabGroupRenderer,
+        DockArea, DockAreaRenderer, DockPlacement, DragPanel, DropIndicator, InsertTarget, NodeId,
+        PaneRef, TabGroupContext, TabGroupRenderer,
     },
     component::tooltip::Tooltip,
     div,
@@ -85,8 +85,7 @@ impl DockAreaRenderer for FolioDockRenderer {
         _window: &mut Window,
         _cx: &mut App,
     ) -> Option<AnyElement> {
-        let highlighted =
-            handle.is_active() || handle.state() != ResizeHandleState::Idle;
+        let highlighted = handle.is_active() || handle.state() != ResizeHandleState::Idle;
         let color = if highlighted {
             theme::border_focus()
         } else {
@@ -141,12 +140,7 @@ impl FolioTabGroupRenderer {
 }
 
 impl TabGroupRenderer for FolioTabGroupRenderer {
-    fn frame(
-        &self,
-        group: &TabGroupContext,
-        _window: &mut Window,
-        _cx: &mut App,
-    ) -> Stateful<Div> {
+    fn frame(&self, group: &TabGroupContext, _window: &mut Window, _cx: &mut App) -> Stateful<Div> {
         div()
             .id(("folio-tab-group", group.node().as_u64()))
             .bg(theme::bg_root())
@@ -201,12 +195,8 @@ impl TabGroupRenderer for FolioTabGroupRenderer {
             .filter(|(_, p)| p.visible(cx))
             .map(|(ix, _)| ix)
             .collect();
-        let displayed_ix = displayed.and_then(|id| {
-            group
-                .panels()
-                .iter()
-                .position(|p| p.panel_id(cx) == id)
-        });
+        let displayed_ix =
+            displayed.and_then(|id| group.panels().iter().position(|p| p.panel_id(cx) == id));
 
         if self.last_active_ix.replace(Some(active_ix)) != Some(active_ix)
             && let Some(visible_ix) = visible.iter().position(|ix| *ix == active_ix)
@@ -237,16 +227,9 @@ impl TabGroupRenderer for FolioTabGroupRenderer {
                 .as_any()
                 .downcast_ref::<Entity<WorkspaceTabPanel>>()
                 .map(|entity| entity.read(cx).tab_header(cx))
-                .unwrap_or_else(|| {
-                    (
-                        IconName::FileText,
-                        SharedString::from(panel.panel_name(cx)),
-                    )
-                });
+                .unwrap_or_else(|| (IconName::FileText, SharedString::from(panel.panel_name(cx))));
             let can_close = group.is_panel_closable(panel_id, cx);
-            let drag = draggable
-                .then(|| group.drag_panel(ix, cx))
-                .flatten();
+            let drag = draggable.then(|| group.drag_panel(ix, cx)).flatten();
 
             let mut tab_el = div()
                 .id(("folio-tab", (node.as_u64() << 16) ^ (ix as u64)))
@@ -292,10 +275,13 @@ impl TabGroupRenderer for FolioTabGroupRenderer {
                 })
                 .when(can_close, |el| {
                     let group = group.clone();
-                    el.on_mouse_down(MouseButton::Middle, move |_: &MouseDownEvent, window, cx| {
-                        cx.stop_propagation();
-                        group.close(panel_id, window, cx);
-                    })
+                    el.on_mouse_down(
+                        MouseButton::Middle,
+                        move |_: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            group.close(panel_id, window, cx);
+                        },
+                    )
                 })
                 .when_some(drag, |el, drag| {
                     let drag_title = title.clone();
@@ -368,8 +354,7 @@ impl TabGroupRenderer for FolioTabGroupRenderer {
                     let group_drop = group.clone();
                     el.drag_over::<DragPanel>(|s, _, _, _| s.bg(theme::accent_bg()))
                         .on_drop(move |drag: &DragPanel, window, cx| {
-                            let ix = (drag.source() == node)
-                                .then(|| tabs_count.saturating_sub(1));
+                            let ix = (drag.source() == node).then(|| tabs_count.saturating_sub(1));
                             group_drop.drop_panel(drag.clone(), ix, true, window, cx);
                         })
                 }),
@@ -389,9 +374,7 @@ impl TabGroupRenderer for FolioTabGroupRenderer {
                 .items_center()
                 .gap_1();
 
-            if show_split_btn
-                && let Some(active_panel) = group.active_panel()
-            {
+            if show_split_btn && let Some(active_panel) = group.active_panel() {
                 let active_id = active_panel.panel_id(cx);
                 let dock_area = self.dock_area.clone();
                 actions_box = actions_box.child(
@@ -423,10 +406,7 @@ impl TabGroupRenderer for FolioTabGroupRenderer {
                                 );
                             });
                         })
-                        .child(theme::icon_xs(
-                            IconName::Columns2,
-                            theme::text_secondary(),
-                        )),
+                        .child(theme::icon_xs(IconName::Columns2, theme::text_secondary())),
                 );
             }
 

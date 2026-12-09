@@ -123,6 +123,39 @@ impl<'a> ProviderDao<'a> {
         Ok(())
     }
 
+    pub async fn set_default(
+        &self,
+        category: ProviderCategory,
+        id: &str,
+    ) -> Result<(), StorageError> {
+        let now = now_iso8601();
+        let mut tx = self.pool.pool().begin().await?;
+        sqlx::query("UPDATE provider_configs SET is_default = 0 WHERE category = ?1")
+            .bind(category.as_str())
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE provider_configs SET is_default = 1, updated_at = ?2 WHERE id = ?1")
+            .bind(id)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn update_default_model(&self, id: &str, model: &str) -> Result<(), StorageError> {
+        let now = now_iso8601();
+        sqlx::query(
+            "UPDATE provider_configs SET default_model = ?2, updated_at = ?3 WHERE id = ?1",
+        )
+        .bind(id)
+        .bind(model)
+        .bind(&now)
+        .execute(self.pool.pool())
+        .await?;
+        Ok(())
+    }
+
     pub async fn delete(&self, id: &str) -> Result<(), StorageError> {
         sqlx::query("DELETE FROM provider_configs WHERE id = ?1")
             .bind(id)

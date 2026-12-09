@@ -2,9 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use gpui_kit::{
     Bounds, FontWeight, Hsla, IntoElement, ParentElement, PathBuilder, Pixels, Point, Styled,
-    canvas, div, fill,
-    prelude::FluentBuilder as _,
-    px, relative,
+    canvas, div, fill, prelude::FluentBuilder as _, px, relative,
 };
 use rust_decimal::prelude::ToPrimitive;
 
@@ -94,8 +92,8 @@ pub fn render_intraday_canvas(props: IntradayChartProps) -> impl IntoElement {
     };
 
     let vwap_series = compute_intraday_vwap(&points);
-    let intraday_indicators = (!points.is_empty())
-        .then(|| calculate_technical_indicators("INTRADAY", &points));
+    let intraday_indicators =
+        (!points.is_empty()).then(|| calculate_technical_indicators("INTRADAY", &points));
 
     let (top_p, bot_p, max_pct_dev) = if points.is_empty() {
         let dev = base_close * 0.02;
@@ -170,15 +168,13 @@ pub fn render_intraday_canvas(props: IntradayChartProps) -> impl IntoElement {
         ]
     };
 
-    let hover_time_label = hovered_idx
-        .and_then(|idx| points.get(idx))
-        .map(|c| {
-            if is_five_day && c.date.len() >= 16 {
-                c.date[5..16].to_string()
-            } else {
-                fmt_hm(c)
-            }
-        });
+    let hover_time_label = hovered_idx.and_then(|idx| points.get(idx)).map(|c| {
+        if is_five_day && c.date.len() >= 16 {
+            c.date[5..16].to_string()
+        } else {
+            fmt_hm(c)
+        }
+    });
 
     let latest_pt = points.last();
     let latest_close = latest_pt

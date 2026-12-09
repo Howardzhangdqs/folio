@@ -4,14 +4,16 @@ pub mod models;
 
 pub use dao::artifacts::ArtifactDao;
 pub use dao::cache::{CacheDao, MarketCacheStats};
+pub use dao::insights::{FastInsightDao, NewFastInsight};
 pub use dao::providers::ProviderDao;
 pub use dao::sessions::SessionDao;
 pub use dao::watchlist::{DEFAULT_WATCHLIST_ID, WatchlistDao};
 pub use db::{StorageError, StoragePool};
 pub use models::{
-    AgentEventRecord, ArtifactKind, ArtifactRecord, EvidenceRefRecord, MarketCacheRecord,
-    ProviderCategory, ProviderConfigRecord, ResearchWorkspaceRecord, SessionRecord, SessionStatus,
-    ToolAuditLogRecord, WatchlistItemRecord, WatchlistRecord, now_iso8601, parse_iso8601,
+    AgentEventRecord, ArtifactKind, ArtifactRecord, EvidenceExplanationRecord, EvidenceRefRecord,
+    FastInsightRecord, MarketCacheRecord, ProviderCategory, ProviderConfigRecord,
+    ResearchWorkspaceRecord, SessionRecord, SessionStatus, ToolAuditLogRecord, WatchlistItemRecord,
+    WatchlistRecord, now_iso8601, parse_iso8601,
 };
 
 #[cfg(test)]
@@ -219,5 +221,70 @@ mod tests {
             .await
             .unwrap();
         assert!(cache_dao.clear_all().await.unwrap() >= 1);
+
+        // 6. Evidence explanations & Fast insights cache
+        artifact_dao
+            .upsert_evidence_explanation(&EvidenceExplanationRecord {
+                evidence_id: "ev-1".to_string(),
+                artifact_id: "art-nvda-1".to_string(),
+                verification_status: "verified_fact".to_string(),
+                verification_note: Some("Matched FMP income-statement".to_string()),
+                explanation_markdown: "营收反映主营业务规模。".to_string(),
+                model_id: "qwen-fast".to_string(),
+                generated_at: now.clone(),
+            })
+            .await
+            .unwrap();
+        let exps = artifact_dao
+            .list_evidence_explanations("art-nvda-1")
+            .await
+            .unwrap();
+        assert_eq!(exps.len(), 1);
+        assert_eq!(exps[0].verification_status, "verified_fact");
+        assert!(
+            artifact_dao
+                .get_evidence_explanation("ev-1")
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        let insight_dao = FastInsightDao::new(&pool);
+        insight_dao
+            .upsert(NewFastInsight {
+                cache_key: "cell:NVDA:revenue:FY2025",
+                task_kind: "financial_cell",
+                symbol: Some("NVDA"),
+                summary_text: "营收同比高速增长。",
+                sentiment: Some("positive"),
+                model_id: "qwen-fast",
+                ttl: Duration::minutes(30),
+            })
+            .await
+            .unwrap();
+        assert!(
+            insight_dao
+                .get_fresh("cell:NVDA:revenue:FY2025")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            insight_dao
+                .list_fresh_by_kind("financial_cell")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        session_dao
+            .update_title("sess-1", "NVDA 深度估值拆解")
+            .await
+            .unwrap();
+        assert_eq!(
+            session_dao.get("sess-1").await.unwrap().unwrap().title,
+            "NVDA 深度估值拆解"
+        );
     }
 }

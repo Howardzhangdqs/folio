@@ -20,6 +20,17 @@ pub enum LlmProviderKind {
 }
 
 impl LlmProviderKind {
+    pub const ALL_PROTOCOLS: [Self; 8] = [
+        Self::MockDemo,
+        Self::OpenAi,
+        Self::Anthropic,
+        Self::Gemini,
+        Self::DeepSeek,
+        Self::OpenRouter,
+        Self::CustomOpenAi,
+        Self::Ollama,
+    ];
+
     pub fn display_name(&self) -> &'static str {
         match self {
             Self::OpenAi => "OpenAI",
@@ -30,6 +41,19 @@ impl LlmProviderKind {
             Self::CustomOpenAi => "Custom OpenAI-Compatible",
             Self::Ollama => "Ollama (Local)",
             Self::MockDemo => "Mock Research Demo (No Key)",
+        }
+    }
+
+    pub fn protocol_label(&self) -> &'static str {
+        match self {
+            Self::OpenAi => "OpenAI 协议",
+            Self::Anthropic => "Anthropic 协议",
+            Self::Gemini => "Gemini 协议",
+            Self::DeepSeek => "DeepSeek (OpenAI 兼容)",
+            Self::OpenRouter => "OpenRouter (OpenAI 兼容)",
+            Self::CustomOpenAi => "自定义 OpenAI 兼容网关",
+            Self::Ollama => "Ollama 本地服务",
+            Self::MockDemo => "离线演示模式",
         }
     }
 
@@ -100,6 +124,66 @@ pub struct LlmProviderConfig {
     pub model: String,
     pub credential_ref: CredentialRef,
     pub anthropic_version: Option<String>,
+}
+
+/// 双模型角色路由：主力投研模型（多轮工具与深度推理）vs 轻量高速模型（大批量/低延迟微任务）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelRole {
+    Primary,
+    Fast,
+}
+
+/// 持久化于 `provider_configs.capabilities_json` 的多模型扩展元数据（绝不含明文 API Key）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LlmProviderProfileMeta {
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default)]
+    pub is_fast_default: bool,
+    #[serde(default)]
+    pub fast_model: Option<String>,
+    #[serde(default)]
+    pub anthropic_version: Option<String>,
+}
+
+/// 用户在设置页中管理的单个 API 供应方 Profile（可挂载多个自定义/拉取的模型 ID）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LlmProviderProfile {
+    pub id: String,
+    pub kind: LlmProviderKind,
+    pub display_name: String,
+    pub base_url: Option<String>,
+    pub default_model: String,
+    pub models: Vec<String>,
+    pub credential_ref: CredentialRef,
+    pub masked_key_preview: Option<String>,
+    pub is_primary: bool,
+    pub is_fast: bool,
+    pub fast_model: Option<String>,
+    pub anthropic_version: Option<String>,
+}
+
+impl LlmProviderProfile {
+    pub fn to_config(&self, model_override: Option<&str>) -> LlmProviderConfig {
+        let chosen = model_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.default_model.trim());
+        LlmProviderConfig {
+            id: self.id.clone(),
+            kind: self.kind,
+            display_name: self.display_name.clone(),
+            base_url: self.base_url.clone(),
+            model: if chosen.is_empty() {
+                self.kind.default_model().to_string()
+            } else {
+                chosen.to_string()
+            },
+            credential_ref: self.credential_ref.clone(),
+            anthropic_version: self.anthropic_version.clone(),
+        }
+    }
 }
 
 /// 模型连接三项自检结果（研发计划 5.1.2 节）。

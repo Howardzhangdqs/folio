@@ -58,7 +58,11 @@ fn format_compact_vol(v: f64) -> String {
     }
 }
 
-fn slice_series(series: Option<&Vec<Option<f64>>>, offset: usize, count: usize) -> Vec<Option<f64>> {
+fn slice_series(
+    series: Option<&Vec<Option<f64>>>,
+    offset: usize,
+    count: usize,
+) -> Vec<Option<f64>> {
     let mut out = vec![None; count];
     let Some(src) = series else {
         return out;
@@ -281,7 +285,11 @@ pub fn render_sub_chart_section(
                 .font_family(theme::mono_font())
                 .child(div().text_color(primary_text).child(format!("VOL:{v_str}")))
                 .child(div().text_color(ma5_color).child(format!("MA5:{m5_str}")))
-                .child(div().text_color(ma10_color).child(format!("MA10:{m10_str}")))
+                .child(
+                    div()
+                        .text_color(ma10_color)
+                        .child(format!("MA10:{m10_str}")),
+                )
         }
         SubChartIndicator::Macd => {
             let tag = if props.is_intraday {
@@ -558,8 +566,8 @@ pub fn render_sub_chart_section(
                     let bar_w = (slot_w * 0.52).clamp(px(1.5), px(10.0));
                     for (i, h_opt) in macd_hist.iter().enumerate() {
                         if let Some(hv) = h_opt {
-                            let h_px = ((hv.abs() / max_macd_abs).clamp(0.0, 1.0) as f32)
-                                * (plot_h * 0.5);
+                            let h_px =
+                                ((hv.abs() / max_macd_abs).clamp(0.0, 1.0) as f32) * (plot_h * 0.5);
                             let h_px = h_px.max(px(1.0));
                             let (top_y, color) = if *hv >= 0.0 {
                                 (y_zero - h_px, gain_color)
@@ -582,8 +590,8 @@ pub fn render_sub_chart_section(
                         }
                     }
                     let m_to_y = |v: f64| -> Pixels {
-                        let ratio = ((max_macd_abs - v) / (2.0 * max_macd_abs)).clamp(0.0, 1.0)
-                            as f32;
+                        let ratio =
+                            ((max_macd_abs - v) / (2.0 * max_macd_abs)).clamp(0.0, 1.0) as f32;
                         plot_top + plot_h * ratio
                     };
                     paint_line_series(&macd_diff, primary_text, 1.3, &x_at, &m_to_y, window);
@@ -690,7 +698,11 @@ pub fn render_sub_chart_section(
                 .text_right()
                 .text_color(muted_text)
                 .child(props.active_indicator.label())
-                .child(if props.is_intraday { "分时副图" } else { "周期副图" }),
+                .child(if props.is_intraday {
+                    "分时副图"
+                } else {
+                    "周期副图"
+                }),
         );
     }
 

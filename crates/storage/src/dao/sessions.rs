@@ -110,6 +110,17 @@ impl<'a> SessionDao<'a> {
         Ok(())
     }
 
+    pub async fn update_title(&self, id: &str, title: &str) -> Result<(), StorageError> {
+        let now = now_iso8601();
+        sqlx::query("UPDATE sessions SET title = ?2, updated_at = ?3 WHERE id = ?1")
+            .bind(id)
+            .bind(title)
+            .bind(&now)
+            .execute(self.pool.pool())
+            .await?;
+        Ok(())
+    }
+
     pub async fn append_event(
         &self,
         session_id: &str,

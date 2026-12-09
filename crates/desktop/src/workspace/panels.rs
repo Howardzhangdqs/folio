@@ -12,16 +12,16 @@ use gpui_kit::{
 };
 use tokio::sync::oneshot;
 
-use folio_finance::{
-    aggregate_candles_monthly, aggregate_candles_weekly,
-};
+use folio_finance::{aggregate_candles_monthly, aggregate_candles_weekly};
 use folio_sandbox::SandboxConfig;
 use folio_storage::{ArtifactRecord, EvidenceRefRecord};
 
 use crate::charts::candlestick::ChartPeriod;
 use crate::charts::sub_chart::SubChartIndicator;
 use crate::services::AppServices;
-use crate::settings::{SandboxSettingsCallbacks, SettingsCategory, SettingsViewProps, render_settings_view};
+use crate::settings::{
+    SandboxSettingsCallbacks, SettingsCategory, SettingsViewProps, render_settings_view,
+};
 use crate::theme;
 
 use super::FolioWorkspace;
@@ -387,10 +387,7 @@ impl BasePanel for WorkspaceTabPanel {
 impl Render for WorkspaceTabPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(ws_entity) = self.workspace.upgrade() else {
-            return div()
-                .size_full()
-                .bg(theme::bg_root())
-                .into_any_element();
+            return div().size_full().bg(theme::bg_root()).into_any_element();
         };
         let self_entity = cx.entity().clone();
         let ws = ws_entity.read(cx);
@@ -606,8 +603,8 @@ impl Render for WorkspaceTabPanel {
                                 } = &mut panel.local
                                 {
                                     let step: isize = if delta_y > 0.0 { -10 } else { 10 };
-                                    let next = ((*visible_bars as isize) + step).clamp(20, 240)
-                                        as usize;
+                                    let next =
+                                        ((*visible_bars as isize) + step).clamp(20, 240) as usize;
                                     if next != *visible_bars {
                                         *visible_bars = next;
                                         *hovered_idx = None;
@@ -654,14 +651,15 @@ impl Render for WorkspaceTabPanel {
                                     ..
                                 } = &mut panel.local
                                 {
-                                    let take_n = (*visible_bars).clamp(20, 240).min(total_bars.max(1));
+                                    let take_n =
+                                        (*visible_bars).clamp(20, 240).min(total_bars.max(1));
                                     let max_pan = total_bars.saturating_sub(take_n) as isize;
                                     let dx = mouse_x - *start_x;
                                     let delta_bars =
                                         (dx / plot_w.max(120.0) * (take_n as f32)).round() as isize;
-                                    let next =
-                                        ((*start_pan as isize) + delta_bars).clamp(0, max_pan)
-                                            as usize;
+                                    let next = ((*start_pan as isize) + delta_bars)
+                                        .clamp(0, max_pan)
+                                        as usize;
                                     if next != *pan_offset {
                                         *pan_offset = next;
                                         *hovered_idx = None;
@@ -672,8 +670,7 @@ impl Render for WorkspaceTabPanel {
                         }),
                         on_pan_end: Rc::new(move |cx| {
                             let _ = self_pan_end.update(cx, |panel, cx| {
-                                if let TabPanelLocalState::Chart { pan_drag, .. } =
-                                    &mut panel.local
+                                if let TabPanelLocalState::Chart { pan_drag, .. } = &mut panel.local
                                     && pan_drag.take().is_some()
                                 {
                                     cx.notify();

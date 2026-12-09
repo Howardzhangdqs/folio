@@ -572,7 +572,14 @@ mod tests {
         let rising: Vec<Candle> = (0..15)
             .map(|i| {
                 let base = 10.0 + i as f64;
-                mk_candle(i, base - 0.3, base + 0.5, base - 0.5, base, 1_000 + i as i64 * 100)
+                mk_candle(
+                    i,
+                    base - 0.3,
+                    base + 0.5,
+                    base - 0.5,
+                    base,
+                    1_000 + i as i64 * 100,
+                )
             })
             .collect();
 

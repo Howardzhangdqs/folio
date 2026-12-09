@@ -182,20 +182,243 @@ pub fn build_dyn_model(
     }
 }
 
+/// 复用与 `rig` 同源的 Reqwest 客户端，用于拉取 `/models` 等轻量 HTTP 端点。
+fn raw_reqwest_client() -> rig::rig_reqwest::reqwest::Client {
+    static CLIENT: std::sync::OnceLock<rig::rig_reqwest::reqwest::Client> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            rig::rig_reqwest::reqwest::Client::builder()
+                .user_agent("folio")
+                .timeout(std::time::Duration::from_secs(20))
+                .build()
+                .unwrap_or_default()
+        })
+        .clone()
+}
+
 fn folio_llm_http_client() -> rig::http_client::ReqwestClient {
     static CLIENT: std::sync::OnceLock<rig::http_client::ReqwestClient> =
         std::sync::OnceLock::new();
     CLIENT
-        .get_or_init(|| {
-            match rig::rig_reqwest::reqwest::Client::builder()
-                .user_agent("folio")
-                .build()
-            {
-                Ok(client) => rig::http_client::ReqwestClient::from(client),
-                Err(_) => rig::http_client::ReqwestClient::default(),
-            }
-        })
+        .get_or_init(|| rig::http_client::ReqwestClient::from(raw_reqwest_client()))
         .clone()
+}
+
+/// 剥离模型输出中的 `<think>...</think>` 推理块（用于轻量高速任务的干净文本抽取）。
+pub fn strip_think_blocks(raw: &str) -> String {
+    let mut splitter = ThinkTagSplitter::default();
+    let mut out = String::new();
+    for (is_think, chunk) in splitter.push(raw) {
+        if !is_think {
+            out.push_str(&chunk);
+        }
+    }
+    for (is_think, chunk) in splitter.finish() {
+        if !is_think {
+            out.push_str(&chunk);
+        }
+    }
+    out.trim().to_string()
+}
+
+fn normalize_models_endpoint(kind: LlmProviderKind, base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    match kind {
+        LlmProviderKind::Ollama => {
+            if trimmed.ends_with("/api") {
+                format!("{trimmed}/tags")
+            } else {
+                format!("{trimmed}/api/tags")
+            }
+        }
+        LlmProviderKind::Gemini => {
+            if trimmed.ends_with("/v1beta") {
+                format!("{trimmed}/models")
+            } else {
+                format!("{trimmed}/v1beta/models")
+            }
+        }
+        LlmProviderKind::Anthropic => {
+            if trimmed.ends_with("/v1") {
+                format!("{trimmed}/models")
+            } else {
+                format!("{trimmed}/v1/models")
+            }
+        }
+        // DeepSeek 官方既支持 https://api.deepseek.com/models 也支持 /v1/models；
+        // OpenAI / OpenRouter / CustomOpenAi 若未显式写 /v1 则补全 /v1/models，已包含版本号的则直接拼 /models。
+        LlmProviderKind::DeepSeek => format!("{trimmed}/models"),
+        LlmProviderKind::OpenAi | LlmProviderKind::OpenRouter | LlmProviderKind::CustomOpenAi => {
+            if trimmed.ends_with("/v1") || trimmed.ends_with("/v2") || trimmed.ends_with("/v3") {
+                format!("{trimmed}/models")
+            } else {
+                format!("{trimmed}/v1/models")
+            }
+        }
+        LlmProviderKind::MockDemo => String::new(),
+    }
+}
+
+/// 远程探测供应商当前可用模型列表（支持 OpenAI Compatible / DeepSeek / OpenRouter / Anthropic / Gemini / Ollama）。
+pub async fn fetch_remote_models(
+    cfg: &LlmProviderConfig,
+    secret: Option<&SecretString>,
+) -> Result<Vec<String>, AgentError> {
+    if cfg.kind == LlmProviderKind::MockDemo {
+        return Ok(vec![
+            "folio-mock-analyst-v1".to_string(),
+            "folio-mock-fast-v1".to_string(),
+        ]);
+    }
+
+    let base = cfg
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| cfg.kind.default_base_url());
+    let url = normalize_models_endpoint(cfg.kind, base);
+    let key = secret.map(|s| s.expose_secret().trim()).unwrap_or("");
+    if cfg.kind.requires_api_key() && key.is_empty() {
+        return Err(AgentError::MissingCredential(format!(
+            "请先填写 {} 的 API Key 再拉取模型列表",
+            cfg.display_name
+        )));
+    }
+
+    let client = raw_reqwest_client();
+    let mut req = client.get(&url);
+    match cfg.kind {
+        LlmProviderKind::Anthropic => {
+            let ver = cfg
+                .anthropic_version
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("2023-06-01");
+            req = req
+                .header("x-api-key", key)
+                .header("anthropic-version", ver);
+        }
+        LlmProviderKind::Gemini => {
+            req = req.header("x-goog-api-key", key);
+        }
+        LlmProviderKind::Ollama => {
+            if !key.is_empty() {
+                req = req.bearer_auth(key);
+            }
+        }
+        LlmProviderKind::OpenAi
+        | LlmProviderKind::DeepSeek
+        | LlmProviderKind::OpenRouter
+        | LlmProviderKind::CustomOpenAi => {
+            if !key.is_empty() {
+                req = req.bearer_auth(key);
+            }
+        }
+        LlmProviderKind::MockDemo => {}
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| AgentError::Provider(format!("请求模型列表失败 ({url}): {e}")))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(AgentError::Provider(format!(
+            "模型列表接口返回 HTTP {}: {}",
+            status.as_u16(),
+            body.chars().take(240).collect::<String>()
+        )));
+    }
+
+    let payload: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| AgentError::InvalidModelPayload(format!("解析模型列表 JSON 失败: {e}")))?;
+
+    let mut models = Vec::new();
+    match cfg.kind {
+        LlmProviderKind::Ollama => {
+            if let Some(arr) = payload.get("models").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
+                        models.push(name.trim().to_string());
+                    }
+                }
+            }
+        }
+        LlmProviderKind::Gemini => {
+            if let Some(arr) = payload.get("models").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
+                        let clean = name.strip_prefix("models/").unwrap_or(name).trim();
+                        if !clean.is_empty() {
+                            models.push(clean.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        _ => {
+            if let Some(arr) = payload.get("data").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                        let clean = id.trim();
+                        if !clean.is_empty() {
+                            models.push(clean.to_string());
+                        }
+                    }
+                }
+            } else if let Some(arr) = payload.as_array() {
+                for item in arr {
+                    if let Some(id) = item
+                        .get("id")
+                        .or_else(|| item.get("name"))
+                        .and_then(|v| v.as_str())
+                    {
+                        let clean = id.trim();
+                        if !clean.is_empty() {
+                            models.push(clean.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    models.sort();
+    models.dedup();
+    if models.is_empty() {
+        return Err(AgentError::InvalidModelPayload(
+            "接口返回成功但未解析到可用模型 ID，可手动输入模型 ID 添加".to_string(),
+        ));
+    }
+    Ok(models)
+}
+
+/// 轻量单轮无工具文本生成（供 Fast 角色如 Qwen 执行高并发摘要、证据解释与会话命名）。
+pub async fn run_lightweight_completion(
+    cfg: &LlmProviderConfig,
+    secret: Option<&SecretString>,
+    system_prompt: &str,
+    user_prompt: &str,
+) -> Result<String, AgentError> {
+    if cfg.kind == LlmProviderKind::MockDemo {
+        return Err(AgentError::Provider(
+            "MockDemo lightweight tasks should be handled offline".to_string(),
+        ));
+    }
+    let model = build_dyn_model(cfg, secret)?;
+    let agent = AgentBuilder::new(model).preamble(system_prompt).build();
+    let resp = agent
+        .prompt(user_prompt)
+        .max_turns(1)
+        .run()
+        .await
+        .map_err(|e| AgentError::Provider(e.to_string()))?;
+    Ok(strip_think_blocks(&resp.output()))
 }
 
 /// 对任意 BYOK LLM 配置执行三项真实连接自检（研发计划 5.1.2 节）：
