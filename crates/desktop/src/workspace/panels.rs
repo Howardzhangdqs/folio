@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -15,7 +16,9 @@ use tokio::sync::oneshot;
 use folio_agent::BudgetPolicy;
 use folio_finance::{aggregate_candles_monthly, aggregate_candles_weekly};
 use folio_sandbox::SandboxConfig;
-use folio_storage::{ArtifactRecord, EvidenceRefRecord};
+use folio_storage::{
+    ArtifactRecord, EvidenceExplanationRecord, EvidenceRefRecord, FastInsightRecord,
+};
 
 use crate::charts::candlestick::ChartPeriod;
 use crate::charts::sub_chart::SubChartIndicator;
@@ -27,9 +30,11 @@ use crate::settings::{
 use crate::theme;
 
 use super::FolioWorkspace;
-use super::artifact_view::render_artifact_view;
+use super::artifact_view::{ArtifactViewActions, ArtifactViewProps, render_artifact_view};
 use super::chart_view::{ChartSideRailTab, ChartViewActions, ChartViewProps, render_chart_view};
-use super::financials_view::{InspectedCellEvidence, StatementSubTab, render_financials_view};
+use super::financials_view::{
+    FinancialsQuickExplainProps, InspectedCellEvidence, StatementSubTab, render_financials_view,
+};
 use super::valuation_view::render_valuation_view;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -108,6 +113,8 @@ pub enum TabPanelLocalState {
         last_symbol: String,
         sub_tab: StatementSubTab,
         inspected_cell: Option<InspectedCellEvidence>,
+        quick_explain_loading: bool,
+        quick_explain_result: Option<FastInsightRecord>,
     },
     Valuation,
     Artifact {
@@ -115,6 +122,10 @@ pub enum TabPanelLocalState {
         data: Option<(ArtifactRecord, Vec<EvidenceRefRecord>)>,
         is_loading: bool,
         selected_evidence_id: Option<String>,
+        explanations: HashMap<String, EvidenceExplanationRecord>,
+        explaining_evidence_id: Option<String>,
+        batch_explaining: bool,
+        action_notice: Option<String>,
     },
     Settings,
 }
@@ -160,6 +171,8 @@ impl WorkspaceTabPanel {
                 last_symbol: initial_symbol.to_string(),
                 sub_tab: StatementSubTab::Income,
                 inspected_cell: None,
+                quick_explain_loading: false,
+                quick_explain_result: None,
             },
             TabKey::Valuation => TabPanelLocalState::Valuation,
             TabKey::Artifact(_) => TabPanelLocalState::Artifact {
@@ -167,6 +180,10 @@ impl WorkspaceTabPanel {
                 data: None,
                 is_loading: services.is_some(),
                 selected_evidence_id: None,
+                explanations: HashMap::new(),
+                explaining_evidence_id: None,
+                batch_explaining: false,
+                action_notice: None,
             },
             TabKey::Settings => TabPanelLocalState::Settings,
         };
@@ -218,11 +235,15 @@ impl WorkspaceTabPanel {
                 TabPanelLocalState::Financials {
                     last_symbol,
                     inspected_cell,
+                    quick_explain_loading,
+                    quick_explain_result,
                     ..
                 } => {
                     if *last_symbol != sym {
                         *last_symbol = sym;
                         *inspected_cell = None;
+                        *quick_explain_loading = false;
+                        *quick_explain_result = None;
                     }
                 }
                 TabPanelLocalState::Valuation
@@ -267,7 +288,9 @@ impl WorkspaceTabPanel {
         let (tx, rx) = oneshot::channel();
         let runtime = Arc::clone(&services.runtime);
         runtime.spawn(async move {
-            let detail = services.load_artifact_detail(&artifact_id).await;
+            let detail = services
+                .load_artifact_detail_with_explanations(&artifact_id)
+                .await;
             let _ = tx.send(detail);
         });
         cx.spawn(async move |this, cx| {
@@ -278,13 +301,15 @@ impl WorkspaceTabPanel {
                         is_loading,
                         selected_evidence_id,
                         title_hint,
+                        explanations,
                         ..
                     } = &mut panel.local
                     {
                         *is_loading = false;
-                        if let Some((art, evs)) = detail {
+                        if let Some((art, evs, exps)) = detail {
                             *selected_evidence_id = evs.first().map(|e| e.id.clone());
                             *title_hint = Some(art.title.clone());
+                            *explanations = exps;
                             let next_title = panel.key.format_title("", Some(&art.title));
                             *data = Some((art, evs));
                             if panel.last_title != next_title {
@@ -292,6 +317,246 @@ impl WorkspaceTabPanel {
                                 if let Some(group) = &panel.tab_group {
                                     let _ = group.update(cx, |_, cx| cx.notify());
                                 }
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn set_financials_sub_tab(&mut self, tab: StatementSubTab, cx: &mut Context<Self>) {
+        if let TabPanelLocalState::Financials { sub_tab, .. } = &mut self.local {
+            *sub_tab = tab;
+            cx.notify();
+        }
+    }
+
+    fn explain_evidence(
+        &mut self,
+        evidence_id: String,
+        force_refresh: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ws) = self.workspace.upgrade() else {
+            return;
+        };
+        let services = Arc::clone(&ws.read(cx).services);
+        let TabPanelLocalState::Artifact {
+            data: Some((art, _)),
+            explaining_evidence_id,
+            action_notice,
+            ..
+        } = &mut self.local
+        else {
+            return;
+        };
+        if explaining_evidence_id.is_some() {
+            return;
+        }
+        let artifact_id = art.id.clone();
+        *explaining_evidence_id = Some(evidence_id.clone());
+        *action_notice = None;
+        cx.notify();
+
+        let (tx, rx) = oneshot::channel();
+        let runtime = Arc::clone(&services.runtime);
+        runtime.spawn(async move {
+            let res = services
+                .explain_artifact_evidence(&artifact_id, &evidence_id, force_refresh)
+                .await;
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |panel, cx| {
+                    if let TabPanelLocalState::Artifact {
+                        explaining_evidence_id,
+                        explanations,
+                        action_notice,
+                        ..
+                    } = &mut panel.local
+                    {
+                        *explaining_evidence_id = None;
+                        match res {
+                            Ok(rec) => {
+                                explanations.insert(rec.evidence_id.clone(), rec);
+                            }
+                            Err(err) => {
+                                *action_notice = Some(format!("证据快速解读失败: {err}"));
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn batch_explain_evidences(&mut self, cx: &mut Context<Self>) {
+        let Some(ws) = self.workspace.upgrade() else {
+            return;
+        };
+        let services = Arc::clone(&ws.read(cx).services);
+        let TabPanelLocalState::Artifact {
+            data: Some((art, _)),
+            batch_explaining,
+            action_notice,
+            ..
+        } = &mut self.local
+        else {
+            return;
+        };
+        if *batch_explaining {
+            return;
+        }
+        let artifact_id = art.id.clone();
+        *batch_explaining = true;
+        *action_notice = Some("正在调用轻量高速模型并发审计并解读所有证据...".to_string());
+        cx.notify();
+
+        let (tx, rx) = oneshot::channel();
+        let runtime = Arc::clone(&services.runtime);
+        runtime.spawn(async move {
+            let res = services
+                .batch_explain_artifact_evidences(&artifact_id)
+                .await;
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |panel, cx| {
+                    if let TabPanelLocalState::Artifact {
+                        batch_explaining,
+                        explanations,
+                        action_notice,
+                        ..
+                    } = &mut panel.local
+                    {
+                        *batch_explaining = false;
+                        match res {
+                            Ok(recs) => {
+                                let count = recs.len();
+                                for r in recs {
+                                    explanations.insert(r.evidence_id.clone(), r);
+                                }
+                                *action_notice =
+                                    Some(format!("已完成全部 {count} 条证据链核验与 AI 解读。"));
+                            }
+                            Err(err) => {
+                                *action_notice = Some(format!("批量解读失败: {err}"));
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn export_artifact_markdown(&mut self, cx: &mut Context<Self>) {
+        let Some(ws) = self.workspace.upgrade() else {
+            return;
+        };
+        let services = Arc::clone(&ws.read(cx).services);
+        let TabPanelLocalState::Artifact {
+            data: Some((art, _)),
+            action_notice,
+            ..
+        } = &mut self.local
+        else {
+            return;
+        };
+        let artifact_id = art.id.clone();
+        *action_notice = Some("正在导出 Markdown 报告与完整证据链附录...".to_string());
+        cx.notify();
+
+        let (tx, rx) = oneshot::channel();
+        let runtime = Arc::clone(&services.runtime);
+        runtime.spawn(async move {
+            let res = services.export_artifact_markdown(&artifact_id).await;
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |panel, cx| {
+                    if let TabPanelLocalState::Artifact { action_notice, .. } = &mut panel.local {
+                        *action_notice = Some(match res {
+                            Ok(path) => format!("已导出研究报告至: {}", path.display()),
+                            Err(err) => format!("导出失败: {err}"),
+                        });
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn quick_explain_financial_cell(
+        &mut self,
+        cell: InspectedCellEvidence,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ws) = self.workspace.upgrade() else {
+            return;
+        };
+        let services = Arc::clone(&ws.read(cx).services);
+        let TabPanelLocalState::Financials {
+            quick_explain_loading,
+            quick_explain_result,
+            ..
+        } = &mut self.local
+        else {
+            return;
+        };
+        if *quick_explain_loading {
+            return;
+        }
+        *quick_explain_loading = true;
+        *quick_explain_result = None;
+        cx.notify();
+
+        let sym = cell.symbol.clone();
+        let metric = cell.metric.clone();
+        let period = cell.period.clone();
+        let value = cell.value.clone();
+        let history_summary = format!("数据来源: {} (/{})", cell.source, cell.endpoint);
+        let (tx, rx) = oneshot::channel();
+        let runtime = Arc::clone(&services.runtime);
+        runtime.spawn(async move {
+            let res = services
+                .quick_explain_financial_cell(&sym, &metric, &period, &value, &history_summary)
+                .await;
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |panel, cx| {
+                    if let TabPanelLocalState::Financials {
+                        quick_explain_loading,
+                        quick_explain_result,
+                        ..
+                    } = &mut panel.local
+                    {
+                        *quick_explain_loading = false;
+                        match res {
+                            Ok(rec) => *quick_explain_result = Some(rec),
+                            Err(err) => {
+                                *quick_explain_result = Some(FastInsightRecord {
+                                    cache_key: String::new(),
+                                    task_kind: "financial_cell".to_string(),
+                                    symbol: Some(cell.symbol),
+                                    summary_text: format!("快速解读失败: {err}"),
+                                    sentiment: Some("caution".to_string()),
+                                    model_id: "error".to_string(),
+                                    created_at: String::new(),
+                                    expires_at: String::new(),
+                                });
                             }
                         }
                     }
@@ -324,9 +589,16 @@ impl WorkspaceTabPanel {
     }
 
     pub fn clear_inspected_cell(&mut self, cx: &mut Context<Self>) -> bool {
-        if let TabPanelLocalState::Financials { inspected_cell, .. } = &mut self.local
+        if let TabPanelLocalState::Financials {
+            inspected_cell,
+            quick_explain_loading,
+            quick_explain_result,
+            ..
+        } = &mut self.local
             && inspected_cell.take().is_some()
         {
+            *quick_explain_loading = false;
+            *quick_explain_result = None;
             cx.notify();
             return true;
         }
@@ -706,11 +978,14 @@ impl Render for WorkspaceTabPanel {
             TabPanelLocalState::Financials {
                 sub_tab,
                 inspected_cell,
+                quick_explain_loading,
+                quick_explain_result,
                 ..
             } => {
                 let s_tab = self_entity.downgrade();
                 let s_inspect = self_entity.downgrade();
                 let s_clear = self_entity.downgrade();
+                let s_quick = self_entity.downgrade();
                 let ws_retry = ws_entity.downgrade();
                 let ws_agent = ws_entity.downgrade();
 
@@ -721,6 +996,15 @@ impl Render for WorkspaceTabPanel {
                     ws.fundamentals_error.as_deref(),
                     *sub_tab,
                     inspected_cell.as_ref(),
+                    FinancialsQuickExplainProps {
+                        loading: *quick_explain_loading,
+                        result: quick_explain_result.as_ref(),
+                        on_quick_explain: Box::new(move |cell, cx| {
+                            let _ = s_quick.update(cx, |panel, cx| {
+                                panel.quick_explain_financial_cell(cell, cx);
+                            });
+                        }),
+                    },
                     move |tab, cx| {
                         let _ = s_tab.update(cx, |panel, cx| {
                             if let TabPanelLocalState::Financials { sub_tab, .. } = &mut panel.local
@@ -732,10 +1016,16 @@ impl Render for WorkspaceTabPanel {
                     },
                     move |cell, cx| {
                         let _ = s_inspect.update(cx, |panel, cx| {
-                            if let TabPanelLocalState::Financials { inspected_cell, .. } =
-                                &mut panel.local
+                            if let TabPanelLocalState::Financials {
+                                inspected_cell,
+                                quick_explain_loading,
+                                quick_explain_result,
+                                ..
+                            } = &mut panel.local
                             {
                                 *inspected_cell = Some(cell);
+                                *quick_explain_loading = false;
+                                *quick_explain_result = None;
                                 cx.notify();
                             }
                         });
@@ -816,6 +1106,10 @@ impl Render for WorkspaceTabPanel {
                 data,
                 is_loading,
                 selected_evidence_id,
+                explanations,
+                explaining_evidence_id,
+                batch_explaining,
+                action_notice,
                 ..
             } => {
                 if *is_loading && data.is_none() {
@@ -847,29 +1141,67 @@ impl Render for WorkspaceTabPanel {
                         Some((a, e)) => (Some(a), e.as_slice()),
                         None => (None, &[]),
                     };
+                let fast_model_label = ws
+                    .fast_llm_cfg
+                    .as_ref()
+                    .map(|c| c.model.as_str())
+                    .unwrap_or("fast-model");
                 let s_ev = self_entity.downgrade();
+                let s_exp = self_entity.downgrade();
+                let s_batch = self_entity.downgrade();
+                let s_export = self_entity.downgrade();
+                let ws_jump = ws_entity.downgrade();
                 let ws_agent = ws_entity.downgrade();
 
                 render_artifact_view(
-                    art_ref,
-                    evs_slice,
-                    selected_evidence_id.as_deref(),
-                    move |ev_id, cx| {
-                        let _ = s_ev.update(cx, |panel, cx| {
-                            if let TabPanelLocalState::Artifact {
-                                selected_evidence_id,
-                                ..
-                            } = &mut panel.local
-                            {
-                                *selected_evidence_id = Some(ev_id);
-                                cx.notify();
-                            }
-                        });
+                    ArtifactViewProps {
+                        artifact: art_ref,
+                        evidences: evs_slice,
+                        selected_evidence_id: selected_evidence_id.as_deref(),
+                        explanations,
+                        explaining_evidence_id: explaining_evidence_id.as_deref(),
+                        batch_explaining: *batch_explaining,
+                        action_notice: action_notice.as_deref(),
+                        fast_model_label,
                     },
-                    move |prompt, cx| {
-                        let _ = ws_agent.update(cx, |ws, cx| {
-                            ws.trigger_agent_prompt(prompt, None, cx);
-                        });
+                    ArtifactViewActions {
+                        on_select_evidence: Rc::new(Box::new(move |ev_id, cx| {
+                            let _ = s_ev.update(cx, |panel, cx| {
+                                if let TabPanelLocalState::Artifact {
+                                    selected_evidence_id,
+                                    ..
+                                } = &mut panel.local
+                                {
+                                    *selected_evidence_id = Some(ev_id);
+                                    cx.notify();
+                                }
+                            });
+                        })),
+                        on_explain_evidence: Rc::new(Box::new(move |ev_id, force, cx| {
+                            let _ = s_exp.update(cx, |panel, cx| {
+                                panel.explain_evidence(ev_id, force, cx);
+                            });
+                        })),
+                        on_batch_explain: Box::new(move |cx| {
+                            let _ = s_batch.update(cx, |panel, cx| {
+                                panel.batch_explain_evidences(cx);
+                            });
+                        }),
+                        on_jump_to_source: Rc::new(Box::new(move |sym, ep, window, cx| {
+                            let _ = ws_jump.update(cx, |ws, cx| {
+                                ws.jump_to_evidence_source(sym, ep, window, cx);
+                            });
+                        })),
+                        on_export_markdown: Box::new(move |cx| {
+                            let _ = s_export.update(cx, |panel, cx| {
+                                panel.export_artifact_markdown(cx);
+                            });
+                        }),
+                        on_ask_agent: Rc::new(Box::new(move |prompt, cx| {
+                            let _ = ws_agent.update(cx, |ws, cx| {
+                                ws.trigger_agent_prompt(prompt, None, cx);
+                            });
+                        })),
                     },
                 )
                 .into_any_element()

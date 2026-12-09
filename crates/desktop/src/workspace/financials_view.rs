@@ -5,12 +5,15 @@ use gpui_kit::{
     component::scroll::ScrollableElement,
     component::spinner::Spinner,
     component::{Sizable as _, Size},
-    div, px,
+    div,
+    prelude::FluentBuilder as _,
+    px,
 };
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 
 use folio_finance::{FinancialStatements, currency_symbol};
+use folio_storage::FastInsightRecord;
 
 use crate::theme;
 
@@ -53,6 +56,14 @@ pub struct InspectedCellEvidence {
     pub endpoint: String,
 }
 
+pub type QuickExplainCellCb = Box<dyn Fn(InspectedCellEvidence, &mut App)>;
+
+pub struct FinancialsQuickExplainProps<'a> {
+    pub loading: bool,
+    pub result: Option<&'a FastInsightRecord>,
+    pub on_quick_explain: QuickExplainCellCb,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_financials_view(
     symbol: &str,
@@ -61,6 +72,7 @@ pub fn render_financials_view(
     error_msg: Option<&str>,
     active_sub_tab: StatementSubTab,
     inspected: Option<&InspectedCellEvidence>,
+    quick_explain: FinancialsQuickExplainProps<'_>,
     on_select_sub_tab: impl Fn(StatementSubTab, &mut App) + Clone + 'static,
     on_inspect: impl Fn(InspectedCellEvidence, &mut App) + Clone + 'static,
     on_clear_inspect: impl Fn(&mut App) + 'static,
@@ -819,7 +831,9 @@ pub fn render_financials_view(
         let metric = ev.metric.clone();
         let period = ev.period.clone();
         let val = ev.value.clone();
+        let ev_for_quick = ev.clone();
         let ask_cell_cb = on_ask_agent;
+        let on_quick_explain = quick_explain.on_quick_explain;
 
         let audit_card = div()
             .w_full()
@@ -831,131 +845,224 @@ pub fn render_financials_view(
             .border_1()
             .border_color(theme::border_strong())
             .flex()
-            .items_center()
-            .justify_between()
-            .gap_3()
+            .flex_col()
+            .gap_2()
             .child(
                 div()
-                    .flex_1()
+                    .w_full()
                     .min_w_0()
-                    .overflow_hidden()
                     .flex()
                     .items_center()
-                    .gap_2p5()
-                    .child(
-                        div()
-                            .w(px(2.5))
-                            .h(px(32.0))
-                            .flex_shrink_0()
-                            .rounded_sm()
-                            .bg(theme::accent_primary()),
-                    )
+                    .justify_between()
+                    .gap_3()
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .overflow_hidden()
                             .flex()
-                            .flex_col()
-                            .gap_1()
+                            .items_center()
+                            .gap_2p5()
                             .child(
                                 div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(theme::icon_xs(
-                                        IconName::ShieldCheck,
-                                        theme::accent_text(),
-                                    ))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme::text_primary())
-                                            .truncate()
-                                            .child(format!(
-                                                "证据链审计 · {} | {} ({})",
-                                                ev.symbol, ev.metric, ev.period
-                                            )),
-                                    ),
+                                    .w(px(2.5))
+                                    .h(px(32.0))
+                                    .flex_shrink_0()
+                                    .rounded_sm()
+                                    .bg(theme::accent_primary()),
                             )
                             .child(
                                 div()
-                                    .w_full()
+                                    .flex_1()
                                     .min_w_0()
-                                    .text_xs()
-                                    .font_family(theme::mono_font())
-                                    .text_color(theme::text_secondary())
-                                    .truncate()
-                                    .child(format!(
-                                        "数值: {}  ·  数据源: {}  ·  接口: /stable/{}",
-                                        ev.value, ev.source, ev.endpoint
-                                    )),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .id("btn-audit-ask-agent")
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .px_3()
-                            .py_1p5()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .bg(theme::accent_primary())
-                            .hover(|s| s.bg(theme::accent_hover()))
-                            .active(|s| s.bg(theme::accent_active()))
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::accent_on_fill())
-                            .on_click(move |_, _, cx| {
-                                ask_cell_cb(
-                                    format!(
-                                        "请结合 {sym} 在 {period} 报告期的「{metric}」（数值 {val}），分析其变动原因、行业对比分位及投资含义。"
+                                    .overflow_hidden()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(theme::icon_xs(
+                                                IconName::ShieldCheck,
+                                                theme::accent_text(),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme::text_primary())
+                                                    .truncate()
+                                                    .child(format!(
+                                                        "证据链审计 · {} | {} ({})",
+                                                        ev.symbol, ev.metric, ev.period
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .font_family(theme::mono_font())
+                                            .text_color(theme::text_secondary())
+                                            .truncate()
+                                            .child(format!(
+                                                "数值: {}  ·  数据源: {}  ·  接口: /stable/{}",
+                                                ev.value, ev.source, ev.endpoint
+                                            )),
                                     ),
-                                    cx,
-                                );
-                            })
-                            .child(theme::icon_xs(
-                                IconName::BookOpen,
-                                theme::accent_on_fill(),
-                            ))
-                            .child("解读该指标"),
+                            ),
                     )
                     .child(
                         div()
-                            .id("btn-audit-close")
                             .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .px_2p5()
-                            .py_1p5()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .bg(theme::bg_surface())
-                            .border_1()
-                            .border_color(theme::border_subtle())
-                            .hover(|s| s.bg(theme::bg_hover()))
-                            .active(|s| s.bg(theme::bg_active_tab()))
-                            .text_xs()
-                            .text_color(theme::text_secondary())
-                            .on_click(move |_, _, cx| on_clear_inspect(cx))
-                            .child("关闭 (Esc)"),
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .id("btn-audit-quick-explain")
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .bg(theme::button_surface())
+                                    .border_1()
+                                    .border_color(theme::border_strong())
+                                    .hover(|s| s.bg(theme::button_surface_hover()))
+                                    .active(|s| s.bg(theme::button_surface_active()))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::text_primary())
+                                    .on_click(move |_, _, cx| {
+                                        on_quick_explain(ev_for_quick.clone(), cx);
+                                    })
+                                    .child(theme::icon_xs(
+                                        IconName::Activity,
+                                        theme::accent_text(),
+                                    ))
+                                    .child("快速解读"),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-audit-ask-agent")
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .bg(theme::accent_primary())
+                                    .hover(|s| s.bg(theme::accent_hover()))
+                                    .active(|s| s.bg(theme::accent_active()))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::accent_on_fill())
+                                    .on_click(move |_, _, cx| {
+                                        ask_cell_cb(
+                                            format!(
+                                                "请结合 {sym} 在 {period} 报告期的「{metric}」（数值 {val}），分析其变动原因、行业对比分位及投资含义。"
+                                            ),
+                                            cx,
+                                        );
+                                    })
+                                    .child(theme::icon_xs(
+                                        IconName::BookOpen,
+                                        theme::accent_on_fill(),
+                                    ))
+                                    .child("深度分析"),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-audit-close")
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .bg(theme::bg_surface())
+                                    .border_1()
+                                    .border_color(theme::border_subtle())
+                                    .hover(|s| s.bg(theme::bg_hover()))
+                                    .active(|s| s.bg(theme::bg_active_tab()))
+                                    .text_xs()
+                                    .text_color(theme::text_secondary())
+                                    .on_click(move |_, _, cx| on_clear_inspect(cx))
+                                    .child("关闭 (Esc)"),
+                            ),
                     ),
-            );
+            )
+            .when(quick_explain.loading, |el| {
+                el.child(
+                    div()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded_md()
+                        .bg(theme::bg_surface())
+                        .border_1()
+                        .border_color(theme::border_subtle())
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child(Spinner::new().with_size(Size::XSmall))
+                        .child("正在调用高速模型生成指标快解..."),
+                )
+            })
+            .when_some(quick_explain.result, |el, res| {
+                el.child(
+                    div()
+                        .p_2p5()
+                        .rounded_md()
+                        .bg(theme::bg_surface())
+                        .border_1()
+                        .border_color(theme::border_subtle())
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::accent_text())
+                                        .child("轻量模型快解（以原始报表数值为准）"),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(theme::mono_font())
+                                        .text_color(theme::text_muted())
+                                        .child(res.model_id.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_primary())
+                                .child(res.summary_text.clone()),
+                        ),
+                )
+            });
 
         root = root.child(audit_card);
     }

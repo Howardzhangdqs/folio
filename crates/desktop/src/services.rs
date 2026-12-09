@@ -651,16 +651,6 @@ impl AppServices {
             .unwrap_or_default()
     }
 
-    pub async fn load_artifact_detail(
-        &self,
-        artifact_id: &str,
-    ) -> Option<(ArtifactRecord, Vec<EvidenceRefRecord>)> {
-        let dao = ArtifactDao::new(&self.storage);
-        let art = dao.get(artifact_id).await.ok().flatten()?;
-        let evs = dao.list_evidence(artifact_id).await.unwrap_or_default();
-        Some((art, evs))
-    }
-
     #[allow(dead_code)]
     pub async fn load_artifact_detail_with_explanations(
         &self,

@@ -1,12 +1,23 @@
+use std::collections::HashMap;
+
 use gpui_kit::{
     App, FontWeight, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
-    Styled, assets::IconName, component::scroll::ScrollableElement, div,
-    prelude::FluentBuilder as _, px,
+    Styled, Window,
+    assets::IconName,
+    base::Disableable as _,
+    component::button::{Button, ButtonVariants as _},
+    component::scroll::ScrollableElement,
+    component::spinner::Spinner,
+    component::{Sizable as _, Size},
+    div,
+    prelude::FluentBuilder as _,
+    px,
 };
 use serde::Deserialize;
 
+use folio_agent::{EvidenceVerificationStatus, audit_evidence_record};
 use folio_sandbox::{EmittedMetrics, EmittedSeries, EmittedTable};
-use folio_storage::{ArtifactRecord, EvidenceRefRecord};
+use folio_storage::{ArtifactRecord, EvidenceExplanationRecord, EvidenceRefRecord};
 
 use crate::charts::series_chart::render_series_chart;
 use crate::theme;
@@ -31,14 +42,36 @@ struct QuantArtifactContent {
     code: String,
 }
 
+pub type SelectEvidenceCb = std::rc::Rc<Box<dyn Fn(String, &mut App)>>;
+pub type ExplainEvidenceCb = std::rc::Rc<Box<dyn Fn(String, bool, &mut App)>>;
+pub type JumpToSourceCb = std::rc::Rc<Box<dyn Fn(String, String, &mut Window, &mut App)>>;
+pub type AskAgentCb = std::rc::Rc<Box<dyn Fn(String, &mut App)>>;
+
+pub struct ArtifactViewProps<'a> {
+    pub artifact: Option<&'a ArtifactRecord>,
+    pub evidences: &'a [EvidenceRefRecord],
+    pub selected_evidence_id: Option<&'a str>,
+    pub explanations: &'a HashMap<String, EvidenceExplanationRecord>,
+    pub explaining_evidence_id: Option<&'a str>,
+    pub batch_explaining: bool,
+    pub action_notice: Option<&'a str>,
+    pub fast_model_label: &'a str,
+}
+
+pub struct ArtifactViewActions {
+    pub on_select_evidence: SelectEvidenceCb,
+    pub on_explain_evidence: ExplainEvidenceCb,
+    pub on_batch_explain: Box<dyn Fn(&mut App)>,
+    pub on_jump_to_source: JumpToSourceCb,
+    pub on_export_markdown: Box<dyn Fn(&mut App)>,
+    pub on_ask_agent: AskAgentCb,
+}
+
 pub fn render_artifact_view(
-    artifact: Option<&ArtifactRecord>,
-    evidences: &[EvidenceRefRecord],
-    selected_evidence_id: Option<&str>,
-    on_select_evidence: impl Fn(String, &mut App) + Clone + 'static,
-    on_ask_agent: impl Fn(String, &mut App) + Clone + 'static,
+    props: ArtifactViewProps<'_>,
+    actions: ArtifactViewActions,
 ) -> impl IntoElement {
-    let Some(art) = artifact else {
+    let Some(art) = props.artifact else {
         return div()
             .size_full()
             .p_6()
@@ -82,7 +115,9 @@ pub fn render_artifact_view(
 
     let art_title = art.title.clone();
     let art_sym = art.symbol.clone().unwrap_or_else(|| "-".to_string());
-    let ask_cb = on_ask_agent;
+    let ask_cb = actions.on_ask_agent.clone();
+    let on_batch_explain = actions.on_batch_explain;
+    let on_export_markdown = actions.on_export_markdown;
 
     let left_doc = div()
         .id("artifact-doc-scroll")
@@ -101,6 +136,7 @@ pub fn render_artifact_view(
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_start()
                 .justify_between()
                 .gap_3()
@@ -110,7 +146,7 @@ pub fn render_artifact_view(
                 .child(
                     div()
                         .flex_1()
-                        .min_w_0()
+                        .min_w(px(220.0))
                         .overflow_hidden()
                         .flex()
                         .flex_col()
@@ -137,36 +173,78 @@ pub fn render_artifact_view(
                 )
                 .child(
                     div()
-                        .id("btn-art-ask-agent")
-                        .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .px_3()
-                        .py_1p5()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .bg(theme::button_surface())
-                        .border_1()
-                        .border_color(theme::border_strong())
-                        .hover(|s| s.bg(theme::button_surface_hover()))
-                        .active(|s| s.bg(theme::button_surface_active()))
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap_1p5()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::text_primary())
-                        .on_click(move |_, _, cx| {
-                            ask_cb(
-                                format!(
-                                    "请针对研究产物「{art_title}」（标的 {art_sym}）复核关键结论，补充反方风险视角并检查证据链完整性。"
-                                ),
-                                cx,
-                            );
+                        .when(!props.evidences.is_empty(), |el| {
+                            el.child(
+                                Button::new("btn-art-batch-explain")
+                                    .compact()
+                                    .secondary()
+                                    .disabled(props.batch_explaining)
+                                    .label(if props.batch_explaining {
+                                        "正在批量解读..."
+                                    } else {
+                                        "批量解读证据"
+                                    })
+                                    .on_click(move |_, _, cx| on_batch_explain(cx)),
+                            )
                         })
-                        .child(theme::icon_xs(IconName::Compass, theme::accent_text()))
-                        .child("复核并延展"),
+                        .child(
+                            Button::new("btn-art-export-md")
+                                .compact()
+                                .secondary()
+                                .label("导出 Markdown")
+                                .on_click(move |_, _, cx| on_export_markdown(cx)),
+                        )
+                        .child(
+                            div()
+                                .id("btn-art-ask-agent")
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .px_3()
+                                .py_1p5()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .bg(theme::button_surface())
+                                .border_1()
+                                .border_color(theme::border_strong())
+                                .hover(|s| s.bg(theme::button_surface_hover()))
+                                .active(|s| s.bg(theme::button_surface_active()))
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text_primary())
+                                .on_click(move |_, _, cx| {
+                                    ask_cb(
+                                        format!(
+                                            "请针对研究产物「{art_title}」（标的 {art_sym}）复核关键结论，补充反方风险视角并检查证据链完整性。"
+                                        ),
+                                        cx,
+                                    );
+                                })
+                                .child(theme::icon_xs(IconName::Compass, theme::accent_text()))
+                                .child("复核并延展"),
+                        ),
                 ),
         )
+        .when_some(props.action_notice, |el, notice| {
+            el.child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(theme::bg_elevated())
+                    .border_1()
+                    .border_color(theme::border_subtle())
+                    .text_xs()
+                    .text_color(theme::text_secondary())
+                    .child(notice.to_string()),
+            )
+        })
         .child({
             let mut body_container = div()
                 .w_full()
@@ -203,10 +281,10 @@ pub fn render_artifact_view(
             body_container
         });
 
-    // 右侧可点击溯源 Evidence 面板
+    // 右侧可点击溯源 Evidence 面板（证据列表 + 选中项的溯源与大模型解释详卡）
     let mut right_ev = div()
         .id("artifact-ev-scroll")
-        .w(px(300.0))
+        .w(px(340.0))
         .flex_shrink_0()
         .overflow_hidden()
         .overflow_y_scrollbar()
@@ -225,24 +303,33 @@ pub fn render_artifact_view(
                 .min_w_0()
                 .flex()
                 .items_center()
+                .justify_between()
                 .gap_1p5()
                 .pb_1()
                 .border_b_1()
                 .border_color(theme::border_subtle())
-                .child(theme::icon_xs(IconName::ShieldCheck, theme::accent_text()))
                 .child(
                     div()
-                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
                         .min_w_0()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::text_secondary())
-                        .truncate()
-                        .child(format!("可验证证据链（共 {} 条）", evidences.len())),
-                ),
+                        .child(theme::icon_xs(IconName::ShieldCheck, theme::accent_text()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_secondary())
+                                .truncate()
+                                .child(format!("可验证证据链（共 {} 条）", props.evidences.len())),
+                        ),
+                )
+                .when(props.batch_explaining, |el| {
+                    el.child(Spinner::new().with_size(Size::XSmall))
+                }),
         );
 
-    if evidences.is_empty() {
+    if props.evidences.is_empty() {
         right_ev = right_ev.child(
             div()
                 .p_3()
@@ -253,11 +340,13 @@ pub fn render_artifact_view(
                 .child("当前产物尚未关联独立的 EvidenceRef 证据记录。"),
         );
     } else {
-        for (idx, ev) in evidences.iter().enumerate() {
-            let is_sel = selected_evidence_id == Some(ev.id.as_str());
+        for (idx, ev) in props.evidences.iter().enumerate() {
+            let is_sel = props.selected_evidence_id == Some(ev.id.as_str());
             let ev_id = ev.id.clone();
-            let cb = on_select_evidence.clone();
+            let cb = actions.on_select_evidence.clone();
             let origin_label = origin_badge_label(ev);
+            let (verify_status, _) = audit_evidence_record(ev);
+            let has_exp = props.explanations.contains_key(&ev.id);
 
             right_ev = right_ev.child(
                 div()
@@ -292,7 +381,7 @@ pub fn render_artifact_view(
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap_2()
+                            .gap_1p5()
                             .text_xs()
                             .child(
                                 div()
@@ -301,20 +390,32 @@ pub fn render_artifact_view(
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme::text_primary())
                                     .truncate()
-                                    .child(ev.metric.clone()),
+                                    .child(format!("[E{}] {}", idx + 1, ev.metric)),
                             )
                             .child(
                                 div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
                                     .flex_shrink_0()
-                                    .whitespace_nowrap()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .bg(theme::bg_elevated())
-                                    .border_1()
-                                    .border_color(theme::border_subtle())
-                                    .text_color(theme::text_secondary())
-                                    .child(origin_label),
+                                    .when(has_exp, |el| {
+                                        el.child(theme::icon_xs(
+                                            IconName::Check,
+                                            theme::status_ok(),
+                                        ))
+                                    })
+                                    .child(
+                                        div()
+                                            .whitespace_nowrap()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(theme::bg_elevated())
+                                            .border_1()
+                                            .border_color(theme::border_subtle())
+                                            .text_color(verification_color(verify_status))
+                                            .child(origin_label),
+                                    ),
                             ),
                     )
                     .child(
@@ -355,6 +456,22 @@ pub fn render_artifact_view(
                     }),
             );
         }
+
+        if let Some(selected_ev) = props
+            .selected_evidence_id
+            .and_then(|id| props.evidences.iter().find(|e| e.id == id))
+            .or_else(|| props.evidences.first())
+        {
+            right_ev = right_ev.child(render_selected_evidence_audit_card(
+                selected_ev,
+                props.explanations.get(&selected_ev.id),
+                props.explaining_evidence_id == Some(selected_ev.id.as_str()),
+                props.fast_model_label,
+                actions.on_explain_evidence,
+                actions.on_jump_to_source,
+                actions.on_ask_agent,
+            ));
+        }
     }
 
     div()
@@ -367,6 +484,228 @@ pub fn render_artifact_view(
         .gap_3()
         .child(left_doc)
         .child(right_ev)
+}
+
+fn render_selected_evidence_audit_card(
+    ev: &EvidenceRefRecord,
+    exp: Option<&EvidenceExplanationRecord>,
+    is_explaining: bool,
+    fast_model_label: &str,
+    on_explain: ExplainEvidenceCb,
+    on_jump: JumpToSourceCb,
+    on_ask_agent: AskAgentCb,
+) -> impl IntoElement {
+    let (status, note) = audit_evidence_record(ev);
+    let ev_id_gen = ev.id.clone();
+    let ev_id_regen = ev.id.clone();
+    let sym_jump = ev.symbol.clone();
+    let ep_jump = ev.endpoint.clone();
+    let ask_prompt = format!(
+        "请深度核查 {} 的证据「{}」（数值 {}，周期 {}，来源 {} / {}），分析其在当前研究结论中的关键假设与敏感性。",
+        ev.symbol,
+        ev.metric,
+        ev.value_text,
+        ev.period.as_deref().unwrap_or("-"),
+        ev.source,
+        ev.endpoint
+    );
+
+    let mut card = div()
+        .mt_1()
+        .p_3()
+        .rounded_lg()
+        .bg(theme::bg_elevated())
+        .border_1()
+        .border_color(theme::border_strong())
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .min_w_0()
+                        .child(theme::icon_xs(IconName::ShieldCheck, theme::accent_text()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_primary())
+                                .truncate()
+                                .child("可信溯源与 AI 解读"),
+                        ),
+                )
+                .child(
+                    div()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(theme::bg_root())
+                        .border_1()
+                        .border_color(theme::border_subtle())
+                        .text_xs()
+                        .text_color(verification_color(status))
+                        .child(status.label_zh()),
+                ),
+        )
+        .child(
+            div()
+                .p_2()
+                .rounded_md()
+                .bg(theme::bg_root())
+                .border_1()
+                .border_color(theme::border_subtle())
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::text_secondary())
+                        .child("确定性核验事实层"),
+                )
+                .child(div().text_xs().text_color(theme::text_muted()).child(note))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_family(theme::mono_font())
+                        .text_color(theme::text_muted())
+                        .child(format!(
+                            "采集时间: {}",
+                            ev.retrieved_at.chars().take(19).collect::<String>()
+                        )),
+                )
+                .child(
+                    div()
+                        .pt_1()
+                        .flex()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .child(
+                            Button::new("btn-ev-jump-source")
+                                .compact()
+                                .secondary()
+                                .label("定位原始视图")
+                                .on_click(move |_, window, cx| {
+                                    on_jump(sym_jump.clone(), ep_jump.clone(), window, cx);
+                                }),
+                        )
+                        .child(
+                            Button::new("btn-ev-ask-main")
+                                .compact()
+                                .secondary()
+                                .label("主 Agent 深挖")
+                                .on_click(move |_, _, cx| on_ask_agent(ask_prompt.clone(), cx)),
+                        ),
+                ),
+        );
+
+    let on_explain_fresh = on_explain.clone();
+    let mut ai_layer = div()
+        .p_2()
+        .rounded_md()
+        .bg(theme::bg_surface())
+        .border_1()
+        .border_color(theme::border_subtle())
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_1p5()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::text_secondary())
+                        .child("模型辅助解读（以原始事实为准）"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_family(theme::mono_font())
+                        .text_color(theme::text_muted())
+                        .truncate()
+                        .child(
+                            exp.map(|e| e.model_id.as_str())
+                                .unwrap_or(fast_model_label)
+                                .to_string(),
+                        ),
+                ),
+        );
+
+    if is_explaining {
+        ai_layer = ai_layer.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .py_1()
+                .text_xs()
+                .text_color(theme::text_muted())
+                .child(Spinner::new().with_size(Size::XSmall))
+                .child("正在调用高速模型生成口径与风险解读..."),
+        );
+    } else if let Some(exp_rec) = exp {
+        ai_layer = ai_layer
+            .child(theme::markdown_view(
+                gpui_kit::SharedString::from(format!(
+                    "ev-exp-md-{}-{}",
+                    ev.id, exp_rec.generated_at
+                )),
+                exp_rec.explanation_markdown.clone(),
+            ))
+            .child(
+                div().flex().justify_end().child(
+                    Button::new("btn-ev-regen-explain")
+                        .compact()
+                        .secondary()
+                        .label("重新生成解读")
+                        .on_click(move |_, _, cx| {
+                            on_explain_fresh(ev_id_regen.clone(), true, cx);
+                        }),
+                ),
+            );
+    } else {
+        ai_layer = ai_layer
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child("尚未生成 AI 解释，点击下方按钮由高速模型即时解读指标口径与局限性。"),
+            )
+            .child(
+                Button::new("btn-ev-quick-explain")
+                    .compact()
+                    .primary()
+                    .label("快速解读该证据")
+                    .on_click(move |_, _, cx| on_explain(ev_id_gen.clone(), false, cx)),
+            );
+    }
+
+    card = card.child(ai_layer);
+    card
+}
+
+fn verification_color(status: EvidenceVerificationStatus) -> gpui_kit::Hsla {
+    match status {
+        EvidenceVerificationStatus::VerifiedFact => theme::status_ok(),
+        EvidenceVerificationStatus::DeterministicCalc => theme::accent_text(),
+        EvidenceVerificationStatus::UserAssumption => theme::text_secondary(),
+        EvidenceVerificationStatus::ModelInferred => theme::text_secondary(),
+        EvidenceVerificationStatus::NeedsReview => theme::status_err(),
+    }
 }
 
 fn origin_badge_label(ev: &EvidenceRefRecord) -> &'static str {

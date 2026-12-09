@@ -1049,6 +1049,50 @@ impl FolioWorkspace {
         self.open_or_focus_tab(TabKey::Settings, window, cx);
     }
 
+    pub(crate) fn jump_to_evidence_source(
+        &mut self,
+        symbol: String,
+        endpoint: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let norm = symbol.trim().to_uppercase();
+        if !norm.is_empty() && norm != self.active_symbol {
+            self.switch_active_symbol(norm, cx);
+        }
+
+        let ep = endpoint.to_ascii_lowercase();
+        if ep.contains("income")
+            || ep.contains("balance")
+            || ep.contains("cash")
+            || ep.contains("metric")
+            || ep.contains("ratio")
+            || ep.contains("growth")
+        {
+            let sub = if ep.contains("balance") {
+                financials_view::StatementSubTab::Balance
+            } else if ep.contains("cash") {
+                financials_view::StatementSubTab::CashFlow
+            } else if ep.contains("metric") {
+                financials_view::StatementSubTab::Metrics
+            } else if ep.contains("ratio") {
+                financials_view::StatementSubTab::Ratios
+            } else {
+                financials_view::StatementSubTab::Income
+            };
+            self.open_or_focus_tab(TabKey::Financials, window, cx);
+            if let Some(panel) = self.open_panels.get(&TabKey::Financials).cloned() {
+                panel.update(cx, |p, cx| {
+                    p.set_financials_sub_tab(sub, cx);
+                });
+            }
+        } else if ep.contains("dcf") || ep.contains("valuation") {
+            self.open_or_focus_tab(TabKey::Valuation, window, cx);
+        } else {
+            self.open_or_focus_tab(TabKey::Chart, window, cx);
+        }
+    }
+
     fn collect_open_artifacts_sorted(&self) -> Vec<(TabKey, Entity<WorkspaceTabPanel>)> {
         let mut arts: Vec<(String, TabKey, Entity<WorkspaceTabPanel>)> = self
             .open_panels
