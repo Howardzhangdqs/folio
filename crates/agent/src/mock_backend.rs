@@ -451,11 +451,12 @@ impl AgentBackend for MockAgentBackend {
             quote_out.summary, growth_out.summary, dcf_out.summary, report_out.summary
         );
 
-        for chunk in summary_text.as_bytes().chunks(24) {
+        let chars: Vec<char> = summary_text.chars().collect();
+        for chunk in chars.chunks(12) {
             if cancel.is_cancelled() {
                 return Err(AgentError::Cancelled);
             }
-            let part = String::from_utf8_lossy(chunk).to_string();
+            let part: String = chunk.iter().collect();
             let _ = events.send(AgentEvent::TextDelta(part));
             tokio::time::sleep(Duration::from_millis(6)).await;
         }
@@ -504,5 +505,76 @@ async fn check_cancel_or_delay(
     tokio::select! {
         _ = cancel.cancelled() => Err(AgentError::Cancelled),
         _ = tokio::time::sleep(delay) => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{BudgetPolicy, LlmProviderConfig, LlmProviderKind};
+    use folio_credentials::CredentialRef;
+    use folio_finance::MockFinancialProvider;
+    use folio_sandbox::SandboxConfig;
+
+    #[tokio::test]
+    async fn mock_stream_never_splits_multibyte_utf8() {
+        let tmp =
+            std::env::temp_dir().join(format!("folio-mock-utf8-{}", uuid::Uuid::new_v4().simple()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let storage = StoragePool::connect_in_memory().await.unwrap();
+        let finance: Arc<dyn FinancialDataProvider> = Arc::new(MockFinancialProvider::default());
+        let sandbox =
+            Arc::new(PythonSandbox::from_data_dir(&tmp, SandboxConfig::default()).unwrap());
+        let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
+
+        let backend = Arc::new(
+            MockAgentBackend::new(finance, storage.clone(), sandbox, ws_tx)
+                .with_output_store(Arc::new(ToolOutputStore::new(tmp.join("outputs")))),
+        );
+        let runtime = crate::AgentRuntime::new(storage, crate::SkillsRegistry::load_default(None));
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let provider = LlmProviderConfig {
+            id: "mock-demo".into(),
+            kind: LlmProviderKind::MockDemo,
+            display_name: "Mock Demo".into(),
+            base_url: None,
+            model: "folio-mock-analyst-v1".into(),
+            credential_ref: CredentialRef::llm_provider("mock-demo").unwrap(),
+            anthropic_version: None,
+        };
+
+        let handle = tokio::spawn(async move {
+            runtime
+                .run_session(
+                    backend,
+                    "请为 NVDA 撰写一份结构化投资备忘录".into(),
+                    Some("NVDA".into()),
+                    vec!["NVDA".into()],
+                    Some("investment-memo".into()),
+                    provider,
+                    BudgetPolicy::default(),
+                    tx,
+                    CancellationToken::new(),
+                )
+                .await
+        });
+
+        let mut streamed = String::new();
+        while let Some(ev) = rx.recv().await {
+            if let AgentEvent::TextDelta(delta) = ev {
+                assert!(
+                    !delta.contains('\u{fffd}'),
+                    "delta contained U+FFFD replacement char: {delta:?}"
+                );
+                streamed.push_str(&delta);
+            }
+        }
+        let outcome = handle.await.unwrap().unwrap();
+        assert!(!outcome.final_text.contains('\u{fffd}'));
+        assert!(streamed.ends_with(&outcome.final_text));
+        assert!(streamed.contains("已完成 **NVDA** 的端到端研究闭环"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

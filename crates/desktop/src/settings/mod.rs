@@ -265,8 +265,8 @@ pub fn render_settings_view(
     );
 
     let mut content = div()
-        .id("settings-content-scroll")
-        .flex_1()
+        .id(("settings-content-scroll", props.category as usize))
+        .w_full()
         .min_w_0()
         .h_full()
         .overflow_y_scrollbar()
@@ -293,6 +293,7 @@ pub fn render_settings_view(
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .gap_3()
                         .child(theme_option_card(
                             "theme-opt-dark",
@@ -803,7 +804,15 @@ pub fn render_settings_view(
         .flex()
         .bg(theme::bg_root())
         .child(left_nav)
-        .child(content)
+        .child(
+            div()
+                .id(("settings-tab-pane", props.category as usize))
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_hidden()
+                .child(content),
+        )
 }
 
 fn theme_option_card(
@@ -817,6 +826,7 @@ fn theme_option_card(
     div()
         .id(id)
         .flex_1()
+        .min_w(px(220.0))
         .p_3()
         .rounded_lg()
         .cursor_pointer()
@@ -846,6 +856,7 @@ fn theme_option_card(
         .child(
             div()
                 .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap_1()
@@ -1017,6 +1028,7 @@ fn render_ai_providers_section(
     content = content.child(
         div()
             .flex()
+            .flex_wrap()
             .gap_3()
             .child(role_summary_card(
                 IconName::Cpu,
@@ -1405,12 +1417,11 @@ fn render_ai_providers_section(
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .child(field_label(
-                            "该 API 下的可用模型列表（可同时挂接 deepseek-chat / qwen 等）",
-                        ))
+                        .child(field_label("该 API 下的可用模型列表"))
                         .child(
                             Button::new("btn-fetch-remote-models")
                                 .compact()
@@ -1423,6 +1434,12 @@ fn render_ai_providers_section(
                                 })
                                 .on_click(move |_, _, cx| on_fetch_models(cx)),
                         ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child("可同时挂接 deepseek-chat / qwen 等模型，按角色分别指定主力与高速"),
                 )
                 .when(props.llm_fetching_models, |el| {
                     el.child(
@@ -1614,7 +1631,7 @@ fn role_summary_card(
 ) -> impl IntoElement {
     div()
         .flex_1()
-        .min_w_0()
+        .min_w(px(220.0))
         .p_3()
         .rounded_lg()
         .bg(theme::bg_surface())

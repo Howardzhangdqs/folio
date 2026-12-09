@@ -743,7 +743,7 @@ impl AppServices {
                 credential_ref: CredentialRef::llm_provider("mock-demo").unwrap(),
                 masked_key_preview: None,
                 is_primary: !has_primary,
-                is_fast: !out.iter().any(|p| p.is_fast),
+                is_fast: !has_primary && !out.iter().any(|p| p.is_fast),
                 fast_model: Some("folio-mock-fast-v1".to_string()),
                 anthropic_version: None,
             });
@@ -1348,20 +1348,34 @@ impl AppServices {
             return Err("自选股列表为空，请先添加标的".to_string());
         }
 
+        let sem = Arc::new(tokio::sync::Semaphore::new(6));
+        let mut join_set = tokio::task::JoinSet::new();
+        for (idx, item) in items.into_iter().take(20).enumerate() {
+            let finance = Arc::clone(&self.finance);
+            let permit_sem = Arc::clone(&sem);
+            join_set.spawn(async move {
+                let _permit = permit_sem.acquire_owned().await.ok();
+                let sym = Symbol::new(&item.symbol);
+                let (quote_res, news_res) = tokio::join!(
+                    finance.quote(&sym, CancellationToken::new()),
+                    finance.stock_news(&sym, 3, CancellationToken::new())
+                );
+                (idx, item, sym, quote_res.ok(), news_res.unwrap_or_default())
+            });
+        }
+
+        let mut fetched = Vec::new();
+        while let Some(res) = join_set.join_next().await {
+            if let Ok(row) = res {
+                fetched.push(row);
+            }
+        }
+        fetched.sort_by_key(|(idx, _, _, _, _)| *idx);
+
         let mut scan_inputs = Vec::new();
+        let mut change_pct_map: HashMap<String, Option<f64>> = HashMap::new();
         let mut evidences = Vec::new();
-        for item in items.iter().take(20) {
-            let sym = Symbol::new(&item.symbol);
-            let quote = self
-                .finance
-                .quote(&sym, CancellationToken::new())
-                .await
-                .ok();
-            let news = self
-                .finance
-                .stock_news(&sym, 3, CancellationToken::new())
-                .await
-                .unwrap_or_default();
+        for (_idx, item, sym, quote, news) in fetched {
             let cur = quote
                 .as_ref()
                 .map(|q| folio_finance::currency_symbol(&q.currency))
@@ -1370,18 +1384,18 @@ impl AppServices {
                 .as_ref()
                 .map(|q| format!("{cur}{:.2}", q.price))
                 .unwrap_or_else(|| "-".to_string());
-            let change_pct_text = quote
-                .as_ref()
-                .and_then(|q| q.change_percent)
+            let change_pct = quote.as_ref().and_then(|q| q.change_percent);
+            let change_pct_text = change_pct
                 .map(|p| format!("{p:+.2}%"))
                 .unwrap_or_else(|| "-".to_string());
+            change_pct_map.insert(item.symbol.clone(), change_pct);
 
             if let Some(ref q) = quote {
                 evidences.push(EvidenceRefRecord {
                     id: uuid::Uuid::new_v4().to_string(),
                     artifact_id: String::new(),
                     symbol: sym.as_str().to_string(),
-                    metric: "Spot Price & Change".to_string(),
+                    metric: format!("{} 现价与涨跌", item.symbol),
                     value_text: format!("{price_text} ({change_pct_text})"),
                     currency: Some(q.currency.clone()),
                     period: Some("Realtime".to_string()),
@@ -1417,6 +1431,7 @@ impl AppServices {
         let insight_dao = FastInsightDao::new(&self.storage);
         let now = now_iso8601();
         let mut out_notes = Vec::new();
+        let mut structured_items = Vec::new();
         let mut md = format!(
             "# 自选股快速巡检简报\n\n> 生成模型: `{}` · 扫描标的: {} 只 · 时间: {}\n\n| 标的 | 最新价 | 涨跌幅 | 信号 | 一句话驱动归因 |\n|---|---:|---:|---|---|\n",
             cfg.model,
@@ -1457,6 +1472,17 @@ impl AppServices {
                 clean_summary
             ));
 
+            structured_items.push(serde_json::json!({
+                "symbol": note.symbol,
+                "display_name": inp.display_name,
+                "price_text": inp.price_text,
+                "change_pct_text": inp.change_pct_text,
+                "change_pct": change_pct_map.get(&note.symbol).copied().flatten(),
+                "sentiment": note.sentiment,
+                "summary_text": note.summary_text,
+                "model_id": note.model_id,
+            }));
+
             out_notes.push(WatchlistFastNote {
                 symbol: note.symbol,
                 summary_text: note.summary_text,
@@ -1483,6 +1509,8 @@ impl AppServices {
                 "kind": "watchlist_fast_scan",
                 "model": cfg.model,
                 "count": out_notes.len(),
+                "generated_at": now.chars().take(19).collect::<String>(),
+                "items": structured_items,
             })
             .to_string(),
             markdown_body: Some(md),
@@ -1817,4 +1845,263 @@ fn sanitize_profile_id(raw: &str) -> String {
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .take(40)
         .collect()
+}
+
+#[cfg(test)]
+impl AppServices {
+    pub(crate) fn for_test(temp_dir: PathBuf) -> anyhow::Result<Arc<Self>> {
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("folio-test-tokio")
+                .enable_all()
+                .build()?,
+        );
+        std::fs::create_dir_all(&temp_dir)?;
+        let db_path = temp_dir.join("test.db");
+        let storage = runtime.block_on(StoragePool::connect_in_memory())?;
+        runtime.block_on(seed_default_watchlist(&storage))?;
+
+        let credentials = Arc::new(CredentialManager::memory_only());
+        let finance = Arc::new(DynamicFinanceProvider::new_mock(storage.clone()));
+        let sandbox = Arc::new(PythonSandbox::from_data_dir(
+            &temp_dir,
+            SandboxConfig::default(),
+        )?);
+        let output_store = Arc::new(ToolOutputStore::new(temp_dir.join("tool_outputs")));
+        let skills = SkillsRegistry::load_default(None);
+        let agent_runtime = Arc::new(AgentRuntime::new(storage.clone(), skills));
+        let (workspace_tx, workspace_rx) = mpsc::unbounded_channel();
+
+        Ok(Arc::new(Self {
+            runtime,
+            storage,
+            credentials,
+            finance,
+            sandbox,
+            output_store,
+            agent_runtime,
+            workspace_tx,
+            workspace_rx: Arc::new(tokio::sync::Mutex::new(workspace_rx)),
+            sandbox_config_path: temp_dir.join("sandbox_config.json"),
+            budget_config_path: temp_dir.join("agent_budget.json"),
+            data_dir: temp_dir,
+            db_path,
+            agent_budget: Mutex::new(BudgetPolicy::default()),
+            pending_approvals: Arc::new(Mutex::new(HashMap::new())),
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_temp_dir(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "folio-svc-test-{name}-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::create_dir_all(&p);
+        p
+    }
+
+    #[test]
+    fn llm_profile_crud_dual_role_routing_and_zero_plaintext_in_sqlite() {
+        let tmp = test_temp_dir("llm-crud");
+        let svc = AppServices::for_test(tmp.clone()).unwrap();
+        let rt = Arc::clone(&svc.runtime);
+
+        rt.block_on(async {
+            // 1. 未配置外部 Key 时，Primary 和 Fast 默认回退到 Mock Demo
+            assert_eq!(
+                svc.load_active_llm_config().await.kind,
+                LlmProviderKind::MockDemo
+            );
+            assert_eq!(
+                svc.load_fast_llm_config().await.kind,
+                LlmProviderKind::MockDemo
+            );
+
+            // 2. 创建一个同时挂载 deepseek-chat + qwen2.5-72b-instruct 的供应方，并设为 Primary
+            let prof = svc
+                .upsert_llm_profile(UpsertLlmProfileInput {
+                    id: Some("deepseek-gw".to_string()),
+                    kind: LlmProviderKind::DeepSeek,
+                    display_name: "DeepSeek Gateway".to_string(),
+                    base_url: Some("https://api.deepseek.com/v1".to_string()),
+                    default_model: "deepseek-chat".to_string(),
+                    models: vec![
+                        "deepseek-chat".to_string(),
+                        "qwen2.5-72b-instruct".to_string(),
+                    ],
+                    api_key: Some("sk-secret-test-9999".to_string()),
+                    set_as_primary: true,
+                    set_as_fast: false,
+                    fast_model: None,
+                })
+                .await
+                .unwrap();
+
+            assert_eq!(prof.id, "deepseek-gw");
+            assert!(prof.is_primary);
+            assert!(!prof.is_fast);
+            assert_eq!(prof.models.len(), 2);
+
+            // Fast 未显式指定时回退到 Primary
+            let fast_fallback = svc.load_fast_llm_config().await;
+            assert_eq!(fast_fallback.id, "deepseek-gw");
+            assert_eq!(fast_fallback.model, "deepseek-chat");
+
+            // 3. 将同一个 API 下的 qwen2.5-72b-instruct 指定为 Fast 角色
+            let fast_cfg = svc
+                .set_fast_llm_model("deepseek-gw", "qwen2.5-72b-instruct")
+                .await
+                .unwrap();
+            assert_eq!(fast_cfg.model, "qwen2.5-72b-instruct");
+            assert_eq!(svc.load_active_llm_config().await.model, "deepseek-chat");
+            assert_eq!(
+                svc.load_fast_llm_config().await.model,
+                "qwen2.5-72b-instruct"
+            );
+
+            // 4. 验证 SQLite 中不存明文 API Key
+            let raw_rec = ProviderDao::new(&svc.storage)
+                .get("deepseek-gw")
+                .await
+                .unwrap()
+                .unwrap();
+            let serialized = format!("{raw_rec:?}");
+            assert!(!serialized.contains("sk-secret-test-9999"));
+
+            // 5. 删除自定义配置后平滑回退 Mock Demo
+            svc.delete_llm_profile("deepseek-gw").await.unwrap();
+            let list = svc.list_llm_profiles().await;
+            assert!(list.iter().any(|p| p.id == "mock-demo"));
+            assert!(!list.iter().any(|p| p.id == "deepseek-gw"));
+            assert_eq!(
+                svc.load_active_llm_config().await.kind,
+                LlmProviderKind::MockDemo
+            );
+        });
+
+        drop(rt);
+        drop(svc);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn evidence_explanation_cell_explain_watchlist_scan_and_markdown_export() {
+        let tmp = test_temp_dir("e2e-fast-tasks");
+        let svc = AppServices::for_test(tmp.clone()).unwrap();
+        let rt = Arc::clone(&svc.runtime);
+
+        rt.block_on(async {
+            // 1. 自选股并发快扫 + 生成带结构化 items 与分标的 metric 的产物
+            let (notes, art_id) = svc.run_watchlist_fast_scan().await.unwrap();
+            assert!(!notes.is_empty());
+
+            let cached_notes = svc.load_cached_watchlist_notes().await;
+            assert!(cached_notes.contains_key("NVDA"));
+
+            let (art, evs, _exps) = svc
+                .load_artifact_detail_with_explanations(&art_id)
+                .await
+                .unwrap();
+            assert!(!evs.is_empty());
+            assert!(evs.iter().any(|e| e.metric.contains("NVDA 现价与涨跌")));
+            let content_v: serde_json::Value = serde_json::from_str(&art.content_json).unwrap();
+            assert_eq!(content_v["kind"], "watchlist_fast_scan");
+            assert!(
+                content_v["items"]
+                    .as_array()
+                    .is_some_and(|arr| !arr.is_empty())
+            );
+
+            // 2. 单条证据解释缓存命中 & 强制刷新
+            let first_ev_id = evs[0].id.clone();
+            let exp1 = svc
+                .explain_artifact_evidence(&art_id, &first_ev_id, false)
+                .await
+                .unwrap();
+            let exp_cached = svc
+                .explain_artifact_evidence(&art_id, &first_ev_id, false)
+                .await
+                .unwrap();
+            assert_eq!(exp1.generated_at, exp_cached.generated_at);
+
+            // 3. 批量证据解释
+            let batch_exps = svc.batch_explain_artifact_evidences(&art_id).await.unwrap();
+            assert_eq!(batch_exps.len(), evs.len());
+
+            // 4. 导出 Markdown（包含正文、证据表与 AI 解释）
+            let export_path = svc.export_artifact_markdown(&art_id).await.unwrap();
+            let exported = std::fs::read_to_string(&export_path).unwrap();
+            assert!(exported.contains(&art.title));
+            assert!(exported.contains(&evs[0].metric));
+            assert!(exported.contains("## 可验证证据链与审计说明"));
+            assert!(exported.contains("> 模型辅助解读 ("));
+
+            // 5. 财报单元格快解与缓存命中
+            let cell1 = svc
+                .quick_explain_financial_cell(
+                    "NVDA",
+                    "营业收入",
+                    "FY2025",
+                    "$130.5B",
+                    "FY2024=$60.9B",
+                )
+                .await
+                .unwrap();
+            let cell2 = svc
+                .quick_explain_financial_cell(
+                    "NVDA",
+                    "营业收入",
+                    "FY2025",
+                    "$130.5B",
+                    "FY2024=$60.9B",
+                )
+                .await
+                .unwrap();
+            assert_eq!(cell1.created_at, cell2.created_at);
+            assert!(!cell1.summary_text.is_empty());
+        });
+
+        drop(rt);
+        drop(svc);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn budget_policy_update_clamps_and_persists() {
+        let tmp = test_temp_dir("budget-policy");
+        let svc = AppServices::for_test(tmp.clone()).unwrap();
+
+        let updated = svc
+            .update_budget_policy(BudgetPolicy {
+                max_turns: 999,
+                max_tool_calls: 2,
+                max_total_tokens: 5_000_000,
+                step_timeout_secs: 5,
+                total_timeout_secs: 1200,
+                require_approval_for_writes: false,
+            })
+            .unwrap();
+
+        assert_eq!(updated.max_turns, 48);
+        assert_eq!(updated.max_tool_calls, 8);
+        assert_eq!(updated.max_total_tokens, 2_000_000);
+        assert_eq!(updated.step_timeout_secs, 15);
+        assert_eq!(updated.total_timeout_secs, 900);
+        assert!(!updated.require_approval_for_writes);
+        assert_eq!(svc.budget_policy().max_turns, 48);
+
+        let disk_raw = std::fs::read_to_string(tmp.join("agent_budget.json")).unwrap();
+        let persisted: BudgetPolicy = serde_json::from_str(&disk_raw).unwrap();
+        assert_eq!(persisted.max_turns, 48);
+        assert!(!persisted.require_approval_for_writes);
+
+        drop(svc);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

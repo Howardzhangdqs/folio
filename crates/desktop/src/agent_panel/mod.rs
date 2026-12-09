@@ -404,11 +404,14 @@ pub fn render_agent_panel(
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
+                    .gap_1()
                     .text_xs()
                     .child(
                         div()
+                            .min_w_0()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::text_primary())
                             .child("快捷切换主力模型 (Primary)"),
@@ -416,11 +419,13 @@ pub fn render_agent_panel(
                     .child(
                         div()
                             .id("btn-picker-open-settings")
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .cursor_pointer()
                             .text_color(theme::accent_text())
                             .hover(|s| s.underline())
                             .on_click(move |_, window, cx| on_open_model_settings(window, cx))
-                            .child("配置更多 API / Fast 模型"),
+                            .child("配置更多模型"),
                     ),
             );
 

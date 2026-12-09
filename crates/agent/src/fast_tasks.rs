@@ -375,10 +375,43 @@ pub async fn generate_session_title(
 }
 
 fn build_fallback_session_title(prompt: &str, symbol: Option<&str>) -> String {
-    let clean: String = prompt.trim().chars().take(18).collect();
+    let mut trimmed = prompt.trim();
+    for prefix in [
+        "请你帮我",
+        "请你",
+        "请帮我",
+        "请围绕",
+        "请为",
+        "帮我",
+        "请问",
+        "分析一下",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let r = rest.trim();
+            if !r.is_empty() {
+                trimmed = r;
+                break;
+            }
+        }
+    }
+    trimmed = trimmed.trim_end_matches(['？', '?', '。', '，', ',', ' ']);
+
+    let total_chars = trimmed.chars().count();
+    let clean: String = if total_chars > 24 {
+        let mut s: String = trimmed.chars().take(23).collect();
+        s.push_str("...");
+        s
+    } else {
+        trimmed.to_string()
+    };
+
     match symbol {
         Some(sym) if !clean.to_uppercase().contains(&sym.to_uppercase()) => {
-            format!("{sym} · {clean}")
+            if clean.is_empty() {
+                format!("{sym} 投研分析")
+            } else {
+                format!("{sym} · {clean}")
+            }
         }
         _ => {
             if clean.is_empty() {
@@ -442,4 +475,20 @@ fn parse_sentiment_and_summary(raw: &str) -> (String, Option<String>) {
         summary_lines.join(" ")
     };
     (summary, sentiment)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_fallback_session_title;
+
+    #[test]
+    fn fallback_session_title_strips_polite_prefix_and_keeps_full_phrase() {
+        let title =
+            build_fallback_session_title("请为 NVDA 撰写一份结构化投资备忘录？", Some("NVDA"));
+        assert_eq!(title, "NVDA 撰写一份结构化投资备忘录");
+        assert!(!title.contains("请为"));
+
+        let prefixed = build_fallback_session_title("请围绕近期业绩拆解增长趋势", Some("AAPL"));
+        assert_eq!(prefixed, "AAPL · 近期业绩拆解增长趋势");
+    }
 }

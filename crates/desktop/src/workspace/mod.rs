@@ -2923,8 +2923,14 @@ impl Render for FolioWorkspace {
         let provider_label = self
             .active_llm_cfg
             .as_ref()
-            .map(|c| format!("{} · {}", c.display_name, c.model))
-            .unwrap_or_else(|| "离线演示模型 (未配置 Key)".to_string());
+            .map(|c| {
+                let short_name = c
+                    .display_name
+                    .trim_end_matches(" (No Key)")
+                    .replace("Mock Research Demo", "Mock Demo");
+                format!("{short_name} · {}", c.model)
+            })
+            .unwrap_or_else(|| "Mock Demo · 未配置 Key".to_string());
         let active_primary_profile_id = self
             .active_llm_cfg
             .as_ref()
@@ -3977,6 +3983,7 @@ impl FolioWorkspace {
 
         if is_wl {
             let e_add = entity.clone();
+            let e_scan = entity.clone();
             sidebar_scroll = sidebar_scroll
                 .child(
                     div()
@@ -3987,13 +3994,14 @@ impl FolioWorkspace {
                         .flex()
                         .items_center()
                         .gap_1()
-                        .child(div().flex_1().child(gpui_kit::component::input::Input::new(
-                            &self.watchlist_add_input,
-                        )))
+                        .child(div().flex_1().min_w_0().child(
+                            gpui_kit::component::input::Input::new(&self.watchlist_add_input),
+                        ))
                         .child(
                             div()
                                 .id("btn-add-wl")
                                 .size(px(28.0))
+                                .flex_shrink_0()
                                 .rounded_md()
                                 .cursor_pointer()
                                 .bg(theme::bg_elevated())
@@ -4008,45 +4016,7 @@ impl FolioWorkspace {
                                     e_add.update(cx, |ws, cx| ws.add_watchlist_symbol(window, cx));
                                 })
                                 .child(theme::icon_xs(IconName::Plus, theme::text_primary())),
-                        )
-                        .child({
-                            let e_scan = entity.clone();
-                            div()
-                                .id("btn-wl-fast-scan")
-                                .h(px(28.0))
-                                .px_2()
-                                .rounded_md()
-                                .cursor_pointer()
-                                .bg(theme::button_surface())
-                                .border_1()
-                                .border_color(theme::border_strong())
-                                .hover(|s| s.bg(theme::button_surface_hover()))
-                                .active(|s| s.bg(theme::button_surface_active()))
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .text_xs()
-                                .text_color(theme::text_primary())
-                                .on_click(move |_, window, cx| {
-                                    e_scan.update(cx, |ws, cx| {
-                                        ws.run_watchlist_fast_scan(window, cx);
-                                    });
-                                })
-                                .tooltip(|window, cx| {
-                                    Tooltip::new("用高速轻量模型并发扫描自选股行情与新闻，生成一句话归因简报")
-                                        .build(window, cx)
-                                })
-                                .child(if self.watchlist_scanning {
-                                    Spinner::new()
-                                        .with_size(Size::XSmall)
-                                        .color(theme::accent_text())
-                                        .into_any_element()
-                                } else {
-                                    theme::icon_xs(IconName::Activity, theme::accent_text())
-                                        .into_any_element()
-                                })
-                                .child("巡检")
-                        }),
+                        ),
                 )
                 .child(
                     div()
@@ -4135,6 +4105,75 @@ impl FolioWorkspace {
                                     })
                                     .child(filter.label())
                             }),
+                        ),
+                )
+                .child(
+                    div()
+                        .pl_2()
+                        .pr(px(theme::SCROLLBAR_GUTTER_PX))
+                        .py_1p5()
+                        .border_b_1()
+                        .border_color(theme::border_subtle())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .truncate()
+                                .child("自选股异动快扫"),
+                        )
+                        .child(
+                            div()
+                                .id("btn-wl-fast-scan")
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .h(px(24.0))
+                                .px_2()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .bg(theme::button_surface())
+                                .border_1()
+                                .border_color(theme::border_subtle())
+                                .hover(|s| {
+                                    s.bg(theme::button_surface_hover())
+                                        .border_color(theme::border_strong())
+                                })
+                                .active(|s| s.bg(theme::button_surface_active()))
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .text_xs()
+                                .text_color(theme::text_primary())
+                                .on_click(move |_, window, cx| {
+                                    e_scan.update(cx, |ws, cx| {
+                                        ws.run_watchlist_fast_scan(window, cx);
+                                    });
+                                })
+                                .tooltip(|window, cx| {
+                                    Tooltip::new(
+                                        "用高速轻量模型并发扫描自选股行情与新闻，生成一句话归因简报",
+                                    )
+                                    .build(window, cx)
+                                })
+                                .child(if self.watchlist_scanning {
+                                    Spinner::new()
+                                        .with_size(Size::XSmall)
+                                        .color(theme::accent_text())
+                                        .into_any_element()
+                                } else {
+                                    theme::icon_xs(IconName::Activity, theme::accent_text())
+                                        .into_any_element()
+                                })
+                                .child(if self.watchlist_scanning {
+                                    "巡检中..."
+                                } else {
+                                    "一键巡检"
+                                }),
                         ),
                 )
                 .child(

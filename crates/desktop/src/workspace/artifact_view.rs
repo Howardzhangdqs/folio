@@ -42,6 +42,40 @@ struct QuantArtifactContent {
     code: String,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct WatchlistScanArtifactItem {
+    #[serde(default)]
+    symbol: String,
+    #[serde(default)]
+    display_name: String,
+    #[serde(default)]
+    price_text: String,
+    #[serde(default)]
+    change_pct_text: String,
+    #[serde(default)]
+    change_pct: Option<f64>,
+    #[serde(default)]
+    sentiment: String,
+    #[serde(default)]
+    summary_text: String,
+    #[serde(default)]
+    model_id: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WatchlistScanArtifactContent {
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    count: usize,
+    #[serde(default)]
+    generated_at: String,
+    #[serde(default)]
+    items: Vec<WatchlistScanArtifactItem>,
+}
+
 pub type SelectEvidenceCb = std::rc::Rc<Box<dyn Fn(String, &mut App)>>;
 pub type ExplainEvidenceCb = std::rc::Rc<Box<dyn Fn(String, bool, &mut App)>>;
 pub type JumpToSourceCb = std::rc::Rc<Box<dyn Fn(String, String, &mut Window, &mut App)>>;
@@ -122,6 +156,7 @@ pub fn render_artifact_view(
     let left_doc = div()
         .id("artifact-doc-scroll")
         .flex_1()
+        .h_full()
         .min_w_0()
         .overflow_hidden()
         .overflow_y_scrollbar()
@@ -272,6 +307,12 @@ pub fn render_artifact_view(
                         body_text,
                     ));
                 }
+            } else if let Ok(scan) =
+                serde_json::from_str::<WatchlistScanArtifactContent>(&art.content_json)
+                && scan.kind == "watchlist_fast_scan"
+                && !scan.items.is_empty()
+            {
+                body_container = body_container.child(render_watchlist_scan_body(&scan));
             } else {
                 body_container = body_container.child(theme::markdown_view(
                     gpui_kit::SharedString::from(format!("art-md-{}", art.id)),
@@ -281,15 +322,13 @@ pub fn render_artifact_view(
             body_container
         });
 
-    // 右侧可点击溯源 Evidence 面板（证据列表 + 选中项的溯源与大模型解释详卡）
+    // 右侧可点击溯源 Evidence 分栏面板：上方证据列表独立滚动 + 下方详卡与 AI 解读常驻可见
     let mut right_ev = div()
-        .id("artifact-ev-scroll")
         .w(px(340.0))
+        .h_full()
         .flex_shrink_0()
         .overflow_hidden()
-        .overflow_y_scrollbar()
         .p_3()
-        .pr(px(theme::SCROLLBAR_GUTTER_PX))
         .rounded_lg()
         .bg(theme::bg_surface())
         .border_1()
@@ -301,6 +340,7 @@ pub fn render_artifact_view(
             div()
                 .w_full()
                 .min_w_0()
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .justify_between()
@@ -340,6 +380,16 @@ pub fn render_artifact_view(
                 .child("当前产物尚未关联独立的 EvidenceRef 证据记录。"),
         );
     } else {
+        let mut ev_list = div()
+            .id("artifact-ev-list-scroll")
+            .flex_1()
+            .min_h(px(140.0))
+            .overflow_y_scrollbar()
+            .pr(px(theme::SCROLLBAR_GUTTER_PX))
+            .flex()
+            .flex_col()
+            .gap_1p5();
+
         for (idx, ev) in props.evidences.iter().enumerate() {
             let is_sel = props.selected_evidence_id == Some(ev.id.as_str());
             let ev_id = ev.id.clone();
@@ -348,7 +398,7 @@ pub fn render_artifact_view(
             let (verify_status, _) = audit_evidence_record(ev);
             let has_exp = props.explanations.contains_key(&ev.id);
 
-            right_ev = right_ev.child(
+            ev_list = ev_list.child(
                 div()
                     .id(("ev-card", idx))
                     .w_full()
@@ -457,20 +507,33 @@ pub fn render_artifact_view(
             );
         }
 
+        right_ev = right_ev.child(ev_list);
+
         if let Some(selected_ev) = props
             .selected_evidence_id
             .and_then(|id| props.evidences.iter().find(|e| e.id == id))
             .or_else(|| props.evidences.first())
         {
-            right_ev = right_ev.child(render_selected_evidence_audit_card(
-                selected_ev,
-                props.explanations.get(&selected_ev.id),
-                props.explaining_evidence_id == Some(selected_ev.id.as_str()),
-                props.fast_model_label,
-                actions.on_explain_evidence,
-                actions.on_jump_to_source,
-                actions.on_ask_agent,
-            ));
+            right_ev = right_ev.child(
+                div()
+                    .id("artifact-ev-detail-scroll")
+                    .max_h(px(360.0))
+                    .flex_shrink_0()
+                    .overflow_y_scrollbar()
+                    .pr(px(theme::SCROLLBAR_GUTTER_PX))
+                    .border_t_1()
+                    .border_color(theme::border_subtle())
+                    .pt_2()
+                    .child(render_selected_evidence_audit_card(
+                        selected_ev,
+                        props.explanations.get(&selected_ev.id),
+                        props.explaining_evidence_id == Some(selected_ev.id.as_str()),
+                        props.fast_model_label,
+                        actions.on_explain_evidence,
+                        actions.on_jump_to_source,
+                        actions.on_ask_agent,
+                    )),
+            );
         }
     }
 
@@ -725,6 +788,146 @@ fn origin_badge_label(ev: &EvidenceRefRecord) -> &'static str {
     } else {
         "AI 推演"
     }
+}
+
+fn render_watchlist_scan_body(scan: &WatchlistScanArtifactContent) -> impl IntoElement {
+    let mut container = div().w_full().min_w_0().flex().flex_col().gap_2p5().child(
+        div()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .bg(theme::bg_root())
+            .border_1()
+            .border_color(theme::border_subtle())
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_3()
+            .text_xs()
+            .font_family(theme::mono_font())
+            .text_color(theme::text_secondary())
+            .child(format!("生成模型: {}", scan.model))
+            .child(format!("扫描标的: {} 只", scan.count.max(scan.items.len())))
+            .when(!scan.generated_at.is_empty(), |el| {
+                el.child(format!("扫描时间: {}", scan.generated_at))
+            }),
+    );
+
+    for (idx, item) in scan.items.iter().enumerate() {
+        let (signal_label, signal_color, signal_bg) = match item.sentiment.as_str() {
+            "positive" => ("偏多", theme::status_ok(), theme::gain_bg()),
+            "caution" => ("留意", theme::status_err(), theme::loss_bg()),
+            _ => ("中性", theme::text_muted(), theme::bg_elevated()),
+        };
+        let change_color = match item.change_pct {
+            Some(pct) if pct > 0.0 => theme::gain_color(),
+            Some(pct) if pct < 0.0 => theme::loss_color(),
+            _ => theme::text_secondary(),
+        };
+
+        container = container.child(
+            div()
+                .id(("wl-scan-row", idx))
+                .w_full()
+                .min_w_0()
+                .p_3()
+                .rounded_md()
+                .bg(theme::bg_root())
+                .border_1()
+                .border_color(theme::border_subtle())
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .font_family(theme::mono_font())
+                                        .text_color(theme::text_primary())
+                                        .child(item.symbol.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_secondary())
+                                        .truncate()
+                                        .child(item.display_name.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap_2p5()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .font_family(theme::mono_font())
+                                        .text_color(theme::text_primary())
+                                        .child(item.price_text.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .font_family(theme::mono_font())
+                                        .text_color(change_color)
+                                        .child(item.change_pct_text.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(signal_bg)
+                                        .border_1()
+                                        .border_color(theme::border_subtle())
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(signal_color)
+                                        .child(signal_label),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(theme::text_secondary())
+                        .child(item.summary_text.clone()),
+                )
+                .when(!item.model_id.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .font_family(theme::mono_font())
+                            .text_color(theme::text_muted())
+                            .child(format!("归因模型: {}", item.model_id)),
+                    )
+                }),
+        );
+    }
+
+    container
 }
 
 fn render_quant_summary_strip(quant: &QuantArtifactContent) -> impl IntoElement {
