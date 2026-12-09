@@ -52,8 +52,8 @@ use uuid::Uuid;
 
 use folio_agent::{
     AgentEvent, ApprovalDecision, ApprovalRequest, BudgetPolicy, ConnectionTestReport,
-    LlmProviderConfig, LlmProviderKind, PlanStepStatus, ResearchPlan, ResearchSkill, TokenUsage,
-    WorkspaceCommand,
+    LlmProviderConfig, LlmProviderKind, LlmProviderProfile, ModelRole, PlanStepStatus,
+    ResearchPlan, ResearchSkill, TokenUsage, WorkspaceCommand,
 };
 use folio_credentials::CredentialRef;
 use folio_finance::{
@@ -71,7 +71,7 @@ use crate::agent_panel::{
     TimelineSegment, ToolCardItem, render_agent_panel,
 };
 use crate::charts::candlestick::ChartPeriod;
-use crate::services::AppServices;
+use crate::services::{AppServices, UpsertLlmProfileInput};
 use crate::settings::SettingsCategory;
 use crate::theme;
 use dock_renderer::FolioDockRenderer;
@@ -169,10 +169,12 @@ pub struct FolioWorkspace {
 
     // Agent Panel
     active_conversation_id: String,
-    skills: Vec<ResearchSkill>,
+    pub(crate) skills: Vec<ResearchSkill>,
     selected_skill: Option<String>,
     include_active_context: bool,
-    active_llm_cfg: Option<LlmProviderConfig>,
+    pub(crate) active_llm_cfg: Option<LlmProviderConfig>,
+    pub(crate) fast_llm_cfg: Option<LlmProviderConfig>,
+    pub(crate) agent_budget: BudgetPolicy,
     agent_running: bool,
     agent_cancel: Option<CancellationToken>,
     agent_plan: Option<ResearchPlan>,
@@ -193,10 +195,18 @@ pub struct FolioWorkspace {
     pub(crate) fmp_masked_preview: Option<String>,
     pub(crate) fmp_status_msg: Option<String>,
     pub(crate) fmp_key_input: Entity<InputState>,
+    pub(crate) llm_profiles: Vec<LlmProviderProfile>,
+    pub(crate) editing_profile_id: Option<String>,
     pub(crate) selected_llm_kind: LlmProviderKind,
+    pub(crate) llm_name_input: Entity<InputState>,
     pub(crate) llm_model_input: Entity<InputState>,
     pub(crate) llm_base_url_input: Entity<InputState>,
     pub(crate) llm_key_input: Entity<InputState>,
+    pub(crate) llm_custom_model_input: Entity<InputState>,
+    pub(crate) editing_profile_models: Vec<String>,
+    pub(crate) fetched_remote_models: Vec<String>,
+    pub(crate) llm_fetching_models: bool,
+    pub(crate) llm_testing: bool,
     pub(crate) llm_test_report: Option<ConnectionTestReport>,
     pub(crate) llm_status_msg: Option<String>,
     pub(crate) sandbox_status: RuntimeStatus,
@@ -221,6 +231,8 @@ impl FolioWorkspace {
                 .masked(true)
                 .placeholder("粘贴 FMP Stable API Key...")
         });
+        let llm_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("配置名称，如 DeepSeek 网关"));
         let llm_model_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder("模型 ID");
             s.set_value(LlmProviderKind::MockDemo.default_model(), window, cx);
@@ -232,6 +244,9 @@ impl FolioWorkspace {
             InputState::new(window, cx)
                 .masked(true)
                 .placeholder("粘贴模型 API Key（加密保存至系统凭据库）")
+        });
+        let llm_custom_model_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("输入模型 ID，如 qwen3-32b / deepseek-chat")
         });
 
         let subscriptions = vec![
@@ -262,6 +277,7 @@ impl FolioWorkspace {
         ];
 
         let skills = services.agent_runtime.skills().list().to_vec();
+        let agent_budget = services.budget_policy();
         let fmp_caps = services.finance.capabilities();
         let fmp_masked_preview = services
             .credentials
@@ -372,6 +388,8 @@ impl FolioWorkspace {
             selected_skill: Some("investment-memo".to_string()),
             include_active_context: true,
             active_llm_cfg: None,
+            fast_llm_cfg: None,
+            agent_budget,
             agent_running: false,
             agent_cancel: None,
             agent_plan: None,
@@ -390,10 +408,18 @@ impl FolioWorkspace {
             fmp_masked_preview,
             fmp_status_msg: None,
             fmp_key_input,
+            llm_profiles: Vec::new(),
+            editing_profile_id: None,
             selected_llm_kind: LlmProviderKind::MockDemo,
+            llm_name_input,
             llm_model_input,
             llm_base_url_input,
             llm_key_input,
+            llm_custom_model_input,
+            editing_profile_models: vec![LlmProviderKind::MockDemo.default_model().to_string()],
+            fetched_remote_models: Vec::new(),
+            llm_fetching_models: false,
+            llm_testing: false,
             llm_test_report: None,
             llm_status_msg: None,
             sandbox_status,
@@ -484,29 +510,65 @@ impl FolioWorkspace {
         let win_handle = window.window_handle();
         let (tx, rx) = oneshot::channel();
         self.services.runtime.spawn(async move {
-            let cfg = services.load_active_llm_config().await;
-            let _ = tx.send(cfg);
+            let profiles = services.list_llm_profiles().await;
+            let primary = services.load_active_llm_config().await;
+            let fast = services.load_fast_llm_config().await;
+            let _ = tx.send((profiles, primary, fast));
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(cfg) = rx.await {
+            if let Ok((profiles, primary, fast)) = rx.await {
                 let _ = win_handle.update(cx, |_, window, cx| {
                     let _ = this.update(cx, |ws, cx| {
-                        let model = cfg.model.clone();
-                        let base_url = cfg.base_url.clone().unwrap_or_default();
-                        ws.selected_llm_kind = cfg.kind;
-                        ws.active_llm_cfg = Some(cfg);
-                        ws.llm_model_input.update(cx, |inp, cx| {
-                            inp.set_value(model, window, cx);
-                        });
-                        ws.llm_base_url_input.update(cx, |inp, cx| {
-                            inp.set_value(base_url, window, cx);
-                        });
+                        ws.llm_profiles = profiles.clone();
+                        ws.active_llm_cfg = Some(primary.clone());
+                        ws.fast_llm_cfg = Some(fast);
+
+                        let target_prof = profiles
+                            .iter()
+                            .find(|p| p.id == primary.id)
+                            .or_else(|| profiles.first())
+                            .cloned();
+                        if let Some(prof) = target_prof {
+                            ws.apply_profile_to_editor(&prof, window, cx);
+                        } else {
+                            let model = primary.model.clone();
+                            let base_url = primary.base_url.clone().unwrap_or_default();
+                            ws.selected_llm_kind = primary.kind;
+                            ws.llm_model_input
+                                .update(cx, |inp, cx| inp.set_value(model, window, cx));
+                            ws.llm_base_url_input
+                                .update(cx, |inp, cx| inp.set_value(base_url, window, cx));
+                        }
+                        ws.mark_settings_dirty();
                         cx.notify();
                     });
                 });
             }
         })
         .detach();
+    }
+
+    fn apply_profile_to_editor(
+        &mut self,
+        prof: &LlmProviderProfile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editing_profile_id = Some(prof.id.clone());
+        self.selected_llm_kind = prof.kind;
+        self.editing_profile_models = prof.models.clone();
+        self.fetched_remote_models.clear();
+        let name = prof.display_name.clone();
+        let model = prof.default_model.clone();
+        let base_url = prof.base_url.clone().unwrap_or_default();
+        self.llm_name_input
+            .update(cx, |inp, cx| inp.set_value(name, window, cx));
+        self.llm_model_input
+            .update(cx, |inp, cx| inp.set_value(model, window, cx));
+        self.llm_base_url_input
+            .update(cx, |inp, cx| inp.set_value(base_url, window, cx));
+        self.llm_key_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
     }
 
     fn load_watchlist_and_quotes(&self, cx: &mut Context<Self>) {
@@ -1330,6 +1392,7 @@ impl FolioWorkspace {
         let (evt_tx, mut evt_rx) = mpsc::unbounded_channel::<AgentEvent>();
         let (done_tx, done_rx) = oneshot::channel();
 
+        let budget = self.agent_budget.clone();
         self.services.runtime.spawn(async move {
             let res = services
                 .run_agent_task(
@@ -1338,7 +1401,7 @@ impl FolioWorkspace {
                     history_messages,
                     active_sym,
                     active_skill,
-                    BudgetPolicy::default(),
+                    budget,
                     evt_tx,
                     cancel,
                 )
@@ -1671,20 +1734,210 @@ impl FolioWorkspace {
         cx.notify();
     }
 
+    pub(crate) fn start_new_llm_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let kind = LlmProviderKind::DeepSeek;
+        self.editing_profile_id = None;
+        self.selected_llm_kind = kind;
+        self.editing_profile_models = vec![kind.default_model().to_string()];
+        self.fetched_remote_models.clear();
+        self.llm_test_report = None;
+        self.llm_status_msg =
+            Some("已进入新建 API 配置模式，可自由填写名称、端点与模型列表。".into());
+        self.llm_name_input.update(cx, |inp, cx| {
+            inp.set_value("DeepSeek / 自定义网关", window, cx)
+        });
+        self.llm_model_input.update(cx, |inp, cx| {
+            inp.set_value(kind.default_model(), window, cx)
+        });
+        self.llm_base_url_input.update(cx, |inp, cx| {
+            inp.set_value(kind.default_base_url(), window, cx)
+        });
+        self.llm_key_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.mark_settings_dirty();
+        cx.notify();
+    }
+
+    pub(crate) fn select_llm_profile_to_edit(
+        &mut self,
+        profile_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(prof) = self
+            .llm_profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .cloned()
+        {
+            self.apply_profile_to_editor(&prof, window, cx);
+            self.llm_test_report = None;
+            self.llm_status_msg = None;
+            self.mark_settings_dirty();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn select_llm_protocol(
+        &mut self,
+        kind: LlmProviderKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected_llm_kind = kind;
+        if self.editing_profile_id.is_none() {
+            self.editing_profile_models = vec![kind.default_model().to_string()];
+            self.llm_name_input
+                .update(cx, |inp, cx| inp.set_value(kind.display_name(), window, cx));
+            self.llm_model_input.update(cx, |inp, cx| {
+                inp.set_value(kind.default_model(), window, cx)
+            });
+            self.llm_base_url_input.update(cx, |inp, cx| {
+                inp.set_value(kind.default_base_url(), window, cx)
+            });
+        }
+        self.fetched_remote_models.clear();
+        self.mark_settings_dirty();
+        cx.notify();
+    }
+
+    pub(crate) fn add_custom_model_to_editing(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let model = self
+            .llm_custom_model_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if model.is_empty() {
+            return;
+        }
+        if !self.editing_profile_models.contains(&model) {
+            self.editing_profile_models.push(model.clone());
+        }
+        if self.llm_model_input.read(cx).value().trim().is_empty() {
+            self.llm_model_input
+                .update(cx, |inp, cx| inp.set_value(model, window, cx));
+        }
+        self.llm_custom_model_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.mark_settings_dirty();
+        cx.notify();
+    }
+
+    pub(crate) fn add_fetched_model_to_editing(
+        &mut self,
+        model: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let clean = model.trim().to_string();
+        if clean.is_empty() {
+            return;
+        }
+        if !self.editing_profile_models.contains(&clean) {
+            self.editing_profile_models.push(clean.clone());
+        }
+        if self.llm_model_input.read(cx).value().trim().is_empty() {
+            self.llm_model_input
+                .update(cx, |inp, cx| inp.set_value(clean, window, cx));
+        }
+        self.mark_settings_dirty();
+        cx.notify();
+    }
+
+    pub(crate) fn remove_model_from_editing(&mut self, model: String, cx: &mut Context<Self>) {
+        if self.editing_profile_models.len() <= 1 {
+            return;
+        }
+        self.editing_profile_models.retain(|m| m != &model);
+        self.mark_settings_dirty();
+        cx.notify();
+    }
+
+    pub(crate) fn fetch_remote_models_for_editing(&mut self, cx: &mut Context<Self>) {
+        if self.llm_fetching_models {
+            return;
+        }
+        let kind = self.selected_llm_kind;
+        let base = self.llm_base_url_input.read(cx).value().to_string();
+        let key = self.llm_key_input.read(cx).value().to_string();
+        let profile_id = self.editing_profile_id.clone();
+
+        self.llm_fetching_models = true;
+        self.llm_status_msg = Some("正在向远端接口请求可用模型列表 (/models)...".into());
+        self.mark_settings_dirty();
+
+        let services = Arc::clone(&self.services);
+        let (tx, rx) = oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let res = services
+                .fetch_models_for_profile(
+                    kind,
+                    if base.trim().is_empty() {
+                        None
+                    } else {
+                        Some(base)
+                    },
+                    profile_id,
+                    if key.trim().is_empty() {
+                        None
+                    } else {
+                        Some(key)
+                    },
+                )
+                .await;
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |ws, cx| {
+                    ws.llm_fetching_models = false;
+                    match res {
+                        Ok(models) => {
+                            let count = models.len();
+                            ws.fetched_remote_models = models;
+                            ws.llm_status_msg = Some(format!(
+                                "成功拉取到 {count} 个模型，点击下方标签即可加入当前配置。"
+                            ));
+                        }
+                        Err(err) => {
+                            ws.llm_status_msg = Some(format!("拉取模型列表失败: {err}"));
+                        }
+                    }
+                    ws.mark_settings_dirty();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub(crate) fn test_llm_connection(&mut self, cx: &mut Context<Self>) {
+        if self.llm_testing {
+            return;
+        }
         let kind = self.selected_llm_kind;
         let model = self.llm_model_input.read(cx).value().to_string();
         let base = self.llm_base_url_input.read(cx).value().to_string();
         let key = self.llm_key_input.read(cx).value().to_string();
+        let profile_id = self.editing_profile_id.clone();
+        self.llm_testing = true;
         self.llm_status_msg =
-            Some("Running 3-point connection test (Text / Stream / Tool Calling)...".into());
+            Some("正在执行 3 项连接检测 (文本生成 / 实时流式 / Tool Calling)...".into());
         self.mark_settings_dirty();
 
         let services = Arc::clone(&self.services);
         let (tx, rx) = oneshot::channel();
         self.services.runtime.spawn(async move {
             let rep = services
-                .test_llm_connection(
+                .test_llm_profile_connection(
+                    profile_id,
                     kind,
                     model,
                     if base.trim().is_empty() {
@@ -1705,6 +1958,7 @@ impl FolioWorkspace {
         cx.spawn(async move |this, cx| {
             if let Ok(rep) = rx.await {
                 let _ = this.update(cx, |ws, cx| {
+                    ws.llm_testing = false;
                     ws.llm_status_msg = Some(if rep.all_passed() {
                         "全部 3 项连接检测已通过。".to_string()
                     } else {
@@ -1720,47 +1974,168 @@ impl FolioWorkspace {
         cx.notify();
     }
 
-    pub(crate) fn save_llm_provider(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn save_llm_profile(
+        &mut self,
+        set_as_primary: bool,
+        set_as_fast: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let kind = self.selected_llm_kind;
+        let display_name = self.llm_name_input.read(cx).value().to_string();
         let model = self.llm_model_input.read(cx).value().to_string();
         let base = self.llm_base_url_input.read(cx).value().to_string();
         let key = self.llm_key_input.read(cx).value().to_string();
+        let models = self.editing_profile_models.clone();
+        let editing_id = self.editing_profile_id.clone();
+        let win_handle = window.window_handle();
 
         let services = Arc::clone(&self.services);
         let (tx, rx) = oneshot::channel();
         self.services.runtime.spawn(async move {
             let res = services
-                .save_llm_provider(
+                .upsert_llm_profile(UpsertLlmProfileInput {
+                    id: editing_id,
                     kind,
-                    model,
-                    if base.trim().is_empty() {
+                    display_name,
+                    base_url: if base.trim().is_empty() {
                         None
                     } else {
                         Some(base)
                     },
-                    if key.trim().is_empty() {
+                    default_model: model,
+                    models,
+                    api_key: if key.trim().is_empty() {
                         None
                     } else {
                         Some(key)
                     },
-                )
+                    set_as_primary,
+                    set_as_fast,
+                    fast_model: None,
+                })
                 .await;
-            let _ = tx.send(res);
+            let profiles = services.list_llm_profiles().await;
+            let primary = services.load_active_llm_config().await;
+            let fast = services.load_fast_llm_config().await;
+            let _ = tx.send((res, profiles, primary, fast));
         });
 
         cx.spawn(async move |this, cx| {
-            if let Ok(res) = rx.await {
+            if let Ok((res, profiles, primary, fast)) = rx.await {
+                let _ = win_handle.update(cx, |_, window, cx| {
+                    let _ = this.update(cx, |ws, cx| {
+                        ws.llm_profiles = profiles;
+                        ws.active_llm_cfg = Some(primary);
+                        ws.fast_llm_cfg = Some(fast);
+                        match res {
+                            Ok(saved) => {
+                                ws.llm_status_msg = Some(format!(
+                                    "已保存配置: {} ({})",
+                                    saved.display_name, saved.default_model
+                                ));
+                                ws.apply_profile_to_editor(&saved, window, cx);
+                            }
+                            Err(err) => {
+                                ws.llm_status_msg = Some(format!("保存配置失败: {err}"));
+                            }
+                        }
+                        ws.mark_settings_dirty();
+                        cx.notify();
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn delete_editing_llm_profile(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target_id) = self.editing_profile_id.clone() else {
+            return;
+        };
+        let win_handle = window.window_handle();
+        let services = Arc::clone(&self.services);
+        let (tx, rx) = oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let res = services.delete_llm_profile(&target_id).await;
+            let profiles = services.list_llm_profiles().await;
+            let primary = services.load_active_llm_config().await;
+            let fast = services.load_fast_llm_config().await;
+            let _ = tx.send((res, profiles, primary, fast));
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok((res, profiles, primary, fast)) = rx.await {
+                let _ = win_handle.update(cx, |_, window, cx| {
+                    let _ = this.update(cx, |ws, cx| {
+                        ws.llm_profiles = profiles.clone();
+                        ws.active_llm_cfg = Some(primary.clone());
+                        ws.fast_llm_cfg = Some(fast);
+                        match res {
+                            Ok(()) => {
+                                ws.llm_status_msg = Some("已删除选定配置。".to_string());
+                                if let Some(first) = profiles.first() {
+                                    ws.apply_profile_to_editor(first, window, cx);
+                                } else {
+                                    ws.start_new_llm_profile(window, cx);
+                                }
+                            }
+                            Err(err) => {
+                                ws.llm_status_msg = Some(format!("删除失败: {err}"));
+                            }
+                        }
+                        ws.mark_settings_dirty();
+                        cx.notify();
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn assign_profile_model_role(
+        &mut self,
+        profile_id: String,
+        model: String,
+        role: ModelRole,
+        cx: &mut Context<Self>,
+    ) {
+        let services = Arc::clone(&self.services);
+        let (tx, rx) = oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let res = match role {
+                ModelRole::Primary => services.set_primary_llm_model(&profile_id, &model).await,
+                ModelRole::Fast => services.set_fast_llm_model(&profile_id, &model).await,
+            };
+            let profiles = services.list_llm_profiles().await;
+            let primary = services.load_active_llm_config().await;
+            let fast = services.load_fast_llm_config().await;
+            let _ = tx.send((res, profiles, primary, fast));
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok((res, profiles, primary, fast)) = rx.await {
                 let _ = this.update(cx, |ws, cx| {
+                    ws.llm_profiles = profiles;
+                    ws.active_llm_cfg = Some(primary);
+                    ws.fast_llm_cfg = Some(fast);
                     match res {
                         Ok(cfg) => {
+                            let role_name = match role {
+                                ModelRole::Primary => "主力投研模型",
+                                ModelRole::Fast => "轻量高速模型",
+                            };
                             ws.llm_status_msg = Some(format!(
-                                "Active AI Provider saved: {} ({})",
+                                "已将 {} · {} 设为「{role_name}」。",
                                 cfg.display_name, cfg.model
                             ));
-                            ws.active_llm_cfg = Some(cfg);
                         }
                         Err(err) => {
-                            ws.llm_status_msg = Some(format!("Failed to save provider: {err}"));
+                            ws.llm_status_msg = Some(format!("切换角色模型失败: {err}"));
                         }
                     }
                     ws.mark_settings_dirty();
@@ -1769,6 +2144,19 @@ impl FolioWorkspace {
             }
         })
         .detach();
+    }
+
+    pub(crate) fn update_agent_budget(&mut self, policy: BudgetPolicy, cx: &mut Context<Self>) {
+        match self.services.update_budget_policy(policy) {
+            Ok(saved) => {
+                self.agent_budget = saved;
+            }
+            Err(err) => {
+                self.llm_status_msg = Some(format!("保存智能体预算策略失败: {err}"));
+            }
+        }
+        self.mark_settings_dirty();
+        cx.notify();
     }
 
     pub(crate) fn install_sandbox_runtime(&mut self, cx: &mut Context<Self>) {

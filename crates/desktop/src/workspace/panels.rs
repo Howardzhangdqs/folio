@@ -12,6 +12,7 @@ use gpui_kit::{
 };
 use tokio::sync::oneshot;
 
+use folio_agent::BudgetPolicy;
 use folio_finance::{aggregate_candles_monthly, aggregate_candles_weekly};
 use folio_sandbox::SandboxConfig;
 use folio_storage::{ArtifactRecord, EvidenceRefRecord};
@@ -20,7 +21,8 @@ use crate::charts::candlestick::ChartPeriod;
 use crate::charts::sub_chart::SubChartIndicator;
 use crate::services::AppServices;
 use crate::settings::{
-    SandboxSettingsCallbacks, SettingsCategory, SettingsViewProps, render_settings_view,
+    AgentSettingsCallbacks, AiSettingsCallbacks, MarketSettingsCallbacks, SandboxSettingsCallbacks,
+    SettingsCategory, SettingsViewProps, render_settings_view,
 };
 use crate::theme;
 
@@ -877,9 +879,17 @@ impl Render for WorkspaceTabPanel {
                 let db_path = ws.services.db_path.display().to_string();
                 let w_cat = ws_entity.downgrade();
                 let w_theme = ws_entity.downgrade();
-                let w_kind = ws_entity.downgrade();
+                let w_new_prof = ws_entity.downgrade();
+                let w_sel_prof = ws_entity.downgrade();
+                let w_proto = ws_entity.downgrade();
+                let w_fetch = ws_entity.downgrade();
+                let w_add_custom = ws_entity.downgrade();
+                let w_add_fetched = ws_entity.downgrade();
+                let w_rm_model = ws_entity.downgrade();
+                let w_assign_role = ws_entity.downgrade();
                 let w_save = ws_entity.downgrade();
                 let w_test = ws_entity.downgrade();
+                let w_delete = ws_entity.downgrade();
                 let w_fmp = ws_entity.downgrade();
                 let w_mock = ws_entity.downgrade();
                 let w_clear_mc = ws_entity.downgrade();
@@ -888,6 +898,7 @@ impl Render for WorkspaceTabPanel {
                 let w_sbx_verify = ws_entity.downgrade();
                 let w_sbx_clear = ws_entity.downgrade();
                 let w_sbx_cfg = ws_entity.downgrade();
+                let w_budget = ws_entity.downgrade();
 
                 render_settings_view(
                     SettingsViewProps {
@@ -898,10 +909,20 @@ impl Render for WorkspaceTabPanel {
                         fmp_masked_preview: ws.fmp_masked_preview.as_deref(),
                         fmp_status_msg: ws.fmp_status_msg.as_deref(),
                         fmp_key_input: &ws.fmp_key_input,
+                        llm_profiles: &ws.llm_profiles,
+                        active_primary_llm: ws.active_llm_cfg.as_ref(),
+                        active_fast_llm: ws.fast_llm_cfg.as_ref(),
+                        editing_profile_id: ws.editing_profile_id.as_deref(),
                         selected_llm_kind: ws.selected_llm_kind,
+                        llm_name_input: &ws.llm_name_input,
                         llm_model_input: &ws.llm_model_input,
                         llm_base_url_input: &ws.llm_base_url_input,
                         llm_key_input: &ws.llm_key_input,
+                        llm_custom_model_input: &ws.llm_custom_model_input,
+                        editing_profile_models: &ws.editing_profile_models,
+                        fetched_remote_models: &ws.fetched_remote_models,
+                        llm_fetching_models: ws.llm_fetching_models,
+                        llm_testing: ws.llm_testing,
                         llm_test_report: ws.llm_test_report.as_ref(),
                         llm_status_msg: ws.llm_status_msg.as_deref(),
                         credential_status: &cred_status,
@@ -911,6 +932,8 @@ impl Render for WorkspaceTabPanel {
                         sandbox_status_msg: ws.sandbox_status_msg.as_deref(),
                         sandbox_busy: ws.sandbox_busy,
                         market_cache_stats: ws.market_cache_stats,
+                        agent_budget: &ws.agent_budget,
+                        skills: &ws.skills,
                     },
                     move |cat, cx| {
                         let _ = w_cat.update(cx, |ws, cx| {
@@ -930,40 +953,80 @@ impl Render for WorkspaceTabPanel {
                             cx.notify();
                         });
                     },
-                    move |kind, window, cx| {
-                        let _ = w_kind.update(cx, |ws, cx| {
-                            ws.selected_llm_kind = kind;
-                            ws.llm_model_input.update(cx, |inp, cx| {
-                                inp.set_value(kind.default_model(), window, cx);
+                    AiSettingsCallbacks {
+                        on_new_profile: Box::new(move |window, cx| {
+                            let _ = w_new_prof.update(cx, |ws, cx| {
+                                ws.start_new_llm_profile(window, cx);
                             });
-                            ws.llm_base_url_input.update(cx, |inp, cx| {
-                                inp.set_value(kind.default_base_url(), window, cx);
+                        }),
+                        on_select_profile: Rc::new(Box::new(move |id, window, cx| {
+                            let _ = w_sel_prof.update(cx, |ws, cx| {
+                                ws.select_llm_profile_to_edit(id, window, cx);
                             });
-                            ws.mark_settings_dirty();
-                            cx.notify();
-                        });
+                        })),
+                        on_select_protocol: Rc::new(Box::new(move |kind, window, cx| {
+                            let _ = w_proto.update(cx, |ws, cx| {
+                                ws.select_llm_protocol(kind, window, cx);
+                            });
+                        })),
+                        on_fetch_models: Box::new(move |cx| {
+                            let _ = w_fetch.update(cx, |ws, cx| {
+                                ws.fetch_remote_models_for_editing(cx);
+                            });
+                        }),
+                        on_add_custom_model: Box::new(move |window, cx| {
+                            let _ = w_add_custom.update(cx, |ws, cx| {
+                                ws.add_custom_model_to_editing(window, cx);
+                            });
+                        }),
+                        on_add_fetched_model: Rc::new(Box::new(move |m, window, cx| {
+                            let _ = w_add_fetched.update(cx, |ws, cx| {
+                                ws.add_fetched_model_to_editing(m, window, cx);
+                            });
+                        })),
+                        on_remove_model: Rc::new(Box::new(move |m, cx| {
+                            let _ = w_rm_model.update(cx, |ws, cx| {
+                                ws.remove_model_from_editing(m, cx);
+                            });
+                        })),
+                        on_assign_role: Rc::new(Box::new(move |pid, model, role, cx| {
+                            let _ = w_assign_role.update(cx, |ws, cx| {
+                                ws.assign_profile_model_role(pid, model, role, cx);
+                            });
+                        })),
+                        on_save_profile: Box::new(move |set_primary, set_fast, window, cx| {
+                            let _ = w_save.update(cx, |ws, cx| {
+                                ws.save_llm_profile(set_primary, set_fast, window, cx);
+                            });
+                        }),
+                        on_test_connection: Box::new(move |cx| {
+                            let _ = w_test.update(cx, |ws, cx| {
+                                ws.test_llm_connection(cx);
+                            });
+                        }),
+                        on_delete_profile: Box::new(move |window, cx| {
+                            let _ = w_delete.update(cx, |ws, cx| {
+                                ws.delete_editing_llm_profile(window, cx);
+                            });
+                        }),
                     },
-                    move |cx| {
-                        let _ = w_save.update(cx, |ws, cx| ws.save_llm_provider(cx));
-                    },
-                    move |cx| {
-                        let _ = w_test.update(cx, |ws, cx| ws.test_llm_connection(cx));
-                    },
-                    move |window, cx| {
-                        let _ = w_fmp.update(cx, |ws, cx| ws.verify_fmp_key(window, cx));
-                    },
-                    move |window, cx| {
-                        let _ = w_mock.update(cx, |ws, cx| ws.switch_to_mock_data(window, cx));
-                    },
-                    move |cx| {
-                        let _ = w_clear_mc.update(cx, |ws, cx| ws.clear_market_cache(cx));
-                    },
-                    move |cx| {
-                        let _ = w_mem.update(cx, |ws, cx| {
-                            let _ = ws.services.enable_memory_credentials();
-                            ws.mark_settings_dirty();
-                            cx.notify();
-                        });
+                    MarketSettingsCallbacks {
+                        on_verify_fmp: Box::new(move |window, cx| {
+                            let _ = w_fmp.update(cx, |ws, cx| ws.verify_fmp_key(window, cx));
+                        }),
+                        on_switch_mock_data: Box::new(move |window, cx| {
+                            let _ = w_mock.update(cx, |ws, cx| ws.switch_to_mock_data(window, cx));
+                        }),
+                        on_clear_market_cache: Box::new(move |cx| {
+                            let _ = w_clear_mc.update(cx, |ws, cx| ws.clear_market_cache(cx));
+                        }),
+                        on_enable_memory_mode: Box::new(move |cx| {
+                            let _ = w_mem.update(cx, |ws, cx| {
+                                let _ = ws.services.enable_memory_credentials();
+                                ws.mark_settings_dirty();
+                                cx.notify();
+                            });
+                        }),
                     },
                     SandboxSettingsCallbacks {
                         on_install: Box::new(move |cx| {
@@ -984,6 +1047,13 @@ impl Render for WorkspaceTabPanel {
                         on_update_config: Rc::new(Box::new(move |cfg: SandboxConfig, cx| {
                             let _ = w_sbx_cfg.update(cx, |ws, cx| {
                                 ws.update_sandbox_config(cfg, cx);
+                            });
+                        })),
+                    },
+                    AgentSettingsCallbacks {
+                        on_update_budget: Rc::new(Box::new(move |policy: BudgetPolicy, cx| {
+                            let _ = w_budget.update(cx, |ws, cx| {
+                                ws.update_agent_budget(policy, cx);
                             });
                         })),
                     },

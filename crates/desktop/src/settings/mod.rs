@@ -7,12 +7,17 @@ use gpui_kit::{
     component::button::{Button, ButtonVariants as _},
     component::input::{Input, InputState},
     component::scroll::ScrollableElement,
+    component::spinner::Spinner,
+    component::{Sizable as _, Size},
     div,
     prelude::FluentBuilder as _,
     px,
 };
 
-use folio_agent::{ConnectionTestReport, LlmProviderKind};
+use folio_agent::{
+    BudgetPolicy, ConnectionTestReport, LlmProviderConfig, LlmProviderKind, LlmProviderProfile,
+    ModelRole, ResearchSkill,
+};
 use folio_credentials::{CredentialBackendMode, CredentialStatus};
 use folio_finance::ProviderCapabilities;
 use folio_sandbox::{RuntimeStatus, SandboxConfig};
@@ -71,10 +76,20 @@ pub struct SettingsViewProps<'a> {
     pub fmp_masked_preview: Option<&'a str>,
     pub fmp_status_msg: Option<&'a str>,
     pub fmp_key_input: &'a Entity<InputState>,
+    pub llm_profiles: &'a [LlmProviderProfile],
+    pub active_primary_llm: Option<&'a LlmProviderConfig>,
+    pub active_fast_llm: Option<&'a LlmProviderConfig>,
+    pub editing_profile_id: Option<&'a str>,
     pub selected_llm_kind: LlmProviderKind,
+    pub llm_name_input: &'a Entity<InputState>,
     pub llm_model_input: &'a Entity<InputState>,
     pub llm_base_url_input: &'a Entity<InputState>,
     pub llm_key_input: &'a Entity<InputState>,
+    pub llm_custom_model_input: &'a Entity<InputState>,
+    pub editing_profile_models: &'a [String],
+    pub fetched_remote_models: &'a [String],
+    pub llm_fetching_models: bool,
+    pub llm_testing: bool,
     pub llm_test_report: Option<&'a ConnectionTestReport>,
     pub llm_status_msg: Option<&'a str>,
     pub credential_status: &'a CredentialStatus,
@@ -84,9 +99,39 @@ pub struct SettingsViewProps<'a> {
     pub sandbox_status_msg: Option<&'a str>,
     pub sandbox_busy: bool,
     pub market_cache_stats: MarketCacheStats,
+    pub agent_budget: &'a BudgetPolicy,
+    pub skills: &'a [ResearchSkill],
 }
 
 pub type UpdateSandboxCfgCb = std::rc::Rc<Box<dyn Fn(SandboxConfig, &mut App)>>;
+pub type UpdateBudgetCfgCb = std::rc::Rc<Box<dyn Fn(BudgetPolicy, &mut App)>>;
+pub type AssignRoleCb = std::rc::Rc<Box<dyn Fn(String, String, ModelRole, &mut App)>>;
+pub type WinAppCb = Box<dyn Fn(&mut Window, &mut App)>;
+pub type StrWinAppRcCb = std::rc::Rc<Box<dyn Fn(String, &mut Window, &mut App)>>;
+pub type KindWinAppRcCb = std::rc::Rc<Box<dyn Fn(LlmProviderKind, &mut Window, &mut App)>>;
+pub type StrAppRcCb = std::rc::Rc<Box<dyn Fn(String, &mut App)>>;
+pub type SaveProfileCb = Box<dyn Fn(bool, bool, &mut Window, &mut App)>;
+
+pub struct AiSettingsCallbacks {
+    pub on_new_profile: WinAppCb,
+    pub on_select_profile: StrWinAppRcCb,
+    pub on_select_protocol: KindWinAppRcCb,
+    pub on_fetch_models: Box<dyn Fn(&mut App)>,
+    pub on_add_custom_model: WinAppCb,
+    pub on_add_fetched_model: StrWinAppRcCb,
+    pub on_remove_model: StrAppRcCb,
+    pub on_assign_role: AssignRoleCb,
+    pub on_save_profile: SaveProfileCb,
+    pub on_test_connection: Box<dyn Fn(&mut App)>,
+    pub on_delete_profile: WinAppCb,
+}
+
+pub struct MarketSettingsCallbacks {
+    pub on_verify_fmp: WinAppCb,
+    pub on_switch_mock_data: WinAppCb,
+    pub on_clear_market_cache: Box<dyn Fn(&mut App)>,
+    pub on_enable_memory_mode: Box<dyn Fn(&mut App)>,
+}
 
 pub struct SandboxSettingsCallbacks {
     pub on_install: Box<dyn Fn(&mut App)>,
@@ -95,19 +140,18 @@ pub struct SandboxSettingsCallbacks {
     pub on_update_config: UpdateSandboxCfgCb,
 }
 
-#[allow(clippy::too_many_arguments)]
+pub struct AgentSettingsCallbacks {
+    pub on_update_budget: UpdateBudgetCfgCb,
+}
+
 pub fn render_settings_view(
     props: SettingsViewProps<'_>,
     on_select_category: impl Fn(SettingsCategory, &mut App) + Clone + 'static,
     on_set_theme_mode: impl Fn(ThemeMode, &mut App) + Clone + 'static,
-    on_select_llm_kind: impl Fn(LlmProviderKind, &mut Window, &mut App) + Clone + 'static,
-    on_save_llm: impl Fn(&mut App) + 'static,
-    on_test_llm: impl Fn(&mut App) + 'static,
-    on_verify_fmp: impl Fn(&mut Window, &mut App) + 'static,
-    on_switch_mock_data: impl Fn(&mut Window, &mut App) + 'static,
-    on_clear_market_cache: impl Fn(&mut App) + 'static,
-    on_enable_memory_mode: impl Fn(&mut App) + 'static,
+    ai_cbs: AiSettingsCallbacks,
+    market_cbs: MarketSettingsCallbacks,
     sandbox_cbs: SandboxSettingsCallbacks,
+    agent_cbs: AgentSettingsCallbacks,
 ) -> impl IntoElement {
     let mut left_nav = div()
         .w(px(216.0))
@@ -284,147 +328,12 @@ pub fn render_settings_view(
                 ));
         }
         SettingsCategory::AiProviders => {
-            content = content.child(section_header(
-                "AI 模型配置 (BYOK)",
-                "所有 API Key 均仅保存在操作系统凭据库（永不写入 SQLite 或文本配置）。保存前支持文本、流式与工具调用三项联调校验。",
-            ));
-
-            let mut kind_row = div().flex().flex_wrap().gap_2();
-            let kinds = [
-                LlmProviderKind::MockDemo,
-                LlmProviderKind::OpenAi,
-                LlmProviderKind::Anthropic,
-                LlmProviderKind::Gemini,
-                LlmProviderKind::DeepSeek,
-                LlmProviderKind::OpenRouter,
-                LlmProviderKind::CustomOpenAi,
-                LlmProviderKind::Ollama,
-            ];
-            for (idx, kind) in kinds.into_iter().enumerate() {
-                let is_sel = kind == props.selected_llm_kind;
-                let cb = on_select_llm_kind.clone();
-                kind_row = kind_row.child(
-                    div()
-                        .id(("llm-kind", idx))
-                        .px_2p5()
-                        .py_1p5()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .text_xs()
-                        .font_weight(if is_sel {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .bg(if is_sel {
-                            theme::accent_bg()
-                        } else {
-                            theme::bg_surface()
-                        })
-                        .border_1()
-                        .border_color(if is_sel {
-                            theme::border_focus()
-                        } else {
-                            theme::border_subtle()
-                        })
-                        .hover(|s| s.bg(theme::bg_hover()).border_color(theme::border_strong()))
-                        .active(|s| s.bg(theme::bg_active_tab()))
-                        .text_color(if is_sel {
-                            theme::accent_text()
-                        } else {
-                            theme::text_secondary()
-                        })
-                        .on_click(move |_, window, cx| cb(kind, window, cx))
-                        .child(kind.display_name()),
-                );
-            }
-            content = content.child(kind_row);
-
-            content = content.child(
-                div()
-                    .p_4()
-                    .rounded_lg()
-                    .bg(theme::bg_surface())
-                    .border_1()
-                    .border_color(theme::border_subtle())
-                    .flex()
-                    .flex_col()
-                    .gap_2p5()
-                    .child(field_label("模型 ID (Model)"))
-                    .child(Input::new(props.llm_model_input))
-                    .child(field_label("自定义 Base URL（可选覆盖地址）"))
-                    .child(Input::new(props.llm_base_url_input))
-                    .child(field_label(
-                        "API Key（保存至系统凭据库，留空则沿用已存密钥）",
-                    ))
-                    .child(Input::new(props.llm_key_input).mask_toggle())
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .pt_1()
-                            .child(
-                                Button::new("btn-test-llm")
-                                    .compact()
-                                    .secondary()
-                                    .label("测试连接（3 项能力校验）")
-                                    .on_click(move |_, _, cx| on_test_llm(cx)),
-                            )
-                            .child(
-                                Button::new("btn-save-llm")
-                                    .compact()
-                                    .primary()
-                                    .label("保存并设为当前模型")
-                                    .on_click(move |_, _, cx| on_save_llm(cx)),
-                            ),
-                    ),
-            );
-
-            if let Some(msg) = props.llm_status_msg {
-                content = content.child(info_card("模型配置状态", msg.to_string()));
-            }
-
-            if let Some(rep) = props.llm_test_report {
-                content = content.child(
-                    div()
-                        .p_3()
-                        .rounded_lg()
-                        .bg(theme::bg_surface())
-                        .border_1()
-                        .border_color(if rep.all_passed() {
-                            theme::status_ok()
-                        } else {
-                            theme::border_strong()
-                        })
-                        .flex()
-                        .flex_col()
-                        .gap_1p5()
-                        .text_xs()
-                        .child(div().text_color(theme::text_primary()).child(format!(
-                            "连接检测报告 · {} ({})",
-                            rep.provider_kind.display_name(),
-                            rep.model
-                        )))
-                        .child(check_row(
-                            "1. 基础文本生成",
-                            rep.text_generation_ok,
-                            &rep.text_detail,
-                        ))
-                        .child(check_row(
-                            "2. 实时流式输出",
-                            rep.streaming_ok,
-                            &rep.streaming_detail,
-                        ))
-                        .child(check_row(
-                            "3. 结构化工具调用兼容性",
-                            rep.tool_calling_ok,
-                            &rep.tool_calling_detail,
-                        )),
-                );
-            }
+            content = content.child(render_ai_providers_section(&props, ai_cbs));
         }
         SettingsCategory::MarketData => {
+            let on_verify_fmp = market_cbs.on_verify_fmp;
+            let on_switch_mock_data = market_cbs.on_switch_mock_data;
+            let on_clear_market_cache = market_cbs.on_clear_market_cache;
             content = content
                 .child(section_header(
                     "实时行情与财务数据 (FMP Stable API)",
@@ -827,21 +736,10 @@ pub fn render_settings_view(
             ));
         }
         SettingsCategory::Agent => {
-            content = content
-                .child(section_header(
-                    "智能体运行约束与工具边界",
-                    "基于 Rig 0.47.2 运行时，内置 23 个强类型投研工具（含 get_watchlist / list_artifacts / read_artifact / output_query / run_python_analysis，严格禁止泛化 HTTP 任意调用）。",
-                ))
-                .child(info_card_mono(
-                    "默认预算与熔断策略",
-                    "最大对话轮次: 16 轮 | 单次最大工具调用: 32 次 | 多轮累计 Token 预算上限: 400,000 | 单步超时: 60 秒 | 总运行超时: 300 秒".to_string(),
-                ))
-                .child(info_card(
-                    "长输出自动落盘与按需查询",
-                    "超过 12 KiB 的工具返回（如 180 日 K 线、多期财报）自动落盘为会话内 `out-N` 文件引用，仅向模型注入头尾 1 KiB 预览，并通过 `output_query`（head/tail/lines/grep/wc/json_path）按需检索。".to_string(),
-                ));
+            content = content.child(render_agent_settings_section(&props, agent_cbs));
         }
         SettingsCategory::Privacy => {
+            let on_enable_memory_mode = market_cbs.on_enable_memory_mode;
             let mode_text = match props.credential_status.active_mode {
                 Some(CredentialBackendMode::OsKeyring) => {
                     "操作系统原生凭据库 (OS Keyring · 已激活)"
@@ -1094,4 +992,935 @@ fn check_row(label: &str, ok: bool, detail: &str) -> impl IntoElement {
                 .text_color(theme::text_secondary())
                 .child(detail.to_string()),
         )
+}
+
+fn render_ai_providers_section(
+    props: &SettingsViewProps<'_>,
+    cbs: AiSettingsCallbacks,
+) -> gpui_kit::Div {
+    let mut content = div().flex().flex_col().gap_3();
+    content = content.child(section_header(
+        "AI 模型配置与双角色路由 (BYOK)",
+        "自由添加多组 API 端点与模型列表，支持为「主力投研」与「轻量高速（如 Qwen 等低延迟模型）」分别指定供应方与模型。所有 API Key 仅保存于系统凭据库。",
+    ));
+
+    // 1. 双角色路由摘要卡
+    let primary_label = props
+        .active_primary_llm
+        .map(|c| format!("{} · {}", c.display_name, c.model))
+        .unwrap_or_else(|| "Mock Research Demo · folio-mock-analyst-v1".to_string());
+    let fast_label = props
+        .active_fast_llm
+        .map(|c| format!("{} · {}", c.display_name, c.model))
+        .unwrap_or_else(|| primary_label.clone());
+
+    content = content.child(
+        div()
+            .flex()
+            .gap_3()
+            .child(role_summary_card(
+                IconName::Cpu,
+                "主力投研模型 (Primary)",
+                &primary_label,
+                "负责多轮 Tool Calling、财报深挖、DCF 建模与完整研报撰写",
+            ))
+            .child(role_summary_card(
+                IconName::Activity,
+                "轻量高速模型 (Fast / Qwen 等)",
+                &fast_label,
+                "负责证据链解读、财报单元格快解、自选股巡检与会话自动命名",
+            )),
+    );
+
+    // 2. 已配置的 API 供应方卡片列表 + 新建按钮
+    let on_new_profile = cbs.on_new_profile;
+    let mut profiles_grid = div().flex().flex_wrap().gap_2();
+    for (idx, prof) in props.llm_profiles.iter().enumerate() {
+        let is_editing = props.editing_profile_id == Some(prof.id.as_str());
+        let sel_cb = cbs.on_select_profile.clone();
+        let prof_id = prof.id.clone();
+        let key_desc = if prof.kind.requires_api_key() {
+            prof.masked_key_preview
+                .as_deref()
+                .unwrap_or("未配置密钥")
+                .to_string()
+        } else {
+            "免密钥".to_string()
+        };
+
+        let mut badges = div().flex().items_center().gap_1();
+        if prof.is_primary {
+            badges = badges.child(role_badge("主力", true));
+        }
+        if prof.is_fast {
+            badges = badges.child(role_badge("高速", false));
+        }
+
+        profiles_grid = profiles_grid.child(
+            div()
+                .id(("llm-profile-card", idx))
+                .w(px(236.0))
+                .p_2p5()
+                .rounded_md()
+                .cursor_pointer()
+                .bg(if is_editing {
+                    theme::accent_bg()
+                } else {
+                    theme::bg_surface()
+                })
+                .border_1()
+                .border_color(if is_editing {
+                    theme::border_focus()
+                } else {
+                    theme::border_subtle()
+                })
+                .hover(|s| s.bg(theme::bg_hover()).border_color(theme::border_strong()))
+                .active(|s| s.bg(theme::bg_active_tab()))
+                .on_click(move |_, window, cx| sel_cb(prof_id.clone(), window, cx))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_primary())
+                                .truncate()
+                                .child(prof.display_name.clone()),
+                        )
+                        .child(badges),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_family(theme::mono_font())
+                        .text_color(theme::text_secondary())
+                        .truncate()
+                        .child(prof.default_model.clone()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .truncate()
+                        .child(format!(
+                            "{} · {} · {} 个模型",
+                            prof.kind.protocol_label(),
+                            key_desc,
+                            prof.models.len()
+                        )),
+                ),
+        );
+    }
+
+    content = content.child(
+        div()
+            .p_3p5()
+            .rounded_lg()
+            .bg(theme::bg_surface())
+            .border_1()
+            .border_color(theme::border_subtle())
+            .flex()
+            .flex_col()
+            .gap_2p5()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(field_label("已保存的 API 供应方与端点配置"))
+                    .child(
+                        Button::new("btn-new-llm-profile")
+                            .compact()
+                            .secondary()
+                            .label("+ 新建 API 配置")
+                            .on_click(move |_, window, cx| on_new_profile(window, cx)),
+                    ),
+            )
+            .child(profiles_grid),
+    );
+
+    // 3. 协议选择与编辑表单
+    let mut proto_row = div().flex().flex_wrap().gap_1p5();
+    for (idx, kind) in LlmProviderKind::ALL_PROTOCOLS.into_iter().enumerate() {
+        let is_sel = kind == props.selected_llm_kind;
+        let cb = cbs.on_select_protocol.clone();
+        proto_row = proto_row.child(
+            div()
+                .id(("llm-proto", idx))
+                .px_2p5()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .text_xs()
+                .font_weight(if is_sel {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .bg(if is_sel {
+                    theme::accent_bg()
+                } else {
+                    theme::bg_root()
+                })
+                .border_1()
+                .border_color(if is_sel {
+                    theme::border_focus()
+                } else {
+                    theme::border_subtle()
+                })
+                .hover(|s| s.bg(theme::bg_hover()).border_color(theme::border_strong()))
+                .active(|s| s.bg(theme::bg_active_tab()))
+                .text_color(if is_sel {
+                    theme::accent_text()
+                } else {
+                    theme::text_secondary()
+                })
+                .on_click(move |_, window, cx| cb(kind, window, cx))
+                .child(kind.display_name()),
+        );
+    }
+
+    let is_editing_existing = props.editing_profile_id.is_some();
+    let is_mock_profile = props.editing_profile_id == Some("mock-demo")
+        || props.selected_llm_kind == LlmProviderKind::MockDemo;
+    let form_title = match props.editing_profile_id {
+        Some(id) => format!("编辑配置 ({id})"),
+        None => "新建 API 供应方配置".to_string(),
+    };
+
+    let on_fetch_models = cbs.on_fetch_models;
+    let on_add_custom_model = cbs.on_add_custom_model;
+    let on_test_connection = cbs.on_test_connection;
+    let on_save_profile = std::rc::Rc::new(cbs.on_save_profile);
+    let on_save_only = on_save_profile.clone();
+    let on_save_primary = on_save_profile;
+    let on_delete_profile = cbs.on_delete_profile;
+
+    let active_primary_pair = props
+        .active_primary_llm
+        .map(|c| (c.id.as_str(), c.model.as_str()));
+    let active_fast_pair = props
+        .active_fast_llm
+        .map(|c| (c.id.as_str(), c.model.as_str()));
+
+    let mut mounted_models_list = div().flex().flex_col().gap_1();
+    if props.editing_profile_models.is_empty() {
+        mounted_models_list = mounted_models_list.child(
+            div()
+                .text_xs()
+                .text_color(theme::text_muted())
+                .child("尚未挂载额外模型，可通过下方输入或「拉取模型列表」添加。"),
+        );
+    } else {
+        for (m_idx, model_id) in props.editing_profile_models.iter().enumerate() {
+            let is_primary_model = props.editing_profile_id.is_some()
+                && active_primary_pair
+                    == Some((
+                        props.editing_profile_id.unwrap_or_default(),
+                        model_id.as_str(),
+                    ));
+            let is_fast_model = props.editing_profile_id.is_some()
+                && active_fast_pair
+                    == Some((
+                        props.editing_profile_id.unwrap_or_default(),
+                        model_id.as_str(),
+                    ));
+            let profile_id_for_role = props.editing_profile_id.unwrap_or_default().to_string();
+            let m_primary = model_id.clone();
+            let m_fast = model_id.clone();
+            let m_remove = model_id.clone();
+            let cb_assign_primary = cbs.on_assign_role.clone();
+            let cb_assign_fast = cbs.on_assign_role.clone();
+            let cb_remove = cbs.on_remove_model.clone();
+            let p_for_primary = profile_id_for_role.clone();
+            let p_for_fast = profile_id_for_role;
+
+            let mut row = div()
+                .id(("mounted-model-row", m_idx))
+                .px_2p5()
+                .py_1p5()
+                .rounded_md()
+                .bg(theme::bg_root())
+                .border_1()
+                .border_color(if is_primary_model || is_fast_model {
+                    theme::border_focus()
+                } else {
+                    theme::border_subtle()
+                })
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_family(theme::mono_font())
+                                .text_color(theme::text_primary())
+                                .truncate()
+                                .child(model_id.clone()),
+                        )
+                        .when(is_primary_model, |el| {
+                            el.child(role_badge("当前主力", true))
+                        })
+                        .when(is_fast_model, |el| el.child(role_badge("当前高速", false))),
+                );
+
+            let mut actions = div().flex().items_center().gap_1p5();
+            if is_editing_existing {
+                actions = actions
+                    .child(
+                        div()
+                            .id(("btn-set-primary-model", m_idx))
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .bg(theme::button_surface())
+                            .border_1()
+                            .border_color(theme::border_subtle())
+                            .hover(|s| s.bg(theme::button_surface_hover()))
+                            .text_xs()
+                            .text_color(theme::text_primary())
+                            .on_click(move |_, _, cx| {
+                                cb_assign_primary(
+                                    p_for_primary.clone(),
+                                    m_primary.clone(),
+                                    ModelRole::Primary,
+                                    cx,
+                                );
+                            })
+                            .child("设为主力"),
+                    )
+                    .child(
+                        div()
+                            .id(("btn-set-fast-model", m_idx))
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .bg(theme::button_surface())
+                            .border_1()
+                            .border_color(theme::border_subtle())
+                            .hover(|s| s.bg(theme::button_surface_hover()))
+                            .text_xs()
+                            .text_color(theme::accent_text())
+                            .on_click(move |_, _, cx| {
+                                cb_assign_fast(
+                                    p_for_fast.clone(),
+                                    m_fast.clone(),
+                                    ModelRole::Fast,
+                                    cx,
+                                );
+                            })
+                            .child("设为高速"),
+                    );
+            }
+            if props.editing_profile_models.len() > 1 {
+                actions = actions.child(
+                    div()
+                        .id(("btn-rm-model", m_idx))
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::bg_hover()))
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .on_click(move |_, _, cx| cb_remove(m_remove.clone(), cx))
+                        .child("移除"),
+                );
+            }
+            row = row.child(actions);
+            mounted_models_list = mounted_models_list.child(row);
+        }
+    }
+
+    let form_card = div()
+        .p_4()
+        .rounded_lg()
+        .bg(theme::bg_surface())
+        .border_1()
+        .border_color(theme::border_subtle())
+        .flex()
+        .flex_col()
+        .gap_2p5()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text_primary())
+                        .child(form_title),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child(props.selected_llm_kind.protocol_label()),
+                ),
+        )
+        .child(field_label("接入协议类型"))
+        .child(proto_row)
+        .child(field_label(
+            "配置名称（例如: DeepSeek 官方 / 中转网关 / 本地 Ollama）",
+        ))
+        .child(Input::new(props.llm_name_input))
+        .child(field_label("API Base URL（留空使用协议默认端点）"))
+        .child(Input::new(props.llm_base_url_input))
+        .child(field_label(
+            "API Key（保存至系统凭据库；编辑已有配置时留空表示沿用已存密钥）",
+        ))
+        .child(Input::new(props.llm_key_input).mask_toggle())
+        .child(field_label("默认模型 ID（用于主力对话或测试连接）"))
+        .child(Input::new(props.llm_model_input))
+        .child(
+            div()
+                .pt_1()
+                .border_t_1()
+                .border_color(theme::border_subtle())
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(field_label(
+                            "该 API 下的可用模型列表（可同时挂接 deepseek-chat / qwen 等）",
+                        ))
+                        .child(
+                            Button::new("btn-fetch-remote-models")
+                                .compact()
+                                .secondary()
+                                .disabled(props.llm_fetching_models)
+                                .label(if props.llm_fetching_models {
+                                    "正在拉取模型..."
+                                } else {
+                                    "拉取可用模型 (/models)"
+                                })
+                                .on_click(move |_, _, cx| on_fetch_models(cx)),
+                        ),
+                )
+                .when(props.llm_fetching_models, |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child(Spinner::new().with_size(Size::XSmall))
+                            .child("正在请求远端 /models 接口..."),
+                    )
+                })
+                .when(!props.fetched_remote_models.is_empty(), |el| {
+                    let mut chips = div().flex().flex_wrap().gap_1p5();
+                    for (r_idx, rm) in props.fetched_remote_models.iter().take(24).enumerate() {
+                        let already = props.editing_profile_models.iter().any(|m| m == rm);
+                        let cb_add = cbs.on_add_fetched_model.clone();
+                        let rm_clone = rm.clone();
+                        chips = chips.child(
+                            div()
+                                .id(("remote-model-chip", r_idx))
+                                .px_2()
+                                .py_0p5()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .bg(if already {
+                                    theme::accent_bg()
+                                } else {
+                                    theme::bg_root()
+                                })
+                                .border_1()
+                                .border_color(if already {
+                                    theme::border_focus()
+                                } else {
+                                    theme::border_subtle()
+                                })
+                                .hover(|s| s.bg(theme::bg_hover()))
+                                .text_xs()
+                                .font_family(theme::mono_font())
+                                .text_color(if already {
+                                    theme::accent_text()
+                                } else {
+                                    theme::text_secondary()
+                                })
+                                .on_click(move |_, window, cx| {
+                                    cb_add(rm_clone.clone(), window, cx);
+                                })
+                                .child(if already {
+                                    format!("✓ {rm}")
+                                } else {
+                                    format!("+ {rm}")
+                                }),
+                        );
+                    }
+                    el.child(
+                        div()
+                            .p_2()
+                            .rounded_md()
+                            .bg(theme::bg_elevated())
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child("点击下列远端模型即可添加到本配置:"),
+                            )
+                            .child(chips),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(Input::new(props.llm_custom_model_input)),
+                        )
+                        .child(
+                            Button::new("btn-add-custom-model")
+                                .compact()
+                                .secondary()
+                                .label("+ 添加模型 ID")
+                                .on_click(move |_, window, cx| on_add_custom_model(window, cx)),
+                        ),
+                )
+                .child(mounted_models_list),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .pt_2()
+                .child(
+                    Button::new("btn-test-llm")
+                        .compact()
+                        .secondary()
+                        .disabled(props.llm_testing)
+                        .label(if props.llm_testing {
+                            "检测中..."
+                        } else {
+                            "测试连接（3 项校验）"
+                        })
+                        .on_click(move |_, _, cx| on_test_connection(cx)),
+                )
+                .child(
+                    Button::new("btn-save-llm-only")
+                        .compact()
+                        .secondary()
+                        .label("仅保存配置")
+                        .on_click(move |_, window, cx| on_save_only(false, false, window, cx)),
+                )
+                .child(
+                    Button::new("btn-save-llm-primary")
+                        .compact()
+                        .primary()
+                        .label("保存并设为主力模型")
+                        .on_click(move |_, window, cx| on_save_primary(true, false, window, cx)),
+                )
+                .when(is_editing_existing && !is_mock_profile, |el| {
+                    el.child(
+                        Button::new("btn-delete-llm-profile")
+                            .compact()
+                            .label("删除该配置")
+                            .on_click(move |_, window, cx| on_delete_profile(window, cx)),
+                    )
+                }),
+        );
+
+    content = content.child(form_card);
+
+    if let Some(msg) = props.llm_status_msg {
+        content = content.child(info_card("模型配置状态", msg.to_string()));
+    }
+
+    if let Some(rep) = props.llm_test_report {
+        content = content.child(
+            div()
+                .p_3()
+                .rounded_lg()
+                .bg(theme::bg_surface())
+                .border_1()
+                .border_color(if rep.all_passed() {
+                    theme::status_ok()
+                } else {
+                    theme::border_strong()
+                })
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .text_xs()
+                .child(div().text_color(theme::text_primary()).child(format!(
+                    "连接检测报告 · {} ({})",
+                    rep.provider_kind.display_name(),
+                    rep.model
+                )))
+                .child(check_row(
+                    "1. 基础文本生成",
+                    rep.text_generation_ok,
+                    &rep.text_detail,
+                ))
+                .child(check_row(
+                    "2. 实时流式输出",
+                    rep.streaming_ok,
+                    &rep.streaming_detail,
+                ))
+                .child(check_row(
+                    "3. 结构化工具调用兼容性",
+                    rep.tool_calling_ok,
+                    &rep.tool_calling_detail,
+                )),
+        );
+    }
+
+    content
+}
+
+fn role_summary_card(
+    icon: IconName,
+    title: &str,
+    model_text: &str,
+    desc: &str,
+) -> impl IntoElement {
+    div()
+        .flex_1()
+        .min_w_0()
+        .p_3()
+        .rounded_lg()
+        .bg(theme::bg_surface())
+        .border_1()
+        .border_color(theme::border_subtle())
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(theme::icon_xs(icon, theme::accent_text()))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text_primary())
+                        .child(title.to_string()),
+                ),
+        )
+        .child(
+            div()
+                .text_xs()
+                .font_family(theme::mono_font())
+                .text_color(theme::accent_text())
+                .truncate()
+                .child(model_text.to_string()),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme::text_muted())
+                .child(desc.to_string()),
+        )
+}
+
+fn role_badge(label: &str, is_primary: bool) -> impl IntoElement {
+    div()
+        .px_1p5()
+        .py_0p5()
+        .rounded_sm()
+        .bg(if is_primary {
+            theme::accent_bg()
+        } else {
+            theme::bg_elevated()
+        })
+        .border_1()
+        .border_color(if is_primary {
+            theme::border_focus()
+        } else {
+            theme::border_subtle()
+        })
+        .text_xs()
+        .text_color(if is_primary {
+            theme::accent_text()
+        } else {
+            theme::text_secondary()
+        })
+        .child(label.to_string())
+}
+
+fn render_agent_settings_section(
+    props: &SettingsViewProps<'_>,
+    cbs: AgentSettingsCallbacks,
+) -> gpui_kit::Div {
+    let mut content = div().flex().flex_col().gap_3();
+    let budget = props.agent_budget;
+    let on_update = cbs.on_update_budget;
+
+    let mut turns_row = div().flex().flex_wrap().items_center().gap_2();
+    for t in [8usize, 16, 24, 32] {
+        let active = budget.max_turns == t;
+        let next = BudgetPolicy {
+            max_turns: t,
+            ..budget.clone()
+        };
+        let cb = on_update.clone();
+        turns_row = turns_row.child(policy_chip(
+            ("budget-turns", t),
+            format!("{t} 轮"),
+            active,
+            move |cx| cb(next.clone(), cx),
+        ));
+    }
+
+    let mut tools_row = div().flex().flex_wrap().items_center().gap_2();
+    for c in [16u32, 32, 48, 64] {
+        let active = budget.max_tool_calls == c;
+        let next = BudgetPolicy {
+            max_tool_calls: c,
+            ..budget.clone()
+        };
+        let cb = on_update.clone();
+        tools_row = tools_row.child(policy_chip(
+            ("budget-tools", c as usize),
+            format!("{c} 次"),
+            active,
+            move |cx| cb(next.clone(), cx),
+        ));
+    }
+
+    let mut tokens_row = div().flex().flex_wrap().items_center().gap_2();
+    for tok in [200_000u64, 400_000, 800_000] {
+        let active = budget.max_total_tokens == tok;
+        let next = BudgetPolicy {
+            max_total_tokens: tok,
+            ..budget.clone()
+        };
+        let cb = on_update.clone();
+        tokens_row = tokens_row.child(policy_chip(
+            ("budget-tokens", tok as usize),
+            format!("{}K", tok / 1000),
+            active,
+            move |cx| cb(next.clone(), cx),
+        ));
+    }
+
+    let mut timeout_row = div().flex().flex_wrap().items_center().gap_2();
+    for secs in [180u64, 300, 600] {
+        let active = budget.total_timeout_secs == secs;
+        let next = BudgetPolicy {
+            total_timeout_secs: secs,
+            ..budget.clone()
+        };
+        let cb = on_update.clone();
+        timeout_row = timeout_row.child(policy_chip(
+            ("budget-timeout", secs as usize),
+            format!("{secs}s"),
+            active,
+            move |cx| cb(next.clone(), cx),
+        ));
+    }
+
+    let toggled_approval = BudgetPolicy {
+        require_approval_for_writes: !budget.require_approval_for_writes,
+        ..budget.clone()
+    };
+    let cb_approval = on_update;
+
+    let budget_card = div()
+        .p_4()
+        .rounded_lg()
+        .bg(theme::bg_surface())
+        .border_1()
+        .border_color(theme::border_subtle())
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(field_label("单次研究最大推演轮次 (max_turns)"))
+        .child(turns_row)
+        .child(field_label("单次最大工具调用次数 (max_tool_calls)"))
+        .child(tools_row)
+        .child(field_label("累计 Token 熔断上限 (max_total_tokens)"))
+        .child(tokens_row)
+        .child(field_label("单次任务总超时 (total_timeout_secs)"))
+        .child(timeout_row)
+        .child(field_label("写操作与工作区变更审批"))
+        .child(
+            div()
+                .id("btn-agent-toggle-write-approval")
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .cursor_pointer()
+                .bg(theme::bg_root())
+                .border_1()
+                .border_color(if budget.require_approval_for_writes {
+                    theme::border_focus()
+                } else {
+                    theme::border_subtle()
+                })
+                .hover(|s| s.bg(theme::bg_hover()))
+                .flex()
+                .items_center()
+                .justify_between()
+                .on_click(move |_, _, cx| cb_approval(toggled_approval.clone(), cx))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_primary())
+                        .child("执行写入/修改自选股/打开图表等操作前需人工审批"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if budget.require_approval_for_writes {
+                            theme::accent_text()
+                        } else {
+                            theme::text_muted()
+                        })
+                        .child(if budget.require_approval_for_writes {
+                            "已开启 · 弹窗确认"
+                        } else {
+                            "自动放行"
+                        }),
+                ),
+        );
+
+    let mut skills_card = div()
+        .p_4()
+        .rounded_lg()
+        .bg(theme::bg_surface())
+        .border_1()
+        .border_color(theme::border_subtle())
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(field_label(&format!(
+            "已加载的内置投研方法论 (Skills · 共 {} 套)",
+            props.skills.len()
+        )));
+
+    for sk in props.skills {
+        skills_card = skills_card.child(
+            div()
+                .p_2()
+                .rounded_md()
+                .bg(theme::bg_root())
+                .border_1()
+                .border_color(theme::border_subtle())
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_xs()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_primary())
+                                .child(sk.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .font_family(theme::mono_font())
+                                .text_color(theme::text_muted())
+                                .child(sk.id.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_secondary())
+                        .child(sk.description.clone()),
+                ),
+        );
+    }
+
+    content = content
+        .child(section_header(
+            "智能体运行策略与预算边界",
+            "基于 Rig 0.47.2 运行时，内置 24 个强类型投研工具。下方预算参数支持热更新并持久化至本地配置。",
+        ))
+        .child(budget_card)
+        .child(skills_card)
+        .child(info_card(
+            "长输出自动落盘与按需查询",
+            "超过 12 KiB 的工具返回（如 180 日 K 线、多期财报）自动落盘为会话内 `out-N` 文件引用，仅向模型注入头尾 1 KiB 预览，并通过 `output_query`（head/tail/lines/grep/wc/json_path）按需检索。".to_string(),
+        ));
+
+    content
+}
+
+fn policy_chip(
+    id: (&'static str, usize),
+    label: String,
+    active: bool,
+    on_click: impl Fn(&mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px_2p5()
+        .py_1()
+        .rounded_md()
+        .cursor_pointer()
+        .bg(if active {
+            theme::accent_bg()
+        } else {
+            theme::bg_root()
+        })
+        .border_1()
+        .border_color(if active {
+            theme::border_focus()
+        } else {
+            theme::border_subtle()
+        })
+        .hover(|s| s.bg(theme::bg_hover()))
+        .active(|s| s.bg(theme::bg_active_tab()))
+        .text_xs()
+        .font_family(theme::mono_font())
+        .font_weight(if active {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
+        })
+        .text_color(if active {
+            theme::accent_text()
+        } else {
+            theme::text_secondary()
+        })
+        .on_click(move |_, _, cx| on_click(cx))
+        .child(label)
 }
