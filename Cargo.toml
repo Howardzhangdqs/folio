@@ -1,0 +1,106 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+# Workspace crates
+folio-credentials = { path = "crates/credentials" }
+folio-storage = { path = "crates/storage" }
+folio-finance = { path = "crates/finance" }
+folio-sandbox = { path = "crates/sandbox" }
+folio-agent = { path = "crates/agent" }
+
+# Sandbox WASI runtime (Python science sandbox)
+wasmtime = { version = "51", default-features = false, features = [
+    "runtime",
+    "cranelift",
+    "parallel-compilation",
+    "gc",
+    "gc-drc",
+    "gc-null",
+] }
+wasmtime-wasi = "51"
+sha2 = "0.10"
+hex = "0.4"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+# Native desktop UI
+gpui-kit = "=0.12.0"
+
+# Agent runtime (关闭默认 cli feature)
+rig = { version = "=0.47.2", default-features = false, features = [
+    "reqwest",
+    "agent",
+    "derive",
+    "rustls",
+] }
+
+# Async runtime
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "sync",
+    "time",
+    "net",
+] }
+tokio-util = { version = "0.7", features = ["rt"] }
+futures-util = "0.3"
+async-trait = "0.1"
+
+# HTTP client
+reqwest = { version = "0.13", default-features = false, features = [
+    "json",
+    "rustls",
+    "http2",
+] }
+
+# Serialization & JSON Schema
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+schemars = "1"
+
+# Application database
+sqlx = { version = "=0.9.1", default-features = false, features = [
+    "sqlite",
+    "runtime-tokio",
+    "migrate",
+    "macros",
+] }
+
+# Financial domain
+rust_decimal = { version = "1.43", features = [
+    "serde",
+    "serde-with-arbitrary-precision",
+] }
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+# Credential management
+keyring = "=4.2.0"
+secrecy = "0.10"
+
+# Error handling & Logging
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+regex = "1"
+
+# Accelerate Wasm AOT compilation of 114MB wasi-python in dev builds
+[profile.dev.package.cranelift-codegen]
+opt-level = 2
+[profile.dev.package.cranelift-frontend]
+opt-level = 2
+[profile.dev.package.regalloc2]
+opt-level = 2
+[profile.dev.package.wasmtime]
+opt-level = 2
+[profile.dev.package.wasmtime-environ]
+opt-level = 2
+[profile.dev.package.wasmparser]
+opt-level = 2

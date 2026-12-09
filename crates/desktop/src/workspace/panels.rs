@@ -1,0 +1,1028 @@
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+
+use gpui_kit::{
+    App, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, IntoElement,
+    ParentElement, Pixels, Point, Render, SharedString, Styled, Subscription, WeakEntity, Window,
+    assets::IconName,
+    component::dock::{BasePanel, PanelEvent, PanelId, TabGroup},
+    component::spinner::Spinner,
+    component::{Sizable as _, Size},
+    div, px,
+};
+use tokio::sync::oneshot;
+
+use folio_finance::{
+    aggregate_candles_monthly, aggregate_candles_weekly,
+};
+use folio_sandbox::SandboxConfig;
+use folio_storage::{ArtifactRecord, EvidenceRefRecord};
+
+use crate::charts::candlestick::ChartPeriod;
+use crate::charts::sub_chart::SubChartIndicator;
+use crate::services::AppServices;
+use crate::settings::{SandboxSettingsCallbacks, SettingsCategory, SettingsViewProps, render_settings_view};
+use crate::theme;
+
+use super::FolioWorkspace;
+use super::artifact_view::render_artifact_view;
+use super::chart_view::{ChartSideRailTab, ChartViewActions, ChartViewProps, render_chart_view};
+use super::financials_view::{InspectedCellEvidence, StatementSubTab, render_financials_view};
+use super::valuation_view::render_valuation_view;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum TabKey {
+    Chart,
+    Financials,
+    Valuation,
+    Artifact(String),
+    Settings,
+}
+
+impl TabKey {
+    pub fn panel_name(&self) -> &'static str {
+        match self {
+            Self::Chart => "folio.chart",
+            Self::Financials => "folio.financials",
+            Self::Valuation => "folio.valuation",
+            Self::Artifact(_) => "folio.artifact",
+            Self::Settings => "folio.settings",
+        }
+    }
+
+    pub fn is_symbol_bound(&self) -> bool {
+        matches!(self, Self::Chart | Self::Financials | Self::Valuation)
+    }
+
+    pub fn icon(&self) -> IconName {
+        match self {
+            Self::Chart => IconName::ChartCandlestick,
+            Self::Financials => IconName::Table,
+            Self::Valuation => IconName::Calculator,
+            Self::Artifact(_) => IconName::Bookmark,
+            Self::Settings => IconName::Settings,
+        }
+    }
+
+    pub fn format_title(&self, active_symbol: &str, artifact_title: Option<&str>) -> String {
+        match self {
+            Self::Chart => format!("{active_symbol} · 行情图表"),
+            Self::Financials => format!("{active_symbol} · 财务报表"),
+            Self::Valuation => format!("{active_symbol} · DCF 与估值"),
+            Self::Artifact(_) => {
+                let raw = artifact_title.unwrap_or("研究产物");
+                truncate_title(raw, 18)
+            }
+            Self::Settings => "工作区设置".to_string(),
+        }
+    }
+}
+
+pub fn truncate_title(raw: &str, max_chars: usize) -> String {
+    if raw.chars().count() > max_chars {
+        format!("{}...", raw.chars().take(max_chars).collect::<String>())
+    } else {
+        raw.to_string()
+    }
+}
+
+pub enum TabPanelLocalState {
+    Chart {
+        last_symbol: String,
+        last_period: ChartPeriod,
+        sub_indicator: SubChartIndicator,
+        show_sma10: bool,
+        show_boll: bool,
+        show_side_rail: bool,
+        side_rail_tab: ChartSideRailTab,
+        visible_bars: usize,
+        pan_offset: usize,
+        pan_drag: Option<(f32, usize)>,
+        hover_pos: Option<Point<Pixels>>,
+        hovered_idx: Option<usize>,
+        plot_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
+    },
+    Financials {
+        last_symbol: String,
+        sub_tab: StatementSubTab,
+        inspected_cell: Option<InspectedCellEvidence>,
+    },
+    Valuation,
+    Artifact {
+        title_hint: Option<String>,
+        data: Option<(ArtifactRecord, Vec<EvidenceRefRecord>)>,
+        is_loading: bool,
+        selected_evidence_id: Option<String>,
+    },
+    Settings,
+}
+
+pub struct WorkspaceTabPanel {
+    key: TabKey,
+    local: TabPanelLocalState,
+    workspace: WeakEntity<FolioWorkspace>,
+    tab_group: Option<WeakEntity<TabGroup>>,
+    focus_handle: FocusHandle,
+    last_title: String,
+    last_sync_stamp: (u64, bool, bool),
+    _ws_sub: Subscription,
+}
+
+impl WorkspaceTabPanel {
+    pub fn new(
+        key: TabKey,
+        initial_symbol: &str,
+        title_hint: Option<String>,
+        ws_entity: &Entity<FolioWorkspace>,
+        services: Option<Arc<AppServices>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let initial_title = key.format_title(initial_symbol, title_hint.as_deref());
+        let local = match &key {
+            TabKey::Chart => TabPanelLocalState::Chart {
+                last_symbol: initial_symbol.to_string(),
+                last_period: ChartPeriod::Daily,
+                sub_indicator: SubChartIndicator::Volume,
+                show_sma10: false,
+                show_boll: false,
+                show_side_rail: true,
+                side_rail_tab: ChartSideRailTab::Tape,
+                visible_bars: 90,
+                pan_offset: 0,
+                pan_drag: None,
+                hover_pos: None,
+                hovered_idx: None,
+                plot_bounds: Arc::new(Mutex::new(None)),
+            },
+            TabKey::Financials => TabPanelLocalState::Financials {
+                last_symbol: initial_symbol.to_string(),
+                sub_tab: StatementSubTab::Income,
+                inspected_cell: None,
+            },
+            TabKey::Valuation => TabPanelLocalState::Valuation,
+            TabKey::Artifact(_) => TabPanelLocalState::Artifact {
+                title_hint,
+                data: None,
+                is_loading: services.is_some(),
+                selected_evidence_id: None,
+            },
+            TabKey::Settings => TabPanelLocalState::Settings,
+        };
+
+        let _ws_sub = cx.observe(ws_entity, |this, ws, cx| {
+            let (rev, sym, period, title) = {
+                let ws_ref = ws.read(cx);
+                let rev = ws_ref.view_sync_rev(&this.key);
+                let sym = ws_ref.active_symbol.clone();
+                let period = ws_ref.chart_period;
+                let art_title = match &this.local {
+                    TabPanelLocalState::Artifact {
+                        title_hint, data, ..
+                    } => data
+                        .as_ref()
+                        .map(|(a, _)| a.title.clone())
+                        .or_else(|| title_hint.clone()),
+                    _ => None,
+                };
+                let title = this.key.format_title(&sym, art_title.as_deref());
+                (rev, sym, period, title)
+            };
+
+            let stamp = (rev, theme::is_dark(), theme::is_red_up());
+            if stamp == this.last_sync_stamp {
+                return;
+            }
+            this.last_sync_stamp = stamp;
+
+            match &mut this.local {
+                TabPanelLocalState::Chart {
+                    last_symbol,
+                    last_period,
+                    pan_offset,
+                    pan_drag,
+                    hover_pos,
+                    hovered_idx,
+                    ..
+                } => {
+                    if *last_symbol != sym || *last_period != period {
+                        *last_symbol = sym;
+                        *last_period = period;
+                        *pan_offset = 0;
+                        *pan_drag = None;
+                        *hover_pos = None;
+                        *hovered_idx = None;
+                    }
+                }
+                TabPanelLocalState::Financials {
+                    last_symbol,
+                    inspected_cell,
+                    ..
+                } => {
+                    if *last_symbol != sym {
+                        *last_symbol = sym;
+                        *inspected_cell = None;
+                    }
+                }
+                TabPanelLocalState::Valuation
+                | TabPanelLocalState::Artifact { .. }
+                | TabPanelLocalState::Settings => {}
+            }
+
+            if this.last_title != title {
+                this.last_title = title;
+                if let Some(group) = &this.tab_group {
+                    let _ = group.update(cx, |_, cx| cx.notify());
+                }
+            }
+            cx.notify();
+        });
+
+        let mut panel = Self {
+            key,
+            local,
+            workspace: ws_entity.downgrade(),
+            tab_group: None,
+            focus_handle: cx.focus_handle(),
+            last_title: initial_title,
+            // 使用哨兵值确保首次 workspace 变动或初始化同步必能触发一次校准
+            last_sync_stamp: (u64::MAX, theme::is_dark(), theme::is_red_up()),
+            _ws_sub,
+        };
+
+        if let (TabKey::Artifact(artifact_id), Some(svc)) = (&panel.key, services) {
+            panel.start_load_artifact(artifact_id.clone(), svc, cx);
+        }
+
+        panel
+    }
+
+    fn start_load_artifact(
+        &mut self,
+        artifact_id: String,
+        services: Arc<AppServices>,
+        cx: &mut Context<Self>,
+    ) {
+        let (tx, rx) = oneshot::channel();
+        let runtime = Arc::clone(&services.runtime);
+        runtime.spawn(async move {
+            let detail = services.load_artifact_detail(&artifact_id).await;
+            let _ = tx.send(detail);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(detail) = rx.await {
+                let _ = this.update(cx, |panel, cx| {
+                    if let TabPanelLocalState::Artifact {
+                        data,
+                        is_loading,
+                        selected_evidence_id,
+                        title_hint,
+                        ..
+                    } = &mut panel.local
+                    {
+                        *is_loading = false;
+                        if let Some((art, evs)) = detail {
+                            *selected_evidence_id = evs.first().map(|e| e.id.clone());
+                            *title_hint = Some(art.title.clone());
+                            let next_title = panel.key.format_title("", Some(&art.title));
+                            *data = Some((art, evs));
+                            if panel.last_title != next_title {
+                                panel.last_title = next_title;
+                                if let Some(group) = &panel.tab_group {
+                                    let _ = group.update(cx, |_, cx| cx.notify());
+                                }
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn tab_header(&self, cx: &App) -> (IconName, SharedString) {
+        let title = self
+            .workspace
+            .upgrade()
+            .map(|ws| {
+                let sym = &ws.read(cx).active_symbol;
+                let art_title = match &self.local {
+                    TabPanelLocalState::Artifact {
+                        title_hint, data, ..
+                    } => data
+                        .as_ref()
+                        .map(|(a, _)| a.title.as_str())
+                        .or(title_hint.as_deref()),
+                    _ => None,
+                };
+                self.key.format_title(sym, art_title)
+            })
+            .unwrap_or_else(|| self.last_title.clone());
+        (self.key.icon(), SharedString::from(title))
+    }
+
+    pub fn clear_inspected_cell(&mut self, cx: &mut Context<Self>) -> bool {
+        if let TabPanelLocalState::Financials { inspected_cell, .. } = &mut self.local
+            && inspected_cell.take().is_some()
+        {
+            cx.notify();
+            return true;
+        }
+        false
+    }
+}
+
+impl EventEmitter<PanelEvent> for WorkspaceTabPanel {}
+
+impl Focusable for WorkspaceTabPanel {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl BasePanel for WorkspaceTabPanel {
+    fn panel_name(&self) -> &'static str {
+        self.key.panel_name()
+    }
+
+    fn closable(&self, _cx: &App) -> bool {
+        true
+    }
+
+    fn zoomable(&self, _cx: &App) -> bool {
+        true
+    }
+
+    fn set_active(&mut self, active: bool, _window: &mut Window, cx: &mut Context<Self>) {
+        let key = self.key.clone();
+        let panel_id = PanelId::from(cx.entity_id());
+        if let Some(ws) = self.workspace.upgrade() {
+            ws.update(cx, |ws, cx| {
+                ws.on_panel_active_changed(&key, panel_id, active, cx);
+            });
+        }
+    }
+
+    fn on_added_to(
+        &mut self,
+        group: WeakEntity<TabGroup>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        self.tab_group = Some(group);
+    }
+
+    fn on_removed(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let key = self.key.clone();
+        let panel_id = PanelId::from(cx.entity_id());
+        self.tab_group = None;
+        if let Some(ws) = self.workspace.upgrade() {
+            ws.update(cx, |ws, cx| {
+                ws.on_panel_removed(&key, panel_id, cx);
+            });
+        }
+    }
+}
+
+impl Render for WorkspaceTabPanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(ws_entity) = self.workspace.upgrade() else {
+            return div()
+                .size_full()
+                .bg(theme::bg_root())
+                .into_any_element();
+        };
+        let self_entity = cx.entity().clone();
+        let ws = ws_entity.read(cx);
+
+        match &self.local {
+            TabPanelLocalState::Chart {
+                sub_indicator,
+                show_sma10,
+                show_boll,
+                show_side_rail,
+                side_rail_tab,
+                visible_bars,
+                pan_offset,
+                pan_drag,
+                hover_pos,
+                hovered_idx,
+                plot_bounds,
+                ..
+            } => {
+                let ws_period = ws_entity.downgrade();
+                let ws_sma5 = ws_entity.downgrade();
+                let ws_sma20 = ws_entity.downgrade();
+                let ws_sma50 = ws_entity.downgrade();
+                let ws_retry = ws_entity.downgrade();
+                let ws_agent = ws_entity.downgrade();
+                let ws_pan_len = ws_entity.downgrade();
+                let self_period = self_entity.downgrade();
+                let self_sub = self_entity.downgrade();
+                let self_sma10 = self_entity.downgrade();
+                let self_boll = self_entity.downgrade();
+                let self_rail = self_entity.downgrade();
+                let self_rail_tab = self_entity.downgrade();
+                let self_hover = self_entity.downgrade();
+                let self_zoom = self_entity.downgrade();
+                let self_pan_start = self_entity.downgrade();
+                let self_pan_move = self_entity.downgrade();
+                let self_pan_end = self_entity.downgrade();
+                let self_reset_vp = self_entity.downgrade();
+
+                render_chart_view(
+                    ChartViewProps {
+                        symbol: &ws.active_symbol,
+                        market_region: ws.active_market_region(),
+                        currency_symbol: ws.active_currency_symbol(),
+                        is_mock_mode: ws.services.finance.is_mock_mode(),
+                        last_realtime_sync_at: ws.last_realtime_sync_at.as_deref(),
+                        quote: ws.quotes.get(&ws.active_symbol),
+                        profile: ws.current_profile(),
+                        statements: ws.statements.as_ref(),
+                        candles: &ws.candles,
+                        intraday_candles: &ws.intraday_candles,
+                        indicators: ws.indicators.as_ref(),
+                        is_loading_market: ws.is_loading_market,
+                        is_loading_intraday: ws.is_loading_intraday,
+                        market_error: ws.market_error.as_deref(),
+                        intraday_notice: ws.intraday_notice.as_deref(),
+                        chart_period: ws.chart_period,
+                        sub_indicator: *sub_indicator,
+                        show_sma5: ws.show_sma5,
+                        show_sma10: *show_sma10,
+                        show_sma20: ws.show_sma20,
+                        show_sma50: ws.show_sma50,
+                        show_boll: *show_boll,
+                        show_side_rail: *show_side_rail,
+                        side_rail_tab: *side_rail_tab,
+                        visible_bars: *visible_bars,
+                        pan_offset: *pan_offset,
+                        is_panning: pan_drag.is_some(),
+                        hover_pos: *hover_pos,
+                        hovered_idx: *hovered_idx,
+                        plot_bounds: Arc::clone(plot_bounds),
+                    },
+                    ChartViewActions {
+                        on_select_period: Rc::new(move |period, cx| {
+                            let _ = self_period.update(cx, |panel, cx| {
+                                if let TabPanelLocalState::Chart {
+                                    last_period,
+                                    pan_offset,
+                                    pan_drag,
+                                    hover_pos,
+                                    hovered_idx,
+                                    ..
+                                } = &mut panel.local
+                                {
+                                    *last_period = period;
+                                    *pan_offset = 0;
+                                    *pan_drag = None;
+                                    *hover_pos = None;
+                                    *hovered_idx = None;
+                                }
+                                cx.notify();
+                            });
+                            let _ = ws_period.update(cx, |ws, cx| {
+                                ws.set_chart_period(period, cx);
+                            });
+                        }),
+                        on_select_sub_indicator: Rc::new(move |ind, cx| {
+                            let _ = self_sub.update(cx, |panel, cx| {
+                                if let TabPanelLocalState::Chart { sub_indicator, .. } =
+                                    &mut panel.local
+                                {
+                                    *sub_indicator = ind;
+                                    cx.notify();
+                                }
+                            });
+                        }),
+                        on_toggle_sma5: Box::new(move |cx| {
+                            let _ = ws_sma5.update(cx, |ws, cx| {
+                                ws.show_sma5 = !ws.show_sma5;
+                                ws.mark_market_dirty();
+                                cx.notify();
+                            });
+                        }),
+                        on_toggle_sma10: Box::new(move |cx| {
+                            let _ = self_sma10.update(cx, |panel, cx| {
+                                if let TabPanelLocalState::Chart { show_sma10, .. } =
+                                    &mut panel.local
+                                {
+                                    *show_sma10 = !*show_sma10;
+                                    cx.notify();
+                                }
+                            });
+                        }),
+                        on_toggle_sma20: Box::new(move |cx| {
+                            let _ = ws_sma20.update(cx, |ws, cx| {
+                                ws.show_sma20 = !ws.show_sma20;
+                                ws.mark_market_dirty();
+                                cx.notify();
+                            });
+                        }),
+                        on_toggle_sma50: Box::new(move |cx| {
+                            let _ = ws_sma50.update(cx, |ws, cx| {
+                                ws.show_sma50 = !ws.show_sma50;
+                                ws.mark_market_dirty();
+                                cx.notify();
+                            });
+                        }),
+                        on_toggle_boll: Box::new(move |cx| {
+                            let _ = self_boll.update(cx, |panel, cx| {
+                                if let TabPanelLocalState::Chart { show_boll, .. } =
+                                    &mut panel.local
+                                {
+                                    *show_boll = !*show_boll;
+                                    cx.notify();
+                                }
+                            });
+                        }),
+                        on_toggle_side_rail: Box::new(move |cx| {
+                            let _ = self_rail.update(cx, |panel, cx| {
+                                if let TabPanelLocalState::Chart { show_side_rail, .. } =
+                                    &mut panel.local
+                                {
+                                    *show_side_rail = !*show_side_rail;
+                                    cx.notify();
+                                }
+                            });
+                        }),
+                        on_select_side_rail_tab: Rc::new(move |tab, cx| {
+                            let _ = self_rail_tab.update(cx, |panel, cx| {
+                                if let TabPanelLocalState::Chart { side_rail_tab, .. } =
+                                    &mut panel.local
+                                {
+                                    *side_rail_tab = tab;
+                                    cx.notify();
+                                }
+                            });
+                        }),
+                        on_retry: Rc::new(move |is_intraday, cx| {
+                            let _ = ws_retry.update(cx, |ws, cx| {
+                                let sym = ws.active_symbol.clone();
+                                if is_intraday {
+                                    ws.load_intraday_data(sym, true, cx);
+                                } else {
+                                    ws.load_symbol_data(sym, cx);
+                                }
+                            });
+                        }),
+                        on_ask_agent: Box::new(move |prompt, cx| {
+                            let _ = ws_agent.update(cx, |ws, cx| {
+                                ws.trigger_agent_prompt(
+                                    prompt,
+                                    Some("technical-analysis".to_string()),
+                                    cx,
+                                );
+                            });
+                        }),
+                        on_hover_change: Rc::new(move |idx, pos, cx| {
+                            let _ = self_hover.update(cx, |panel, cx| {
+                                if let TabPanelLocalState::Chart {
+                                    hover_pos,
+                                    hovered_idx,
+                                    ..
+                                } = &mut panel.local
+                                {
+                                    let idx_changed = *hovered_idx != Some(idx);
+                                    let y_moved = hover_pos
+                                        .map(|prev| (prev.y - pos.y).abs() >= px(2.0))
+                                        .unwrap_or(true);
+                                    if idx_changed || y_moved {
+                                        *hovered_idx = Some(idx);
+                                        *hover_pos = Some(pos);
+                                        cx.notify();
+                                    }
+                                }
+                            });
+                        }),
+                        on_zoom: Rc::new(move |delta_y, cx| {
+                            let _ = self_zoom.update(cx, |panel, cx| {
+                                if let TabPanelLocalState::Chart {
+                                    visible_bars,
+                                    hovered_idx,
+                                    ..
+                                } = &mut panel.local
+                                {
+                                    let step: isize = if delta_y > 0.0 { -10 } else { 10 };
+                                    let next = ((*visible_bars as isize) + step).clamp(20, 240)
+                                        as usize;
+                                    if next != *visible_bars {
+                                        *visible_bars = next;
+                                        *hovered_idx = None;
+                                        cx.notify();
+                                    }
+                                }
+                            });
+                        }),
+                        on_pan_start: Rc::new(move |mouse_x, cx| {
+                            let _ = self_pan_start.update(cx, |panel, cx| {
+                                if let TabPanelLocalState::Chart {
+                                    pan_offset,
+                                    pan_drag,
+                                    ..
+                                } = &mut panel.local
+                                {
+                                    *pan_drag = Some((mouse_x, *pan_offset));
+                                    cx.notify();
+                                }
+                            });
+                        }),
+                        on_pan_move: Rc::new(move |mouse_x, plot_w, cx| {
+                            let total_bars = ws_pan_len
+                                .upgrade()
+                                .map(|ws| {
+                                    let r = ws.read(cx);
+                                    match r.chart_period {
+                                        ChartPeriod::Weekly => {
+                                            aggregate_candles_weekly(&r.candles).len()
+                                        }
+                                        ChartPeriod::Monthly => {
+                                            aggregate_candles_monthly(&r.candles).len()
+                                        }
+                                        _ => r.candles.len(),
+                                    }
+                                })
+                                .unwrap_or(0);
+                            let _ = self_pan_move.update(cx, |panel, cx| {
+                                if let TabPanelLocalState::Chart {
+                                    visible_bars,
+                                    pan_offset,
+                                    pan_drag: Some((start_x, start_pan)),
+                                    hovered_idx,
+                                    ..
+                                } = &mut panel.local
+                                {
+                                    let take_n = (*visible_bars).clamp(20, 240).min(total_bars.max(1));
+                                    let max_pan = total_bars.saturating_sub(take_n) as isize;
+                                    let dx = mouse_x - *start_x;
+                                    let delta_bars =
+                                        (dx / plot_w.max(120.0) * (take_n as f32)).round() as isize;
+                                    let next =
+                                        ((*start_pan as isize) + delta_bars).clamp(0, max_pan)
+                                            as usize;
+                                    if next != *pan_offset {
+                                        *pan_offset = next;
+                                        *hovered_idx = None;
+                                        cx.notify();
+                                    }
+                                }
+                            });
+                        }),
+                        on_pan_end: Rc::new(move |cx| {
+                            let _ = self_pan_end.update(cx, |panel, cx| {
+                                if let TabPanelLocalState::Chart { pan_drag, .. } =
+                                    &mut panel.local
+                                    && pan_drag.take().is_some()
+                                {
+                                    cx.notify();
+                                }
+                            });
+                        }),
+                        on_reset_viewport: Rc::new(move |cx| {
+                            let _ = self_reset_vp.update(cx, |panel, cx| {
+                                if let TabPanelLocalState::Chart {
+                                    visible_bars,
+                                    pan_offset,
+                                    pan_drag,
+                                    hovered_idx,
+                                    hover_pos,
+                                    ..
+                                } = &mut panel.local
+                                {
+                                    *visible_bars = 90;
+                                    *pan_offset = 0;
+                                    *pan_drag = None;
+                                    *hovered_idx = None;
+                                    *hover_pos = None;
+                                    cx.notify();
+                                }
+                            });
+                        }),
+                    },
+                )
+                .into_any_element()
+            }
+            TabPanelLocalState::Financials {
+                sub_tab,
+                inspected_cell,
+                ..
+            } => {
+                let s_tab = self_entity.downgrade();
+                let s_inspect = self_entity.downgrade();
+                let s_clear = self_entity.downgrade();
+                let ws_retry = ws_entity.downgrade();
+                let ws_agent = ws_entity.downgrade();
+
+                render_financials_view(
+                    &ws.active_symbol,
+                    ws.statements.as_ref(),
+                    ws.is_loading_fundamentals,
+                    ws.fundamentals_error.as_deref(),
+                    *sub_tab,
+                    inspected_cell.as_ref(),
+                    move |tab, cx| {
+                        let _ = s_tab.update(cx, |panel, cx| {
+                            if let TabPanelLocalState::Financials { sub_tab, .. } = &mut panel.local
+                            {
+                                *sub_tab = tab;
+                                cx.notify();
+                            }
+                        });
+                    },
+                    move |cell, cx| {
+                        let _ = s_inspect.update(cx, |panel, cx| {
+                            if let TabPanelLocalState::Financials { inspected_cell, .. } =
+                                &mut panel.local
+                            {
+                                *inspected_cell = Some(cell);
+                                cx.notify();
+                            }
+                        });
+                    },
+                    move |cx| {
+                        let _ = s_clear.update(cx, |panel, cx| {
+                            panel.clear_inspected_cell(cx);
+                        });
+                    },
+                    move |cx| {
+                        let _ = ws_retry.update(cx, |ws, cx| {
+                            let sym = ws.active_symbol.clone();
+                            ws.load_symbol_data(sym, cx);
+                        });
+                    },
+                    move |prompt, cx| {
+                        let _ = ws_agent.update(cx, |ws, cx| {
+                            ws.trigger_agent_prompt(
+                                prompt,
+                                Some("fundamental-analysis".to_string()),
+                                cx,
+                            );
+                        });
+                    },
+                )
+                .into_any_element()
+            }
+            TabPanelLocalState::Valuation => {
+                let ws_wacc = ws_entity.downgrade();
+                let ws_growth = ws_entity.downgrade();
+                let ws_peers = ws_entity.downgrade();
+                let ws_retry = ws_entity.downgrade();
+                let ws_agent = ws_entity.downgrade();
+
+                render_valuation_view(
+                    &ws.active_symbol,
+                    ws.active_currency_symbol(),
+                    ws.wacc_pct,
+                    ws.growth_pct,
+                    ws.terminal_pct,
+                    ws.dcf_result.as_ref(),
+                    ws.is_loading_fundamentals,
+                    ws.is_loading_peers,
+                    ws.fundamentals_error.as_deref(),
+                    &ws.peers,
+                    move |delta, cx| {
+                        let _ = ws_wacc.update(cx, |ws, cx| {
+                            ws.wacc_pct = (ws.wacc_pct + delta).clamp(4.0, 20.0);
+                            ws.recalculate_dcf(cx);
+                        });
+                    },
+                    move |delta, cx| {
+                        let _ = ws_growth.update(cx, |ws, cx| {
+                            ws.growth_pct = (ws.growth_pct + delta).clamp(-10.0, 45.0);
+                            ws.recalculate_dcf(cx);
+                        });
+                    },
+                    move |cx| {
+                        let _ = ws_peers.update(cx, |ws, cx| {
+                            ws.compare_active_peers(cx);
+                        });
+                    },
+                    move |cx| {
+                        let _ = ws_retry.update(cx, |ws, cx| {
+                            let sym = ws.active_symbol.clone();
+                            ws.load_symbol_data(sym, cx);
+                        });
+                    },
+                    move |prompt, cx| {
+                        let _ = ws_agent.update(cx, |ws, cx| {
+                            ws.trigger_agent_prompt(prompt, Some("dcf-valuation".to_string()), cx);
+                        });
+                    },
+                )
+                .into_any_element()
+            }
+            TabPanelLocalState::Artifact {
+                data,
+                is_loading,
+                selected_evidence_id,
+                ..
+            } => {
+                if *is_loading && data.is_none() {
+                    return div()
+                        .size_full()
+                        .bg(theme::bg_root())
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap_2p5()
+                        .child(
+                            Spinner::new()
+                                .with_size(Size::Medium)
+                                .color(theme::accent_text()),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text_primary())
+                                .child("正在加载研究产物与证据链..."),
+                        )
+                        .into_any_element();
+                }
+
+                let (art_ref, evs_slice): (Option<&ArtifactRecord>, &[EvidenceRefRecord]) =
+                    match data {
+                        Some((a, e)) => (Some(a), e.as_slice()),
+                        None => (None, &[]),
+                    };
+                let s_ev = self_entity.downgrade();
+                let ws_agent = ws_entity.downgrade();
+
+                render_artifact_view(
+                    art_ref,
+                    evs_slice,
+                    selected_evidence_id.as_deref(),
+                    move |ev_id, cx| {
+                        let _ = s_ev.update(cx, |panel, cx| {
+                            if let TabPanelLocalState::Artifact {
+                                selected_evidence_id,
+                                ..
+                            } = &mut panel.local
+                            {
+                                *selected_evidence_id = Some(ev_id);
+                                cx.notify();
+                            }
+                        });
+                    },
+                    move |prompt, cx| {
+                        let _ = ws_agent.update(cx, |ws, cx| {
+                            ws.trigger_agent_prompt(prompt, None, cx);
+                        });
+                    },
+                )
+                .into_any_element()
+            }
+            TabPanelLocalState::Settings => {
+                let cred_status = ws.services.credential_status();
+                let db_path = ws.services.db_path.display().to_string();
+                let w_cat = ws_entity.downgrade();
+                let w_theme = ws_entity.downgrade();
+                let w_kind = ws_entity.downgrade();
+                let w_save = ws_entity.downgrade();
+                let w_test = ws_entity.downgrade();
+                let w_fmp = ws_entity.downgrade();
+                let w_mock = ws_entity.downgrade();
+                let w_clear_mc = ws_entity.downgrade();
+                let w_mem = ws_entity.downgrade();
+                let w_sbx_install = ws_entity.downgrade();
+                let w_sbx_verify = ws_entity.downgrade();
+                let w_sbx_clear = ws_entity.downgrade();
+                let w_sbx_cfg = ws_entity.downgrade();
+
+                render_settings_view(
+                    SettingsViewProps {
+                        category: ws.settings_category,
+                        is_dark_theme: theme::is_dark(),
+                        is_mock_data: ws.services.finance.is_mock_mode(),
+                        fmp_caps: &ws.fmp_caps,
+                        fmp_masked_preview: ws.fmp_masked_preview.as_deref(),
+                        fmp_status_msg: ws.fmp_status_msg.as_deref(),
+                        fmp_key_input: &ws.fmp_key_input,
+                        selected_llm_kind: ws.selected_llm_kind,
+                        llm_model_input: &ws.llm_model_input,
+                        llm_base_url_input: &ws.llm_base_url_input,
+                        llm_key_input: &ws.llm_key_input,
+                        llm_test_report: ws.llm_test_report.as_ref(),
+                        llm_status_msg: ws.llm_status_msg.as_deref(),
+                        credential_status: &cred_status,
+                        db_path: &db_path,
+                        sandbox_status: &ws.sandbox_status,
+                        sandbox_config: &ws.sandbox_config,
+                        sandbox_status_msg: ws.sandbox_status_msg.as_deref(),
+                        sandbox_busy: ws.sandbox_busy,
+                        market_cache_stats: ws.market_cache_stats,
+                    },
+                    move |cat, cx| {
+                        let _ = w_cat.update(cx, |ws, cx| {
+                            ws.settings_category = cat;
+                            ws.sandbox_status = ws.services.sandbox_status();
+                            if cat == SettingsCategory::MarketData {
+                                ws.refresh_market_cache_stats(cx);
+                            }
+                            ws.mark_settings_dirty();
+                            cx.notify();
+                        });
+                    },
+                    move |mode, cx| {
+                        let _ = w_theme.update(cx, |ws, cx| {
+                            theme::apply_folio_theme(mode, cx);
+                            ws.mark_settings_dirty();
+                            cx.notify();
+                        });
+                    },
+                    move |kind, window, cx| {
+                        let _ = w_kind.update(cx, |ws, cx| {
+                            ws.selected_llm_kind = kind;
+                            ws.llm_model_input.update(cx, |inp, cx| {
+                                inp.set_value(kind.default_model(), window, cx);
+                            });
+                            ws.llm_base_url_input.update(cx, |inp, cx| {
+                                inp.set_value(kind.default_base_url(), window, cx);
+                            });
+                            ws.mark_settings_dirty();
+                            cx.notify();
+                        });
+                    },
+                    move |cx| {
+                        let _ = w_save.update(cx, |ws, cx| ws.save_llm_provider(cx));
+                    },
+                    move |cx| {
+                        let _ = w_test.update(cx, |ws, cx| ws.test_llm_connection(cx));
+                    },
+                    move |window, cx| {
+                        let _ = w_fmp.update(cx, |ws, cx| ws.verify_fmp_key(window, cx));
+                    },
+                    move |window, cx| {
+                        let _ = w_mock.update(cx, |ws, cx| ws.switch_to_mock_data(window, cx));
+                    },
+                    move |cx| {
+                        let _ = w_clear_mc.update(cx, |ws, cx| ws.clear_market_cache(cx));
+                    },
+                    move |cx| {
+                        let _ = w_mem.update(cx, |ws, cx| {
+                            let _ = ws.services.enable_memory_credentials();
+                            ws.mark_settings_dirty();
+                            cx.notify();
+                        });
+                    },
+                    SandboxSettingsCallbacks {
+                        on_install: Box::new(move |cx| {
+                            let _ = w_sbx_install.update(cx, |ws, cx| {
+                                ws.install_sandbox_runtime(cx);
+                            });
+                        }),
+                        on_verify: Box::new(move |cx| {
+                            let _ = w_sbx_verify.update(cx, |ws, cx| {
+                                ws.verify_sandbox_runtime(cx);
+                            });
+                        }),
+                        on_clear_cache: Box::new(move |cx| {
+                            let _ = w_sbx_clear.update(cx, |ws, cx| {
+                                ws.clear_sandbox_cwasm_cache(cx);
+                            });
+                        }),
+                        on_update_config: Rc::new(Box::new(move |cfg: SandboxConfig, cx| {
+                            let _ = w_sbx_cfg.update(cx, |ws, cx| {
+                                ws.update_sandbox_config(cfg, cx);
+                            });
+                        })),
+                    },
+                )
+                .into_any_element()
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tab_key_symbol_binding_and_title_formatting() {
+        assert!(TabKey::Chart.is_symbol_bound());
+        assert!(TabKey::Financials.is_symbol_bound());
+        assert!(TabKey::Valuation.is_symbol_bound());
+        assert!(!TabKey::Artifact("a1".to_string()).is_symbol_bound());
+        assert!(!TabKey::Settings.is_symbol_bound());
+
+        assert_eq!(TabKey::Chart.format_title("NVDA", None), "NVDA · 行情图表");
+        assert_eq!(
+            TabKey::Financials.format_title("0700.HK", None),
+            "0700.HK · 财务报表"
+        );
+        assert_eq!(
+            TabKey::Valuation.format_title("600519.SS", None),
+            "600519.SS · DCF 与估值"
+        );
+        assert_eq!(TabKey::Settings.format_title("NVDA", None), "工作区设置");
+
+        let long_title = "英伟达 2026 财年第四季度业绩拆解与竞争壁垒备忘录";
+        let formatted = TabKey::Artifact("a1".to_string()).format_title("NVDA", Some(long_title));
+        assert!(formatted.ends_with("..."));
+        assert_eq!(formatted.chars().count(), 21);
+    }
+}

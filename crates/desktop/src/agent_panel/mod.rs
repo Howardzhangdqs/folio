@@ -1,0 +1,1937 @@
+pub mod auto_scroll;
+
+pub use auto_scroll::ChatAutoScroll;
+
+use gpui_kit::{
+    App, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, ScrollEvent,
+    ScrollHandle, StatefulInteractiveElement, Styled, Window,
+    assets::IconName,
+    base::ScrollBounce,
+    component::InteractiveElementExt as _,
+    component::button::{Button, ButtonVariants as _},
+    component::input::{Input, InputState},
+    component::scroll::ScrollableElement,
+    component::spinner::Spinner,
+    component::tooltip::Tooltip,
+    component::{Sizable as _, Size},
+    div,
+    prelude::FluentBuilder as _,
+    px, relative,
+};
+
+use folio_agent::{
+    ApprovalDecision, ApprovalRequest, ArtifactSummary, PlanStepStatus, ResearchPlan,
+    ResearchSkill, TokenUsage,
+};
+
+use crate::theme;
+
+#[derive(Debug, Clone)]
+pub struct ToolCardItem {
+    pub call_id: String,
+    pub tool_name: String,
+    pub args_preview: String,
+    pub status_text: String,
+    pub succeeded: Option<bool>,
+    pub duration_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub enum TimelineSegment {
+    Thinking {
+        id: usize,
+        text: String,
+        collapsed: bool,
+        finished: bool,
+    },
+    Text {
+        id: usize,
+        text: String,
+        streaming: bool,
+    },
+    ToolGroup {
+        id: usize,
+        calls: Vec<ToolCardItem>,
+        expanded: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct AssistantTurnState {
+    pub turn_id: usize,
+    pub is_running: bool,
+    pub segments: Vec<TimelineSegment>,
+    pub artifacts: Vec<ArtifactSummary>,
+    pub error: Option<String>,
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum ChatEntry {
+    User { text: String },
+    System { text: String },
+    AssistantTurn(AssistantTurnState),
+}
+
+pub struct AgentPanelViewProps<'a> {
+    pub active_symbol: &'a str,
+    pub provider_label: &'a str,
+    pub is_running: bool,
+    pub selected_skill: Option<&'a str>,
+    pub skills: &'a [ResearchSkill],
+    pub plan: Option<&'a ResearchPlan>,
+    pub plan_expanded: bool,
+    pub skills_expanded: bool,
+    pub entries: &'a [ChatEntry],
+    pub usage: &'a TokenUsage,
+    pub prompt_input: &'a Entity<InputState>,
+    pub include_active_context: bool,
+    pub pending_approvals: &'a [ApprovalRequest],
+    pub scroll_handle: &'a ScrollHandle,
+    pub show_jump_to_bottom: bool,
+}
+
+pub type SkillSelectCb = Box<dyn Fn(Option<String>, &mut App)>;
+pub type QuickPromptCb = Box<dyn Fn(String, Option<String>, &mut App)>;
+pub type SendPromptCb = Box<dyn Fn(&mut Window, &mut App)>;
+pub type OpenArtifactCb = std::rc::Rc<Box<dyn Fn(String, &mut Window, &mut App)>>;
+pub type ResolveApprovalCb = std::rc::Rc<Box<dyn Fn(String, ApprovalDecision, &mut App)>>;
+pub type ToggleSegmentCb = std::rc::Rc<Box<dyn Fn(usize, usize, &mut App)>>;
+pub type ScrollWheelCb = Box<dyn Fn(&ScrollEvent, &mut Window, &mut App)>;
+
+pub struct AgentPanelActions {
+    pub on_select_skill: SkillSelectCb,
+    pub on_toggle_skills: Box<dyn Fn(&mut App)>,
+    pub on_toggle_context: Box<dyn Fn(&mut App)>,
+    pub on_quick_prompt: QuickPromptCb,
+    pub on_toggle_plan: Box<dyn Fn(&mut App)>,
+    pub on_toggle_segment: ToggleSegmentCb,
+    pub on_clear_chat: Box<dyn Fn(&mut App)>,
+    pub on_send: SendPromptCb,
+    pub on_cancel: Box<dyn Fn(&mut App)>,
+    pub on_open_artifact: OpenArtifactCb,
+    pub on_resolve_approval: ResolveApprovalCb,
+    pub on_scroll_wheel: ScrollWheelCb,
+    pub on_jump_to_bottom: Box<dyn Fn(&mut App)>,
+}
+
+pub fn skill_display_name<'a>(id: &str, fallback: &'a str) -> &'a str {
+    match id {
+        "dcf-valuation" => "DCF 估值",
+        "earnings-analysis" => "业绩拆解",
+        "fundamental-analysis" => "基本面深挖",
+        "investment-memo" => "投研备忘录",
+        "portfolio-analysis" => "组合体检",
+        "quant-analysis" => "定量建模",
+        "sector-research" => "行业对标",
+        "technical-analysis" => "技术形态",
+        _ => fallback,
+    }
+}
+
+pub fn skill_tooltip_text(id: Option<&str>) -> &'static str {
+    match id {
+        None => "不固定方法论，由智能体按你的提问自动匹配分析路径与任务清单",
+        Some("fundamental-analysis") => {
+            "深度拆解利润表、资产负债表与现金流，排查财务质量与潜在风险"
+        }
+        Some("technical-analysis") => "结合 K 线趋势、均线排列与 RSI/MACD 指标分析量价动能与关键位",
+        Some("dcf-valuation") => "搭建两阶段自由现金流折现模型，测算内在价值与 WACC 敏感性区间",
+        Some("earnings-analysis") => "围绕最新期财报拆解营收、利润率、现金流兑现与预期偏差",
+        Some("sector-research") => "筛选同业可比公司，横向比较估值倍数、盈利能力与竞争位次",
+        Some("portfolio-analysis") => "评估自选股或持仓组合的收益风险、相关性矩阵与集中度暴露",
+        Some("investment-memo") => {
+            "串联财报、同业对标与 DCF 估值，生成带可追溯证据链的完整投研报告"
+        }
+        Some("quant-analysis") => "在 Python Wasm 沙箱中运行蒙特卡洛模拟、统计回归与多标的量化分析",
+        Some(_) => "启用该投研方法论指导智能体的分析步骤与输出格式",
+    }
+}
+
+pub fn render_agent_panel(
+    props: AgentPanelViewProps<'_>,
+    actions: AgentPanelActions,
+) -> impl IntoElement + use<> {
+    let AgentPanelActions {
+        on_select_skill,
+        on_toggle_skills,
+        on_toggle_context,
+        on_quick_prompt,
+        on_toggle_plan,
+        on_toggle_segment,
+        on_clear_chat,
+        on_send,
+        on_cancel,
+        on_open_artifact,
+        on_resolve_approval,
+        on_scroll_wheel,
+        on_jump_to_bottom,
+    } = actions;
+
+    let on_select_skill = std::rc::Rc::new(on_select_skill);
+    let on_toggle_skills = std::rc::Rc::new(on_toggle_skills);
+    let on_quick_prompt = std::rc::Rc::new(on_quick_prompt);
+
+    let mut panel = div()
+        .w_full()
+        .min_w_0()
+        .h_full()
+        .overflow_hidden()
+        .bg(theme::bg_sidebar())
+        .border_l_1()
+        .border_color(theme::border_subtle())
+        .flex()
+        .flex_col();
+
+    // 1. 顶部投研助手控制头
+    panel = panel.child(
+        div()
+            .px_3()
+            .py_2p5()
+            .border_b_1()
+            .border_color(theme::border_subtle())
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text_primary())
+                                    .child("Folio 投研分析"),
+                            )
+                            .when(props.is_running, |el| {
+                                el.child(
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(theme::accent_bg())
+                                        .border_1()
+                                        .border_color(theme::border_focus())
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            Spinner::new()
+                                                .with_size(Size::XSmall)
+                                                .color(theme::accent_text()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme::accent_text())
+                                                .child("推演中"),
+                                        ),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .truncate()
+                            .child(props.provider_label.to_string()),
+                    ),
+            )
+            .child(
+                div()
+                    .id("agent-clear-chat")
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .bg(theme::bg_surface())
+                    .border_1()
+                    .border_color(theme::border_subtle())
+                    .hover(|s| s.bg(theme::bg_hover()).border_color(theme::border_strong()))
+                    .active(|s| s.bg(theme::bg_active_tab()))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .on_click(move |_, _, cx| on_clear_chat(cx))
+                    .tooltip(|window, cx| {
+                        Tooltip::new("清空当前对话时间线并释放本会话 Python 沙箱内核，开启新研究")
+                            .build(window, cx)
+                    })
+                    .child(theme::icon_xs(IconName::RefreshCw, theme::text_secondary()))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_secondary())
+                            .child("新对话"),
+                    ),
+            ),
+    );
+
+    // 2. Skill 方法论切换栏（空闲时展开，对话中/推演时自动收起为单行模式条）
+    let active_skill_label = props
+        .selected_skill
+        .map(|id| skill_display_name(id, id).to_string())
+        .unwrap_or_else(|| "智能路由".to_string());
+    let active_skill_tip = skill_tooltip_text(props.selected_skill);
+
+    if props.skills_expanded && !props.is_running {
+        let mut skills_section = div()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(theme::border_subtle())
+            .bg(theme::bg_root())
+            .flex()
+            .flex_col()
+            .gap_1p5();
+
+        if !props.entries.is_empty() {
+            let toggle_collapse_cb = on_toggle_skills.clone();
+            skills_section = skills_section.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child("投研方法论"),
+                    )
+                    .child(
+                        div()
+                            .id("collapse-skills-bar")
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::bg_hover()))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .on_click(move |_, _, cx| toggle_collapse_cb(cx))
+                            .tooltip(|window, cx| Tooltip::new("收起方法论栏").build(window, cx))
+                            .child("收起")
+                            .child(theme::icon_xs(IconName::ChevronDown, theme::text_muted())),
+                    ),
+            );
+        }
+
+        let mut skills_bar = div().flex().items_center().gap_1p5().flex_wrap();
+        let clear_cb = on_select_skill.clone();
+        let none_sel = props.selected_skill.is_none();
+        let none_tip = skill_tooltip_text(None);
+        skills_bar = skills_bar.child(
+            div()
+                .id("skill-none")
+                .px_2p5()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .border_1()
+                .border_color(if none_sel {
+                    theme::border_focus()
+                } else {
+                    theme::border_subtle()
+                })
+                .bg(if none_sel {
+                    theme::accent_bg()
+                } else {
+                    theme::bg_surface()
+                })
+                .hover(|s| s.bg(theme::bg_hover()).border_color(theme::border_strong()))
+                .active(|s| s.bg(theme::bg_active_tab()))
+                .text_xs()
+                .font_weight(if none_sel {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if none_sel {
+                    theme::accent_text()
+                } else {
+                    theme::text_secondary()
+                })
+                .on_click(move |_, _, cx| clear_cb(None, cx))
+                .tooltip(move |window, cx| Tooltip::new(none_tip).build(window, cx))
+                .child("智能路由"),
+        );
+
+        for (idx, sk) in props.skills.iter().enumerate() {
+            let is_sel = props.selected_skill == Some(sk.id.as_str());
+            let sk_id = sk.id.clone();
+            let cb = on_select_skill.clone();
+            let label = skill_display_name(&sk.id, &sk.name).to_string();
+            let tip = skill_tooltip_text(Some(&sk.id));
+            skills_bar = skills_bar.child(
+                div()
+                    .id(("skill-pill", idx))
+                    .px_2p5()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(if is_sel {
+                        theme::border_focus()
+                    } else {
+                        theme::border_subtle()
+                    })
+                    .bg(if is_sel {
+                        theme::accent_bg()
+                    } else {
+                        theme::bg_surface()
+                    })
+                    .hover(|s| s.bg(theme::bg_hover()).border_color(theme::border_strong()))
+                    .active(|s| s.bg(theme::bg_active_tab()))
+                    .text_xs()
+                    .font_weight(if is_sel {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if is_sel {
+                        theme::accent_text()
+                    } else {
+                        theme::text_secondary()
+                    })
+                    .on_click(move |_, _, cx| cb(Some(sk_id.clone()), cx))
+                    .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                    .child(label),
+            );
+        }
+        skills_section = skills_section.child(skills_bar);
+        panel = panel.child(skills_section);
+    } else {
+        let is_running = props.is_running;
+        let toggle_cb = on_toggle_skills;
+        let compact_tip = if is_running {
+            format!(
+                "当前轮次推演中（方法论：{active_skill_label} 已锁定）；完成后可点击切换下一轮方法论"
+            )
+        } else {
+            format!("当前方法论：{active_skill_label}（{active_skill_tip}）。点击展开切换")
+        };
+
+        let mut bar = div()
+            .id("toggle-skills-bar")
+            .w_full()
+            .min_w_0()
+            .px_3()
+            .py_1p5()
+            .border_b_1()
+            .border_color(theme::border_subtle())
+            .bg(theme::bg_root())
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .tooltip(move |window, cx| Tooltip::new(compact_tip.clone()).build(window, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child("方法论"),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(theme::accent_bg())
+                            .border_1()
+                            .border_color(theme::border_subtle())
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::accent_text())
+                            .truncate()
+                            .child(active_skill_label),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child(if is_running { "本轮锁定" } else { "切换" })
+                    .when(!is_running, |el| {
+                        el.child(theme::icon_xs(IconName::ChevronRight, theme::text_muted()))
+                    }),
+            );
+
+        if !is_running {
+            bar = bar
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::bg_hover()))
+                .active(|s| s.bg(theme::bg_active_tab()))
+                .on_click(move |_, _, cx| toggle_cb(cx));
+        }
+
+        panel = panel.child(bar);
+    }
+
+    // 3. 顶部固定可折叠 Todo List（不随长对话滚动丢失）
+    if let Some(plan) = props.plan {
+        panel = panel.child(render_sticky_todo_bar(
+            plan,
+            props.plan_expanded,
+            on_toggle_plan,
+        ));
+    }
+
+    // 4. 时间线主体滚动区（受控 ScrollHandle 支持流式自动沉底与滚动脱离判断）
+    let mut content_div = div()
+        .id("agent-panel-scroll-content")
+        .flex_none()
+        .w_full()
+        .min_w_0()
+        .h_auto()
+        .min_h_full()
+        .p_3()
+        .pb(px(16.0))
+        .pr(px(theme::SCROLLBAR_GUTTER_PX))
+        .flex()
+        .flex_col()
+        .gap_2p5();
+
+    if props.entries.is_empty() && props.plan.is_none() {
+        content_div = content_div.child(render_empty_starter_cards(
+            props.active_symbol,
+            on_quick_prompt,
+        ));
+    }
+
+    for (entry_idx, entry) in props.entries.iter().enumerate() {
+        match entry {
+            ChatEntry::User { text } => {
+                content_div = content_div.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .p_3()
+                        .rounded_lg()
+                        .bg(theme::bg_elevated())
+                        .border_1()
+                        .border_color(theme::border_strong())
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .w(px(2.0))
+                                        .h(px(12.0))
+                                        .rounded_sm()
+                                        .bg(theme::accent_primary()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::accent_text())
+                                        .child("我的指令"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_sm()
+                                .text_color(theme::text_primary())
+                                .child(text.clone()),
+                        ),
+                );
+            }
+            ChatEntry::System { text } => {
+                content_div = content_div.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .p_3()
+                        .rounded_lg()
+                        .bg(theme::bg_sidebar())
+                        .border_1()
+                        .border_color(theme::border_subtle())
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_muted())
+                                .child("内核提示"),
+                        )
+                        .child(theme::markdown_view(("sys-md", entry_idx), text.clone())),
+                );
+            }
+            ChatEntry::AssistantTurn(turn) => {
+                content_div = content_div.child(render_assistant_turn_timeline(
+                    turn,
+                    on_toggle_segment.clone(),
+                    on_open_artifact.clone(),
+                ));
+            }
+        }
+    }
+
+    let scroll_area = div()
+        .id("agent-panel-scroll-area")
+        .size_full()
+        .flex()
+        .flex_col()
+        .overflow_y_scroll()
+        .track_scroll(props.scroll_handle)
+        .lock_scroll_axis()
+        .on_scroll(move |evt, window, cx| on_scroll_wheel(evt, window, cx))
+        .child(content_div);
+
+    let mut scroll_shell = div()
+        .id("agent-panel-scroll-shell")
+        .w_full()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .overflow_hidden()
+        .relative()
+        .flex()
+        .flex_col()
+        .child(ScrollBounce::new(
+            "agent-panel-scroll-bounce",
+            props.scroll_handle,
+            scroll_area,
+        ))
+        .vertical_scrollbar(props.scroll_handle);
+
+    if props.show_jump_to_bottom {
+        scroll_shell = scroll_shell.child(
+            div()
+                .id("agent-jump-to-bottom")
+                .absolute()
+                .bottom(px(12.0))
+                .right(px(theme::SCROLLBAR_GUTTER_PX + 4.0))
+                .px_2p5()
+                .py_1()
+                .rounded_full()
+                .cursor_pointer()
+                .bg(theme::bg_elevated())
+                .border_1()
+                .border_color(theme::border_strong())
+                .shadow_md()
+                .hover(|s| s.bg(theme::bg_hover()).border_color(theme::border_focus()))
+                .active(|s| s.bg(theme::bg_active_tab()))
+                .flex()
+                .items_center()
+                .gap_1()
+                .on_click(move |_, _, cx| on_jump_to_bottom(cx))
+                .tooltip(|window, cx| {
+                    Tooltip::new("滚动到最新对话并恢复自动沉底跟随").build(window, cx)
+                })
+                .child(theme::icon_xs(IconName::ChevronDown, theme::accent_text()))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::text_primary())
+                        .child(if props.is_running {
+                            "跟随最新输出"
+                        } else {
+                            "回到底部"
+                        }),
+                ),
+        );
+    }
+
+    panel = panel.child(scroll_shell);
+
+    // 5. 底部审批条与指令输入区
+    let composer_actions = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_xs()
+                .text_color(theme::text_muted())
+                .truncate()
+                .child("Enter 直接发送研究指令"),
+        )
+        .child({
+            let mut btns = div().flex_shrink_0().flex().items_center().gap_2();
+            if props.is_running {
+                btns = btns.child(
+                    Button::new("agent-stop")
+                        .compact()
+                        .danger()
+                        .label("停止")
+                        .on_click(move |_, _, cx| on_cancel(cx)),
+                );
+            }
+            btns.child(
+                Button::new("agent-send")
+                    .compact()
+                    .primary()
+                    .label(if props.is_running {
+                        "推演中..."
+                    } else {
+                        "发送研究"
+                    })
+                    .on_click(move |_, window, cx| on_send(window, cx)),
+            )
+        });
+
+    if !props.pending_approvals.is_empty() {
+        let mut ap_box = div()
+            .px_3()
+            .py_2()
+            .border_t_1()
+            .border_color(theme::border_strong())
+            .bg(theme::bg_elevated())
+            .flex()
+            .flex_col()
+            .gap_2();
+        for (idx, req) in props.pending_approvals.iter().enumerate() {
+            let aid_ok = req.approval_id.clone();
+            let aid_no = req.approval_id.clone();
+            let cb_ok = on_resolve_approval.clone();
+            let cb_no = on_resolve_approval.clone();
+            ap_box = ap_box.child(
+                div()
+                    .id(("pending-approval", idx))
+                    .p_2p5()
+                    .rounded_md()
+                    .bg(theme::bg_surface())
+                    .border_1()
+                    .border_color(theme::border_focus())
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_xs()
+                            .child(
+                                div()
+                                    .text_color(theme::text_primary())
+                                    .child(format!("等待确认执行: {}", req.tool_name)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_secondary())
+                            .child(req.reason.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new(("btn-ap-allow", idx))
+                                    .compact()
+                                    .primary()
+                                    .label("允许执行")
+                                    .on_click(move |_, _, cx| {
+                                        cb_ok(aid_ok.clone(), ApprovalDecision::Approve, cx);
+                                    }),
+                            )
+                            .child(
+                                Button::new(("btn-ap-deny", idx))
+                                    .compact()
+                                    .danger()
+                                    .label("拒绝")
+                                    .on_click(move |_, _, cx| {
+                                        cb_no(aid_no.clone(), ApprovalDecision::Deny, cx);
+                                    }),
+                            ),
+                    ),
+            );
+        }
+        panel = panel.child(ap_box);
+    }
+
+    panel = panel.child(
+        div()
+            .p_3()
+            .border_t_1()
+            .border_color(theme::border_subtle())
+            .bg(theme::bg_surface())
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_xs()
+                    .child(
+                        div()
+                            .id("btn-toggle-ctx")
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(if props.include_active_context {
+                                theme::border_focus()
+                            } else {
+                                theme::border_subtle()
+                            })
+                            .bg(if props.include_active_context {
+                                theme::accent_bg()
+                            } else {
+                                theme::bg_elevated()
+                            })
+                            .hover(|s| s.bg(theme::bg_hover()))
+                            .active(|s| s.bg(theme::bg_active_tab()))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .font_weight(if props.include_active_context {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if props.include_active_context {
+                                theme::accent_text()
+                            } else {
+                                theme::text_muted()
+                            })
+                            .on_click(move |_, _, cx| on_toggle_context(cx))
+                            .tooltip(|window, cx| {
+                                Tooltip::new(
+                                    "开启时自动将当前标的与自选股清单注入智能体上下文，点击可切换开关",
+                                )
+                                .build(window, cx)
+                            })
+                            .child(theme::icon_xs(
+                                IconName::Database,
+                                if props.include_active_context {
+                                    theme::accent_text()
+                                } else {
+                                    theme::text_muted()
+                                },
+                            ))
+                            .child(if props.include_active_context {
+                                format!("上下文: {}", props.active_symbol)
+                            } else {
+                                "上下文: 关闭".to_string()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .font_family(theme::mono_font())
+                            .text_color(theme::text_muted())
+                            .child(format!(
+                                "{} tokens · {} 工具",
+                                props.usage.total_tokens, props.usage.tool_calls_used
+                            )),
+                    ),
+            )
+            .child(Input::new(props.prompt_input).cleanable(true))
+            .child(composer_actions),
+    );
+
+    panel
+}
+
+fn render_sticky_todo_bar(
+    plan: &ResearchPlan,
+    expanded: bool,
+    on_toggle_plan: Box<dyn Fn(&mut App)>,
+) -> impl IntoElement {
+    let total_steps = plan.steps.len().max(1);
+    let done_steps = plan
+        .steps
+        .iter()
+        .filter(|s| matches!(s.status, PlanStepStatus::Done | PlanStepStatus::Skipped))
+        .count();
+    let all_done = done_steps == plan.steps.len() && !plan.steps.is_empty();
+    let progress_ratio = (done_steps as f32 / total_steps as f32).clamp(0.0, 1.0);
+
+    let current_hint = plan
+        .steps
+        .iter()
+        .find(|s| matches!(s.status, PlanStepStatus::InProgress))
+        .map(|s| s.title.clone())
+        .or_else(|| {
+            if all_done {
+                Some("全部步骤已完成".to_string())
+            } else {
+                plan.steps.first().map(|s| s.title.clone())
+            }
+        })
+        .unwrap_or_else(|| "待分配".to_string());
+
+    let mut box_el = div()
+        .w_full()
+        .min_w_0()
+        .border_b_1()
+        .border_color(theme::border_subtle())
+        .bg(theme::bg_surface())
+        .flex()
+        .flex_col();
+
+    let mut header_left = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .child(theme::icon_xs(IconName::Layers, theme::accent_text()));
+
+    if let Some(task_type) = &plan.task_type {
+        header_left = header_left.child(
+            div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .px_1p5()
+                .py_0p5()
+                .rounded_sm()
+                .bg(theme::accent_bg())
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::accent_text())
+                .child(task_type.clone()),
+        );
+    }
+
+    header_left = header_left.child(
+        div()
+            .flex_1()
+            .min_w_0()
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme::text_primary())
+            .truncate()
+            .child(if expanded {
+                "任务清单".to_string()
+            } else {
+                current_hint
+            }),
+    );
+
+    box_el = box_el
+        .child(
+            div()
+                .id("toggle-sticky-todo")
+                .w_full()
+                .min_w_0()
+                .px_3()
+                .py_2()
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::bg_hover()))
+                .active(|s| s.bg(theme::bg_active_tab()))
+                .on_click(move |_, _, cx| on_toggle_plan(cx))
+                .tooltip(|window, cx| {
+                    Tooltip::new("点击展开或收起任务清单（智能体可在推演过程中动态更新步骤）")
+                        .build(window, cx)
+                })
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(header_left)
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_family(theme::mono_font())
+                                .text_color(if all_done {
+                                    theme::status_ok()
+                                } else {
+                                    theme::text_secondary()
+                                })
+                                .child(format!("{done_steps}/{}", plan.steps.len())),
+                        )
+                        .child(theme::icon_xs(
+                            if expanded {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            },
+                            theme::text_muted(),
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .h(px(3.0))
+                .bg(theme::bg_root())
+                .overflow_hidden()
+                .child(div().h_full().w(relative(progress_ratio)).bg(if all_done {
+                    theme::status_ok()
+                } else {
+                    theme::accent_primary()
+                })),
+        );
+
+    if expanded {
+        let mut steps_list = div()
+            .id("sticky-todo-steps")
+            .w_full()
+            .min_w_0()
+            .max_h(px(176.0))
+            .overflow_y_scrollbar()
+            .px_3()
+            .py_2()
+            .pr(px(theme::SCROLLBAR_GUTTER_PX))
+            .bg(theme::bg_root())
+            .flex()
+            .flex_col()
+            .gap_1p5();
+
+        for step in &plan.steps {
+            let status_indicator = match step.status {
+                PlanStepStatus::Pending => div()
+                    .size(px(12.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(div().size(px(5.0)).rounded_full().bg(theme::text_muted()))
+                    .into_any_element(),
+                PlanStepStatus::InProgress => Spinner::new()
+                    .with_size(Size::XSmall)
+                    .color(theme::accent_text())
+                    .into_any_element(),
+                PlanStepStatus::Done => {
+                    theme::icon_xs(IconName::Check, theme::status_ok()).into_any_element()
+                }
+                PlanStepStatus::Skipped => div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .px_1()
+                    .rounded_sm()
+                    .bg(theme::bg_elevated())
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child("跳过")
+                    .into_any_element(),
+                PlanStepStatus::Failed => {
+                    theme::icon_xs(IconName::X, theme::status_err()).into_any_element()
+                }
+            };
+
+            let mut step_body = div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_xs()
+                        .font_weight(if matches!(step.status, PlanStepStatus::InProgress) {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(match step.status {
+                            PlanStepStatus::Done => theme::text_secondary(),
+                            PlanStepStatus::InProgress => theme::text_primary(),
+                            PlanStepStatus::Pending | PlanStepStatus::Skipped => {
+                                theme::text_muted()
+                            }
+                            PlanStepStatus::Failed => theme::status_err(),
+                        })
+                        .child(step.title.clone()),
+                );
+
+            if let Some(detail) = &step.detail
+                && !detail.trim().is_empty()
+            {
+                step_body = step_body.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child(detail.clone()),
+                );
+            }
+
+            steps_list = steps_list.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .child(div().pt(px(2.0)).child(status_indicator))
+                    .child(step_body),
+            );
+        }
+        box_el = box_el.child(steps_list);
+    }
+
+    box_el
+}
+
+fn render_assistant_turn_timeline(
+    turn: &AssistantTurnState,
+    on_toggle_segment: ToggleSegmentCb,
+    on_open_artifact: OpenArtifactCb,
+) -> impl IntoElement {
+    let mut card = div()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .p_3()
+        .rounded_lg()
+        .bg(theme::bg_surface())
+        .border_1()
+        .border_color(if turn.is_running {
+            theme::border_focus()
+        } else {
+            theme::border_subtle()
+        })
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_primary())
+                                .child("Folio 分析"),
+                        )
+                        .when(turn.is_running, |el| {
+                            el.child(
+                                Spinner::new()
+                                    .with_size(Size::XSmall)
+                                    .color(theme::accent_text()),
+                            )
+                        }),
+                )
+                .when(!turn.segments.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .font_family(theme::mono_font())
+                            .text_color(theme::text_muted())
+                            .child(format!("{} 阶段", turn.segments.len())),
+                    )
+                }),
+        );
+
+    if turn.segments.is_empty() && turn.is_running && turn.error.is_none() && !turn.cancelled {
+        card = card.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .text_xs()
+                .text_color(theme::text_muted())
+                .child("正在规划与调取工具..."),
+        );
+    }
+
+    let seg_count = turn.segments.len();
+    for (seg_idx, seg) in turn.segments.iter().enumerate() {
+        let has_next = seg_idx + 1 < seg_count;
+        let dot_color = match seg {
+            TimelineSegment::Thinking { finished, .. } => {
+                if *finished {
+                    theme::text_muted()
+                } else {
+                    theme::accent_text()
+                }
+            }
+            TimelineSegment::Text { streaming, .. } => {
+                if *streaming {
+                    theme::accent_primary()
+                } else {
+                    theme::text_secondary()
+                }
+            }
+            TimelineSegment::ToolGroup { calls, .. } => {
+                if calls.iter().any(|c| c.succeeded == Some(false)) {
+                    theme::status_err()
+                } else if calls.iter().any(|c| c.succeeded.is_none()) {
+                    theme::accent_text()
+                } else {
+                    theme::status_ok()
+                }
+            }
+        };
+
+        let seg_content = match seg {
+            TimelineSegment::Thinking {
+                id,
+                text,
+                collapsed,
+                finished,
+            } => {
+                let seg_id = *id;
+                let turn_id = turn.turn_id;
+                let toggle_cb = on_toggle_segment.clone();
+                let char_count = text.chars().count();
+                let mut think_box = div()
+                    .w_full()
+                    .min_w_0()
+                    .rounded_md()
+                    .bg(theme::bg_root())
+                    .border_1()
+                    .border_color(theme::border_subtle())
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id(("seg-think", turn_id * 10_000 + seg_id))
+                            .w_full()
+                            .min_w_0()
+                            .px_2p5()
+                            .py_1p5()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::bg_hover()))
+                            .active(|s| s.bg(theme::bg_active_tab()))
+                            .on_click(move |_, _, cx| toggle_cb(turn_id, seg_id, cx))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(if !finished {
+                                        Spinner::new()
+                                            .with_size(Size::XSmall)
+                                            .color(theme::accent_text())
+                                            .into_any_element()
+                                    } else {
+                                        theme::icon_xs(IconName::Compass, theme::text_muted())
+                                            .into_any_element()
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if !finished {
+                                                theme::text_primary()
+                                            } else {
+                                                theme::text_secondary()
+                                            })
+                                            .truncate()
+                                            .child(if !finished {
+                                                format!("思考中（{char_count} 字）...")
+                                            } else {
+                                                format!("思考过程（{char_count} 字）")
+                                            }),
+                                    ),
+                            )
+                            .child(theme::icon_xs(
+                                if *collapsed {
+                                    IconName::ChevronRight
+                                } else {
+                                    IconName::ChevronDown
+                                },
+                                theme::text_muted(),
+                            )),
+                    );
+
+                if !*collapsed {
+                    think_box = think_box.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .px_2p5()
+                            .py_2()
+                            .border_t_1()
+                            .border_color(theme::border_subtle())
+                            .border_l_2()
+                            .border_color(theme::border_strong())
+                            .text_xs()
+                            .text_color(theme::text_secondary())
+                            .child(text.clone()),
+                    );
+                }
+                think_box.into_any_element()
+            }
+            TimelineSegment::Text {
+                id,
+                text,
+                streaming,
+            } => {
+                let md_source = if *streaming {
+                    format!("{text} ▌")
+                } else {
+                    text.clone()
+                };
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(theme::markdown_view(
+                        ("seg-md", turn.turn_id * 10_000 + *id),
+                        md_source,
+                    ))
+                    .into_any_element()
+            }
+            TimelineSegment::ToolGroup {
+                id,
+                calls,
+                expanded,
+            } => {
+                let seg_id = *id;
+                let turn_id = turn.turn_id;
+                let toggle_cb = on_toggle_segment.clone();
+                let total_tools = calls.len();
+                let any_running = calls.iter().any(|c| c.succeeded.is_none());
+                let failed_count = calls.iter().filter(|c| c.succeeded == Some(false)).count();
+                let total_ms: u64 = calls.iter().filter_map(|c| c.duration_ms).sum();
+
+                let header_label = if total_tools == 1 {
+                    let c = &calls[0];
+                    if c.succeeded.is_none() {
+                        format!("调用工具: {}", c.tool_name)
+                    } else if c.succeeded == Some(false) {
+                        format!("工具异常: {}", c.tool_name)
+                    } else {
+                        format!("调用 {}（{}ms）", c.tool_name, c.duration_ms.unwrap_or(0))
+                    }
+                } else if any_running {
+                    format!("工具调用中（{total_tools} 项）")
+                } else if failed_count > 0 {
+                    format!("工具调用（{total_tools} 项 · {failed_count} 项异常 · {total_ms}ms）")
+                } else {
+                    format!("工具调用（{total_tools} 项 · {total_ms}ms）")
+                };
+
+                let mut group_box = div()
+                    .w_full()
+                    .min_w_0()
+                    .rounded_md()
+                    .bg(theme::bg_root())
+                    .border_1()
+                    .border_color(theme::border_subtle())
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id(("seg-tool", turn_id * 10_000 + seg_id))
+                            .w_full()
+                            .min_w_0()
+                            .px_2p5()
+                            .py_1p5()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::bg_hover()))
+                            .active(|s| s.bg(theme::bg_active_tab()))
+                            .on_click(move |_, _, cx| toggle_cb(turn_id, seg_id, cx))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(if any_running {
+                                        Spinner::new()
+                                            .with_size(Size::XSmall)
+                                            .color(theme::accent_text())
+                                            .into_any_element()
+                                    } else {
+                                        theme::icon_xs(IconName::Cpu, theme::text_secondary())
+                                            .into_any_element()
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::text_primary())
+                                            .truncate()
+                                            .child(header_label),
+                                    ),
+                            )
+                            .child(theme::icon_xs(
+                                if *expanded {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                },
+                                theme::text_muted(),
+                            )),
+                    );
+
+                if *expanded {
+                    let mut list = div()
+                        .w_full()
+                        .min_w_0()
+                        .px_2()
+                        .pb_2()
+                        .pt_1p5()
+                        .border_t_1()
+                        .border_color(theme::border_subtle())
+                        .flex()
+                        .flex_col()
+                        .gap_1();
+                    for tc in calls {
+                        let status_badge = match tc.succeeded {
+                            None => Spinner::new()
+                                .with_size(Size::XSmall)
+                                .color(theme::accent_text())
+                                .into_any_element(),
+                            Some(true) => div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .text_xs()
+                                .font_family(theme::mono_font())
+                                .text_color(theme::status_ok())
+                                .child(
+                                    tc.duration_ms
+                                        .map(|ms| format!("{ms}ms"))
+                                        .unwrap_or_else(|| "完成".to_string()),
+                                )
+                                .into_any_element(),
+                            Some(false) => div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .text_xs()
+                                .text_color(theme::status_err())
+                                .child("异常")
+                                .into_any_element(),
+                        };
+
+                        let mut item_box = div()
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .px_2()
+                            .py_1p5()
+                            .rounded_sm()
+                            .bg(theme::bg_surface())
+                            .border_1()
+                            .border_color(theme::border_subtle())
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .font_family(theme::mono_font())
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::text_primary())
+                                            .truncate()
+                                            .child(tc.tool_name.clone()),
+                                    )
+                                    .child(status_badge),
+                            );
+
+                        if !tc.args_preview.is_empty() {
+                            item_box = item_box.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .font_family(theme::mono_font())
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .truncate()
+                                    .child(tc.args_preview.clone()),
+                            );
+                        }
+
+                        item_box = item_box.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_xs()
+                                .text_color(theme::text_secondary())
+                                .child(tc.status_text.clone()),
+                        );
+
+                        list = list.child(item_box);
+                    }
+                    group_box = group_box.child(list);
+                }
+
+                group_box.into_any_element()
+            }
+        };
+
+        // 左侧时间线节点 + 引导线 + 右侧分段内容
+        card = card.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_stretch()
+                .gap_2()
+                .child(
+                    div()
+                        .w(px(10.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .child(div().mt(px(5.0)).size(px(6.0)).rounded_full().bg(dot_color))
+                        .when(has_next, |el| {
+                            el.child(
+                                div()
+                                    .w(px(1.0))
+                                    .flex_1()
+                                    .mt(px(3.0))
+                                    .bg(theme::border_subtle()),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .child(seg_content),
+                ),
+        );
+    }
+
+    if !turn.artifacts.is_empty() {
+        let mut arts_box = div()
+            .w_full()
+            .min_w_0()
+            .pt_2()
+            .border_t_1()
+            .border_color(theme::border_subtle())
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(theme::icon_xs(IconName::Bookmark, theme::accent_text()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text_secondary())
+                            .truncate()
+                            .child("本轮研究产物（点击在中央视图打开）"),
+                    ),
+            );
+        for (idx, art) in turn.artifacts.iter().enumerate() {
+            let aid = art.id.clone();
+            let cb = on_open_artifact.clone();
+            arts_box = arts_box.child(
+                div()
+                    .id(("panel-art", turn.turn_id * 100 + idx))
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .px_2p5()
+                    .py_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .bg(theme::bg_elevated())
+                    .border_1()
+                    .border_color(theme::border_subtle())
+                    .hover(|s| s.border_color(theme::border_focus()).bg(theme::bg_hover()))
+                    .active(|s| s.bg(theme::bg_active_tab()))
+                    .on_click(move |_, window, cx| cb(aid.clone(), window, cx))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .text_xs()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::text_primary())
+                            .truncate()
+                            .child(art.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .font_family(theme::mono_font())
+                            .bg(theme::accent_bg())
+                            .text_color(theme::accent_text())
+                            .child(format!("{} 证据", art.evidence_count)),
+                    ),
+            );
+        }
+        card = card.child(arts_box);
+    }
+
+    if let Some(err) = &turn.error {
+        card = card.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .px_2p5()
+                .py_1p5()
+                .rounded_md()
+                .bg(theme::loss_bg())
+                .border_1()
+                .border_color(theme::status_err())
+                .text_xs()
+                .text_color(theme::status_err())
+                .child(format!("研究中断：{err}")),
+        );
+    } else if turn.cancelled {
+        card = card.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .px_2p5()
+                .py_1p5()
+                .rounded_md()
+                .bg(theme::bg_elevated())
+                .border_1()
+                .border_color(theme::border_subtle())
+                .text_xs()
+                .text_color(theme::text_muted())
+                .child("用户已终止本次运行。"),
+        );
+    }
+
+    card
+}
+
+type QuickPromptHandler = std::rc::Rc<Box<dyn Fn(String, Option<String>, &mut App)>>;
+
+fn render_empty_starter_cards(
+    active_symbol: &str,
+    on_quick_prompt: QuickPromptHandler,
+) -> impl IntoElement {
+    let mut box_el = div().flex().flex_col().gap_2p5();
+
+    box_el = box_el.child(
+        div()
+            .px_1()
+            .pt_1()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text_primary())
+                    .child(format!("围绕 {active_symbol} 开展研究")),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child("选择预设任务或直接在下方输入分析指令，所有结论均附带原始数据证据链。"),
+            ),
+    );
+
+    // 主推荐任务卡片
+    let cb_primary = on_quick_prompt.clone();
+    let prompt_primary = format!(
+        "请为 {active_symbol} 撰写一份结构化投资备忘录 (Investment Memo)，结合财报数据与 DCF 估值给出核心论点与风险边界，并落盘为可追溯研究产物。"
+    );
+    box_el = box_el.child(
+        div()
+            .id("starter-card-primary")
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .p_3()
+            .rounded_lg()
+            .cursor_pointer()
+            .bg(theme::bg_surface())
+            .border_1()
+            .border_color(theme::border_strong())
+            .hover(|s| s.bg(theme::bg_hover()).border_color(theme::border_focus()))
+            .active(|s| s.bg(theme::bg_active_tab()))
+            .on_click(move |_, _, cx| {
+                cb_primary(
+                    prompt_primary.clone(),
+                    Some("investment-memo".to_string()),
+                    cx,
+                )
+            })
+            .flex()
+            .items_start()
+            .gap_2p5()
+            .child(
+                div()
+                    .w(px(2.5))
+                    .h(px(36.0))
+                    .flex_shrink_0()
+                    .rounded_sm()
+                    .bg(theme::accent_primary()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text_primary())
+                                    .truncate()
+                                    .child("撰写完整投资备忘录"),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::accent_text())
+                                    .child("主流程"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_xs()
+                            .text_color(theme::text_secondary())
+                            .child("串联基本面财报、同业对标与 DCF 安全边际，输出可追溯研报产物。"),
+                    ),
+            ),
+    );
+
+    let secondary_starters = [
+        (
+            "DCF 内在价值测算",
+            "估值模型",
+            format!(
+                "请对 {active_symbol} 执行 DCF 内在价值测算，给出核心财务假设、隐含上涨空间与 WACC 敏感性分析。"
+            ),
+            Some("dcf-valuation"),
+        ),
+        (
+            "三大报表深度体检",
+            "基本面",
+            format!(
+                "请对 {active_symbol} 最新利润表、资产负债表与现金流量表进行深度体检，指出核心亮点与潜在风险。"
+            ),
+            Some("fundamental-analysis"),
+        ),
+        (
+            "同业横向估值对标",
+            "行业对标",
+            format!(
+                "请对 {active_symbol} 进行同业横向对标分析，比较其 PE、EV/EBITDA、毛利率与 ROE 竞争位次。"
+            ),
+            Some("sector-research"),
+        ),
+        (
+            "量价动能与关键位",
+            "技术形态",
+            format!(
+                "请分析 {active_symbol} 当前 K 线趋势、SMA 均线排列、RSI/MACD 指标信号与关键支撑阻力位。"
+            ),
+            Some("technical-analysis"),
+        ),
+        (
+            "Python 蒙特卡洛量化模拟",
+            "Wasm 沙箱",
+            format!(
+                "请使用 run_python_analysis 结合当前自选股与 {active_symbol} 过去一年日 K 线运行蒙特卡洛估值模拟与收益率相关性检验，通过 folio.emit_metrics / folio.emit_table / folio.emit_series 输出可视化结果。"
+            ),
+            Some("quant-analysis"),
+        ),
+    ];
+
+    let mut list_box = div()
+        .rounded_lg()
+        .bg(theme::bg_surface())
+        .border_1()
+        .border_color(theme::border_subtle())
+        .overflow_hidden()
+        .flex()
+        .flex_col();
+
+    let total_sec = secondary_starters.len();
+    for (idx, (title, tag, prompt, skill)) in secondary_starters.into_iter().enumerate() {
+        let cb = on_quick_prompt.clone();
+        let sk = skill.map(ToString::to_string);
+        list_box = list_box.child(
+            div()
+                .id(("starter-row", idx))
+                .px_3()
+                .py_2()
+                .cursor_pointer()
+                .when(idx + 1 < total_sec, |el| {
+                    el.border_b_1().border_color(theme::border_subtle())
+                })
+                .hover(|s| s.bg(theme::bg_hover()))
+                .active(|s| s.bg(theme::bg_active_tab()))
+                .on_click(move |_, _, cx| cb(prompt.clone(), sk.clone(), cx))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .min_w_0()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::text_primary())
+                        .truncate()
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child(tag),
+                ),
+        );
+    }
+
+    box_el = box_el.child(list_box);
+    box_el
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{skill_display_name, skill_tooltip_text};
+
+    #[test]
+    fn all_workspace_skills_have_localized_names_and_tooltips() {
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let skills_dir = manifest_dir.join("../../skills");
+        let entries = std::fs::read_dir(&skills_dir).expect("read skills directory");
+        let mut count = 0usize;
+        for entry in entries.flatten() {
+            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                let id = entry.file_name().to_string_lossy().to_string();
+                let mapped = skill_display_name(&id, "FALLBACK");
+                assert_ne!(
+                    mapped, "FALLBACK",
+                    "skill directory `{id}` is missing Chinese display mapping"
+                );
+                let tip = skill_tooltip_text(Some(&id));
+                assert_ne!(
+                    tip, "启用该投研方法论指导智能体的分析步骤与输出格式",
+                    "skill directory `{id}` is missing specific Chinese tooltip"
+                );
+                count += 1;
+            }
+        }
+        assert!(count >= 7, "expected at least 7 skills, got {count}");
+    }
+}

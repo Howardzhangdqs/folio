@@ -1,0 +1,1136 @@
+use gpui_kit::{
+    App, FontWeight, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
+    Styled,
+    assets::IconName,
+    component::scroll::ScrollableElement,
+    component::spinner::Spinner,
+    component::{Sizable as _, Size},
+    div,
+    prelude::FluentBuilder as _,
+    px, relative,
+};
+use rust_decimal::prelude::ToPrimitive;
+
+use folio_finance::{DcfResult, MarketRegion, PeerComparisonRow};
+
+use crate::theme;
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_valuation_view(
+    symbol: &str,
+    currency_symbol: &'static str,
+    wacc_pct: f64,
+    growth_pct: f64,
+    terminal_pct: f64,
+    dcf: Option<&DcfResult>,
+    is_loading_dcf: bool,
+    is_loading_peers: bool,
+    dcf_error: Option<&str>,
+    peers: &[PeerComparisonRow],
+    on_adjust_wacc: impl Fn(f64, &mut App) + Clone + 'static,
+    on_adjust_growth: impl Fn(f64, &mut App) + Clone + 'static,
+    on_run_peers: impl Fn(&mut App) + Clone + 'static,
+    on_retry: impl Fn(&mut App) + 'static,
+    on_ask_agent: impl Fn(String, &mut App) + Clone + 'static,
+) -> impl IntoElement {
+    let mut container = div()
+        .id("valuation-scroll")
+        .size_full()
+        .overflow_y_scrollbar()
+        .p_3()
+        .pr(px(theme::SCROLLBAR_GUTTER_PX))
+        .flex()
+        .flex_col()
+        .gap_3()
+        .bg(theme::bg_root());
+
+    let w_dec = on_adjust_wacc.clone();
+    let w_inc = on_adjust_wacc;
+    let g_dec = on_adjust_growth.clone();
+    let g_inc = on_adjust_growth;
+    let sym_owned = symbol.to_string();
+
+    // 1. 顶部模型控制栏
+    container = container.child(
+        div()
+            .p_3()
+            .rounded_lg()
+            .bg(theme::bg_surface())
+            .border_1()
+            .border_color(theme::border_subtle())
+            .flex()
+            .items_center()
+            .justify_between()
+            .flex_wrap()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(theme::icon_sm(IconName::Calculator, theme::accent_text()))
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text_primary())
+                                    .child(format!("{symbol} · 两阶段 DCF 估值模型")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child("现金流折现与敏感性矩阵均在本地确定性重算，调整参数即时生效。"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(param_stepper(
+                        "WACC",
+                        format!("{wacc_pct:.1}%"),
+                        move |cx| w_dec(-0.5, cx),
+                        move |cx| w_inc(0.5, cx),
+                    ))
+                    .child(param_stepper(
+                        "5Y 增速",
+                        format!("{growth_pct:.1}%"),
+                        move |cx| g_dec(-1.0, cx),
+                        move |cx| g_inc(1.0, cx),
+                    ))
+                    .child(
+                        div()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(theme::bg_elevated())
+                            .border_1()
+                            .border_color(theme::border_subtle())
+                            .text_xs()
+                            .font_family(theme::mono_font())
+                            .text_color(theme::text_secondary())
+                            .child(format!("永续 g: {terminal_pct:.1}%")),
+                    )
+                    .child({
+                        let cb_peers = on_run_peers.clone();
+                        div()
+                            .id("btn-refresh-peers")
+                            .px_3()
+                            .py_1p5()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .bg(theme::bg_elevated())
+                            .border_1()
+                            .border_color(theme::border_strong())
+                            .hover(|s| s.bg(theme::bg_hover()))
+                            .active(|s| s.bg(theme::bg_active_tab()))
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::text_primary())
+                            .on_click(move |_, _, cx| cb_peers(cx))
+                            .child(if is_loading_peers {
+                                Spinner::new()
+                                    .with_size(Size::XSmall)
+                                    .color(theme::accent_text())
+                                    .into_any_element()
+                            } else {
+                                theme::icon_xs(IconName::Layers, theme::text_secondary())
+                                    .into_any_element()
+                            })
+                            .child("同业横向对比")
+                    })
+                    .child(
+                        div()
+                            .id("btn-dcf-ask-agent")
+                            .px_3()
+                            .py_1p5()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .bg(theme::accent_primary())
+                            .hover(|s| s.bg(theme::accent_hover()))
+                            .active(|s| s.bg(theme::accent_active()))
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::accent_on_fill())
+                            .on_click(move |_, _, cx| {
+                                on_ask_agent(
+                                    format!(
+                                        "请审查当前对 {sym_owned} 设置的 DCF 估值假设（WACC={wacc_pct:.1}%、5年FCF增速={growth_pct:.1}%、永续增长={terminal_pct:.1}%）是否合理，并结合行业基本面给出多空情景区间。"
+                                    ),
+                                    cx,
+                                );
+                            })
+                            .child(theme::icon_xs(IconName::Compass, theme::accent_on_fill()))
+                            .child("审查估值假设"),
+                    ),
+            ),
+    );
+
+    if let Some(res) = dcf {
+        let upside = res.upside_percent;
+        let (upside_str, upside_verdict, upside_color, upside_bg) = match upside {
+            Some(u) if u >= 0.0 => (
+                format!("▲ {u:+.1}%"),
+                "低于内在价值（具备安全边际）",
+                theme::gain_color(),
+                theme::gain_bg(),
+            ),
+            Some(u) => (
+                format!("▼ {u:+.1}%"),
+                "高于内在价值（估值偏贵）",
+                theme::loss_color(),
+                theme::loss_bg(),
+            ),
+            None => (
+                "N/A".to_string(),
+                "缺少当前市场报价",
+                theme::text_secondary(),
+                theme::bg_elevated(),
+            ),
+        };
+
+        // 2. 决策优先的非均质 KPI 区（左侧主估值结论卡 + 右侧资本结构辅助指标）
+        container = container.child(
+            div()
+                .flex()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .p_4()
+                        .rounded_lg()
+                        .bg(theme::bg_surface())
+                        .border_1()
+                        .border_color(theme::border_strong())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .w(px(3.0))
+                                        .h(px(46.0))
+                                        .rounded_sm()
+                                        .bg(theme::accent_primary()),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme::text_muted())
+                                                .child("隐含每股内在价值 (DCF)"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_2xl()
+                                                .font_weight(FontWeight::BOLD)
+                                                .font_family(theme::mono_font())
+                                                .text_color(theme::text_primary())
+                                                .child(format!(
+                                                    "{currency_symbol}{:.2}",
+                                                    res.implied_share_price
+                                                )),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_4()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .items_end()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme::text_muted())
+                                                .child("当前市场股价"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_base()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .font_family(theme::mono_font())
+                                                .text_color(theme::text_primary())
+                                                .child(
+                                                    res.current_price
+                                                        .map(|p| format!("{currency_symbol}{p:.2}"))
+                                                        .unwrap_or_else(|| "N/A".to_string()),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .px_3()
+                                        .py_2()
+                                        .rounded_md()
+                                        .bg(upside_bg)
+                                        .border_1()
+                                        .border_color(theme::border_subtle())
+                                        .flex()
+                                        .flex_col()
+                                        .items_end()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .text_base()
+                                                .font_weight(FontWeight::BOLD)
+                                                .font_family(theme::mono_font())
+                                                .text_color(upside_color)
+                                                .child(upside_str),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(upside_color)
+                                                .child(upside_verdict),
+                                        ),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .w(px(260.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(secondary_metric_row(
+                            "企业价值 (EV)",
+                            format!(
+                                "{currency_symbol}{:.1}B",
+                                res.enterprise_value.to_f64().unwrap_or(0.0) / 1e9
+                            ),
+                        ))
+                        .child(secondary_metric_row(
+                            "股权价值 (Equity)",
+                            format!(
+                                "{currency_symbol}{:.1}B",
+                                res.equity_value.to_f64().unwrap_or(0.0) / 1e9
+                            ),
+                        )),
+                ),
+        );
+
+        // 3. 5 年预测 FCF 现金流进度表
+        let max_pv = res
+            .projected_years
+            .iter()
+            .filter_map(|yr| yr.present_value_fcf.to_f64())
+            .fold(1.0_f64, f64::max)
+            .max(1.0);
+
+        let mut proj_card = div()
+            .p_3()
+            .rounded_lg()
+            .bg(theme::bg_surface())
+            .border_1()
+            .border_color(theme::border_subtle())
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text_secondary())
+                    .child("未来 5 年预测自由现金流（FCF）折现分解"),
+            );
+
+        for yr in &res.projected_years {
+            let fcf_b = yr.projected_fcf.to_f64().unwrap_or(0.0) / 1e9;
+            let pv_val = yr.present_value_fcf.to_f64().unwrap_or(0.0);
+            let pv_b = pv_val / 1e9;
+            let bar_ratio = (pv_val / max_pv).clamp(0.05, 1.0) as f32;
+
+            proj_card = proj_card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .py_1p5()
+                    .border_b_1()
+                    .border_color(theme::border_subtle())
+                    .text_xs()
+                    .child(
+                        div()
+                            .w(px(68.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::text_secondary())
+                            .child(format!("第 +{} 年", yr.year_index)),
+                    )
+                    .child(
+                        div()
+                            .w(px(124.0))
+                            .font_family(theme::mono_font())
+                            .text_right()
+                            .text_color(theme::text_primary())
+                            .child(format!("FCF {currency_symbol}{fcf_b:.2}B")),
+                    )
+                    .child(
+                        div()
+                            .w(px(110.0))
+                            .font_family(theme::mono_font())
+                            .text_right()
+                            .text_color(theme::text_muted())
+                            .child(format!("因子 {:.4}", yr.discount_factor)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .h(px(6.0))
+                            .rounded_sm()
+                            .bg(theme::bg_root())
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(bar_ratio))
+                                    .rounded_sm()
+                                    .bg(theme::accent_primary()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(116.0))
+                            .font_family(theme::mono_font())
+                            .text_right()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::text_primary())
+                            .child(format!("现值 {currency_symbol}{pv_b:.2}B")),
+                    ),
+            );
+        }
+        container = container.child(proj_card);
+
+        // 4. 二维敏感性安全边际表格矩阵（行 WACC × 列 永续增长率 g）
+        let cur_p = res.current_price.and_then(|d| d.to_f64()).unwrap_or(0.0);
+        let mut waccs: Vec<f64> = Vec::new();
+        let mut growths: Vec<f64> = Vec::new();
+        for cell in &res.sensitivity_matrix {
+            if !waccs.iter().any(|&w| (w - cell.wacc).abs() < 1e-6) {
+                waccs.push(cell.wacc);
+            }
+            if !growths
+                .iter()
+                .any(|&g| (g - cell.terminal_growth).abs() < 1e-6)
+            {
+                growths.push(cell.terminal_growth);
+            }
+        }
+        waccs.sort_by(|a, b| a.total_cmp(b));
+        growths.sort_by(|a, b| a.total_cmp(b));
+
+        let mut sens_card = div()
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .p_3()
+            .rounded_lg()
+            .bg(theme::bg_surface())
+            .border_1()
+            .border_color(theme::border_subtle())
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text_secondary())
+                            .child("敏感性安全边际二维矩阵（行 WACC × 列 永续增长率 g）"),
+                    )
+                    .child(div().text_xs().text_color(theme::text_muted()).child(
+                        if theme::is_red_up() {
+                            "▲ 红框/红字表示高于现价具安全边际，▼ 绿字表示低于现价，亮框为当前基准假设"
+                        } else {
+                            "▲ 绿字表示高于现价具安全边际，▼ 红字表示低于现价，亮框为当前基准假设"
+                        },
+                    )),
+            );
+
+        let min_matrix_w = 96.0 + (growths.len().max(1) as f32) * 118.0 + 24.0;
+        let mut sens_track = div()
+            .min_w(px(min_matrix_w))
+            .w_full()
+            .flex()
+            .flex_col()
+            .pb(px(theme::SCROLLBAR_GUTTER_PX));
+
+        let mut matrix_header = div()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .px_2()
+            .py_1p5()
+            .rounded_sm()
+            .bg(theme::bg_elevated())
+            .border_b_1()
+            .border_color(theme::border_strong())
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .font_family(theme::mono_font())
+            .text_color(theme::text_secondary())
+            .child(div().w(px(96.0)).flex_shrink_0().child("WACC \\ g"));
+
+        for &g in &growths {
+            matrix_header = matrix_header.child(
+                div()
+                    .flex_1()
+                    .min_w(px(108.0))
+                    .whitespace_nowrap()
+                    .text_right()
+                    .child(format!("g {:.2}%", g * 100.0)),
+            );
+        }
+        sens_track = sens_track.child(matrix_header);
+
+        for &w in &waccs {
+            let mut row_el = div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .py_1()
+                .border_b_1()
+                .border_color(theme::border_subtle())
+                .child(
+                    div()
+                        .w(px(96.0))
+                        .flex_shrink_0()
+                        .px_2()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .font_family(theme::mono_font())
+                        .text_color(theme::text_secondary())
+                        .whitespace_nowrap()
+                        .child(format!("W {:.1}%", w * 100.0)),
+                );
+
+            for &g in &growths {
+                let matched = res
+                    .sensitivity_matrix
+                    .iter()
+                    .find(|c| (c.wacc - w).abs() < 1e-6 && (c.terminal_growth - g).abs() < 1e-6);
+                if let Some(cell) = matched {
+                    let cell_p = cell.implied_share_price.to_f64().unwrap_or(0.0);
+                    let margin_pct = if cur_p > 0.0 {
+                        (cell_p - cur_p) / cur_p * 100.0
+                    } else {
+                        0.0
+                    };
+                    let (cell_bg, cell_fg, arrow) = if cur_p <= 0.0 {
+                        (theme::bg_elevated(), theme::text_primary(), "")
+                    } else if margin_pct >= 0.0 {
+                        (theme::gain_bg(), theme::gain_color(), "▲ ")
+                    } else {
+                        (theme::loss_bg(), theme::loss_color(), "▼ ")
+                    };
+                    let is_base = (cell.wacc * 100.0 - wacc_pct).abs() < 0.05
+                        && (cell.terminal_growth * 100.0 - terminal_pct).abs() < 0.05;
+
+                    row_el = row_el.child(
+                        div()
+                            .flex_1()
+                            .min_w(px(108.0))
+                            .overflow_hidden()
+                            .px_2()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(cell_bg)
+                            .border_1()
+                            .border_color(if is_base {
+                                theme::border_focus()
+                            } else {
+                                theme::border_subtle()
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_1()
+                            .text_xs()
+                            .font_family(theme::mono_font())
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .text_color(if is_base {
+                                        theme::accent_text()
+                                    } else {
+                                        theme::text_muted()
+                                    })
+                                    .font_weight(if is_base {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .child(if is_base {
+                                        "基准".to_string()
+                                    } else if cur_p > 0.0 {
+                                        format!("{arrow}{margin_pct:+.1}%")
+                                    } else {
+                                        "-".to_string()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_right()
+                                    .text_color(cell_fg)
+                                    .truncate()
+                                    .child(format!(
+                                        "{currency_symbol}{:.2}",
+                                        cell.implied_share_price
+                                    )),
+                            ),
+                    );
+                } else {
+                    row_el = row_el.child(
+                        div()
+                            .flex_1()
+                            .min_w(px(108.0))
+                            .px_2()
+                            .py_1p5()
+                            .text_xs()
+                            .text_right()
+                            .text_color(theme::text_muted())
+                            .child("-"),
+                    );
+                }
+            }
+            sens_track = sens_track.child(row_el);
+        }
+
+        let sens_scroll = div()
+            .w_full()
+            .min_w_0()
+            .overflow_x_scrollbar()
+            .id("dcf-sens-x-scroll")
+            .child(sens_track);
+
+        sens_card = sens_card.child(sens_scroll);
+        container = container.child(sens_card);
+    } else {
+        let dcf_state = if is_loading_dcf {
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_2()
+                .child(
+                    Spinner::new()
+                        .with_size(Size::Medium)
+                        .color(theme::accent_text()),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::text_primary())
+                        .child(format!("正在计算 {symbol} 两阶段 DCF 估值模型")),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child("正在拉取自由现金流、资产负债表净债务与股本数据..."),
+                )
+                .into_any_element()
+        } else if let Some(err) = dcf_error {
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_2p5()
+                .child(theme::icon_md(IconName::CircleAlert, theme::status_err()))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text_primary())
+                        .child(format!("{symbol} DCF 模型输入拉取失败")),
+                )
+                .child(
+                    div()
+                        .max_w(px(460.0))
+                        .text_xs()
+                        .text_color(theme::text_secondary())
+                        .child(err.to_string()),
+                )
+                .child(
+                    div()
+                        .id("btn-dcf-retry")
+                        .px_3()
+                        .py_1p5()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .bg(theme::accent_primary())
+                        .hover(|s| s.bg(theme::accent_hover()))
+                        .active(|s| s.bg(theme::accent_active()))
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::accent_on_fill())
+                        .on_click(move |_, _, cx| on_retry(cx))
+                        .child("重试拉取模型数据"),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_2p5()
+                .child(theme::icon_md(IconName::Calculator, theme::text_muted()))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text_primary())
+                        .child(format!("{symbol} 无法生成有效 DCF 估值")),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child("当前缺少基期自由现金流或 WACC 必须大于永续增长率 g。"),
+                )
+                .child(
+                    div()
+                        .id("btn-dcf-reload")
+                        .px_3()
+                        .py_1p5()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .bg(theme::button_surface())
+                        .border_1()
+                        .border_color(theme::border_strong())
+                        .hover(|s| s.bg(theme::button_surface_hover()))
+                        .active(|s| s.bg(theme::button_surface_active()))
+                        .text_xs()
+                        .text_color(theme::text_primary())
+                        .on_click(move |_, _, cx| on_retry(cx))
+                        .child("重新拉取财务数据"),
+                )
+                .into_any_element()
+        };
+
+        container = container.child(
+            div()
+                .p_6()
+                .rounded_lg()
+                .bg(theme::bg_surface())
+                .border_1()
+                .border_color(theme::border_subtle())
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(dcf_state),
+        );
+    }
+
+    // 5. 同业横向对比表（含加载态与空态）
+    if !peers.is_empty() {
+        let mut peer_card = div()
+            .p_3()
+            .rounded_lg()
+            .bg(theme::bg_surface())
+            .border_1()
+            .border_color(theme::border_subtle())
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text_secondary())
+                    .child("同业可比公司估值与盈利质量矩阵"),
+            );
+        let mut peer_track = div()
+            .min_w(px(640.0))
+            .w_full()
+            .flex()
+            .flex_col()
+            .pb(px(theme::SCROLLBAR_GUTTER_PX));
+        peer_track = peer_track.child(
+            div()
+                .flex()
+                .px_2()
+                .py_1p5()
+                .rounded_sm()
+                .bg(theme::bg_elevated())
+                .border_b_1()
+                .border_color(theme::border_strong())
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::text_secondary())
+                .child(
+                    div()
+                        .w(px(88.0))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .child("代码"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(88.0))
+                        .whitespace_nowrap()
+                        .text_right()
+                        .child("现价"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(88.0))
+                        .whitespace_nowrap()
+                        .text_right()
+                        .child("营收同比"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(88.0))
+                        .whitespace_nowrap()
+                        .text_right()
+                        .child("毛利率"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(88.0))
+                        .whitespace_nowrap()
+                        .text_right()
+                        .child("营业利润率"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(88.0))
+                        .whitespace_nowrap()
+                        .text_right()
+                        .child("市盈率 P/E"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(88.0))
+                        .whitespace_nowrap()
+                        .text_right()
+                        .child("EV/EBITDA"),
+                ),
+        );
+        for (idx, r) in peers.iter().enumerate() {
+            let row_region = MarketRegion::detect(&r.symbol, None, None);
+            let row_cur = row_region.default_currency_symbol();
+            let yoy_color = match r.revenue_yoy_pct {
+                Some(v) if v >= 0.0 => theme::market_gain_color(row_region),
+                Some(_) => theme::market_loss_color(row_region),
+                None => theme::text_muted(),
+            };
+            let yoy_text = match r.revenue_yoy_pct {
+                Some(v) if v >= 0.0 => format!("▲ {v:+.1}%"),
+                Some(v) => format!("▼ {v:+.1}%"),
+                None => "-".into(),
+            };
+            peer_track = peer_track.child(
+                div()
+                    .flex()
+                    .px_2()
+                    .py_1p5()
+                    .bg(if idx % 2 == 0 {
+                        theme::bg_surface()
+                    } else {
+                        theme::bg_root()
+                    })
+                    .border_b_1()
+                    .border_color(theme::border_subtle())
+                    .text_xs()
+                    .font_family(theme::mono_font())
+                    .text_color(theme::text_primary())
+                    .child(
+                        div()
+                            .w(px(88.0))
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text_primary())
+                            .child(r.symbol.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(88.0))
+                            .whitespace_nowrap()
+                            .text_right()
+                            .child(
+                                r.price
+                                    .map(|v| format!("{row_cur}{v:.2}"))
+                                    .unwrap_or_else(|| "-".into()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(88.0))
+                            .whitespace_nowrap()
+                            .text_right()
+                            .text_color(yoy_color)
+                            .child(yoy_text),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(88.0))
+                            .whitespace_nowrap()
+                            .text_right()
+                            .child(
+                                r.gross_margin_pct
+                                    .map(|v| format!("{v:.1}%"))
+                                    .unwrap_or_else(|| "-".into()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(88.0))
+                            .whitespace_nowrap()
+                            .text_right()
+                            .child(
+                                r.operating_margin_pct
+                                    .map(|v| format!("{v:.1}%"))
+                                    .unwrap_or_else(|| "-".into()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(88.0))
+                            .whitespace_nowrap()
+                            .text_right()
+                            .child(
+                                r.pe_ratio
+                                    .map(|v| format!("{v:.1}x"))
+                                    .unwrap_or_else(|| "-".into()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(88.0))
+                            .whitespace_nowrap()
+                            .text_right()
+                            .child(
+                                r.ev_to_ebitda
+                                    .map(|v| format!("{v:.1}x"))
+                                    .unwrap_or_else(|| "-".into()),
+                            ),
+                    ),
+            );
+        }
+        peer_card = peer_card.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .overflow_x_scrollbar()
+                .id("valuation-peers-x-scroll")
+                .child(peer_track),
+        );
+        container = container.child(peer_card);
+    } else {
+        let cb_peers = on_run_peers;
+        let peer_empty = div()
+            .p_4()
+            .rounded_lg()
+            .bg(theme::bg_surface())
+            .border_1()
+            .border_color(theme::border_subtle())
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .child(if is_loading_peers {
+                        Spinner::new()
+                            .with_size(Size::Small)
+                            .color(theme::accent_text())
+                            .into_any_element()
+                    } else {
+                        theme::icon_sm(IconName::Layers, theme::text_muted()).into_any_element()
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text_primary())
+                                    .child(if is_loading_peers {
+                                        "正在拉取自选股同业财务数据..."
+                                    } else {
+                                        "同业横向估值对标尚未执行"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child("点击右侧按钮，基于当前自选股标的实时计算 P/E、EV/EBITDA 与利润率横向矩阵。"),
+                            ),
+                    ),
+            )
+            .when(!is_loading_peers, |el| {
+                el.child(
+                    div()
+                        .id("btn-empty-run-peers")
+                        .px_3()
+                        .py_1p5()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .bg(theme::button_surface())
+                        .border_1()
+                        .border_color(theme::border_strong())
+                        .hover(|s| s.bg(theme::button_surface_hover()))
+                        .active(|s| s.bg(theme::button_surface_active()))
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::text_primary())
+                        .on_click(move |_, _, cx| cb_peers(cx))
+                        .child("立即对比自选股同业"),
+                )
+            });
+        container = container.child(peer_empty);
+    }
+
+    container
+}
+
+fn secondary_metric_row(label: &str, value: String) -> impl IntoElement {
+    div()
+        .flex_1()
+        .px_3()
+        .py_2()
+        .rounded_lg()
+        .bg(theme::bg_surface())
+        .border_1()
+        .border_color(theme::border_subtle())
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme::text_muted())
+                .child(label.to_string()),
+        )
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .font_family(theme::mono_font())
+                .text_color(theme::text_primary())
+                .child(value),
+        )
+}
+
+fn param_stepper(
+    label: &str,
+    value: String,
+    on_dec: impl Fn(&mut App) + 'static,
+    on_inc: impl Fn(&mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .px_2p5()
+        .py_1()
+        .rounded_md()
+        .bg(theme::bg_elevated())
+        .border_1()
+        .border_color(theme::border_subtle())
+        .text_xs()
+        .child(
+            div()
+                .text_color(theme::text_muted())
+                .child(format!("{label}:")),
+        )
+        .child(
+            div()
+                .id(gpui_kit::SharedString::from(format!("dec-{label}")))
+                .px_1p5()
+                .py_0p5()
+                .rounded_sm()
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::bg_hover()))
+                .active(|s| s.bg(theme::bg_active_tab()))
+                .text_color(theme::text_secondary())
+                .on_click(move |_, _, cx| on_dec(cx))
+                .child("−"),
+        )
+        .child(
+            div()
+                .font_family(theme::mono_font())
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::text_primary())
+                .child(value),
+        )
+        .child(
+            div()
+                .id(gpui_kit::SharedString::from(format!("inc-{label}")))
+                .px_1p5()
+                .py_0p5()
+                .rounded_sm()
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::bg_hover()))
+                .active(|s| s.bg(theme::bg_active_tab()))
+                .text_color(theme::text_secondary())
+                .on_click(move |_, _, cx| on_inc(cx))
+                .child("+"),
+        )
+}
