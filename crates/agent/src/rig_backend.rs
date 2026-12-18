@@ -1,10 +1,13 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use rig::DynModel;
 use rig::agent::MultiTurnStreamItem;
+use rig::completion::PromptError;
+use rig::error::ProviderError;
 use rig::message::ToolName;
 use rig::operation::Completion;
 use rig::prelude::*;
@@ -30,14 +33,17 @@ use folio_storage::StoragePool;
 
 use crate::backend::{AgentBackend, AgentEventSender};
 use crate::context::truncate_history_to_char_budget;
-use crate::events::{AgentEvent, PlanStepStatus, TokenUsage};
+use crate::events::{AgentEvent, PlanStepStatus, StatusNoticeEvent, TokenUsage};
 use crate::models::{
     AgentError, AgentOutcome, AgentRequest, ConnectionTestReport, LlmProviderConfig,
     LlmProviderKind, WorkspaceCommand,
 };
 use crate::output_store::ToolOutputStore;
+use crate::retry::{RetryDecision, RetryPolicy};
 use crate::tools::todo_tools::{build_preset_plan, format_plan_for_prompt};
-use crate::tools::{ApprovalGate, AutoApproveGate, ToolRuntimeEnv, build_rig_tools};
+use crate::tools::{
+    ApprovalGate, AutoApproveGate, ToolRuntimeEnv, build_rig_tools, mark_budget_soft_warning,
+};
 
 /// 基于 `rig =0.47.2` 的原生多模型 Agent 后端实现（严格禁用默认 `cli` feature）。
 pub struct RigBackend {
@@ -404,7 +410,11 @@ pub async fn run_lightweight_completion(
     secret: Option<&SecretString>,
     system_prompt: &str,
     user_prompt: &str,
+    cancel: CancellationToken,
 ) -> Result<String, AgentError> {
+    if cancel.is_cancelled() {
+        return Err(AgentError::Cancelled);
+    }
     if cfg.kind == LlmProviderKind::MockDemo {
         return Err(AgentError::Provider(
             "MockDemo lightweight tasks should be handled offline".to_string(),
@@ -412,13 +422,129 @@ pub async fn run_lightweight_completion(
     }
     let model = build_dyn_model(cfg, secret)?;
     let agent = AgentBuilder::new(model).preamble(system_prompt).build();
-    let resp = agent
-        .prompt(user_prompt)
-        .max_turns(1)
-        .run()
-        .await
-        .map_err(|e| AgentError::Provider(e.to_string()))?;
-    Ok(strip_think_blocks(&resp.output()))
+    let policy = RetryPolicy::default();
+    let req_timeout = Duration::from_secs(45);
+    let mut attempt = 0u32;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(AgentError::Cancelled);
+        }
+        attempt += 1;
+        let call_fut =
+            tokio::time::timeout(req_timeout, agent.prompt(user_prompt).max_turns(1).run());
+        let outcome = tokio::select! {
+            _ = cancel.cancelled() => return Err(AgentError::Cancelled),
+            res = call_fut => res,
+        };
+
+        match outcome {
+            Ok(Ok(resp)) => return Ok(strip_think_blocks(&resp.output())),
+            Ok(Err(err)) => {
+                let decision = RetryDecision::from_prompt_error(&err);
+                if decision.retryable && attempt < policy.max_attempts {
+                    tracing::warn!(
+                        attempt,
+                        max_attempts = policy.max_attempts,
+                        error = %err,
+                        "lightweight LLM request failed; retrying with exponential backoff"
+                    );
+                    policy.wait(attempt, decision.retry_after, &cancel).await?;
+                    continue;
+                }
+                return Err(map_prompt_error(&err));
+            }
+            Err(_) => {
+                if attempt < policy.max_attempts {
+                    tracing::warn!(
+                        attempt,
+                        max_attempts = policy.max_attempts,
+                        "lightweight LLM request timed out; retrying"
+                    );
+                    policy.wait(attempt, None, &cancel).await?;
+                    continue;
+                }
+                return Err(AgentError::TimedOut(req_timeout.as_secs()));
+            }
+        }
+    }
+}
+
+/// 将 `rig` 的错误映射为领域错误，保留认证、模型不存在、限流、预算与载荷异常语义。
+pub(crate) fn map_prompt_error(err: &PromptError) -> AgentError {
+    match err {
+        PromptError::Cancelled { .. } => return AgentError::Cancelled,
+        PromptError::MaxTurns { max_turns, .. } => {
+            return AgentError::BudgetOrContextExceeded(format!(
+                "reached max turns limit ({max_turns})"
+            ));
+        }
+        PromptError::Provider(pe) => {
+            if matches!(pe, ProviderError::InvalidAuthentication(_)) {
+                return AgentError::AuthenticationFailed(pe.to_string());
+            }
+            if matches!(pe, ProviderError::Json(_)) {
+                return AgentError::InvalidModelPayload(pe.to_string());
+            }
+            if let ProviderError::Stalled(d) = pe {
+                return AgentError::TimedOut(d.as_secs().max(1));
+            }
+            if let Some(status) = pe.provider_response_status().map(|s| s.as_u16()) {
+                match status {
+                    401 | 403 => return AgentError::AuthenticationFailed(pe.to_string()),
+                    404 => return AgentError::ModelNotFound(pe.to_string()),
+                    429 => return AgentError::RateLimited(pe.to_string()),
+                    413 => return AgentError::BudgetOrContextExceeded(pe.to_string()),
+                    _ => {}
+                }
+            }
+        }
+        PromptError::Report(report) => {
+            if let Some(status) = report.http_status {
+                match status {
+                    401 | 403 => return AgentError::AuthenticationFailed(report.to_string()),
+                    404 => return AgentError::ModelNotFound(report.to_string()),
+                    429 => return AgentError::RateLimited(report.to_string()),
+                    413 => return AgentError::BudgetOrContextExceeded(report.to_string()),
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+
+    let msg = err.to_string();
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("unauthorized")
+        || lower.contains("invalid_api_key")
+        || lower.contains("invalid authentication")
+    {
+        return AgentError::AuthenticationFailed(msg);
+    }
+    if lower.contains("model_not_found")
+        || lower.contains("model not found")
+        || lower.contains("404")
+    {
+        return AgentError::ModelNotFound(msg);
+    }
+    if lower.contains("429") || lower.contains("rate limit") || lower.contains("too many requests")
+    {
+        return AgentError::RateLimited(msg);
+    }
+    if lower.contains("context")
+        || lower.contains("max_tokens")
+        || lower.contains("too many tokens")
+    {
+        return AgentError::BudgetOrContextExceeded(msg);
+    }
+    if lower.contains("timed out") || lower.contains("timeout") || lower.contains("stalled") {
+        return AgentError::TimedOut(30);
+    }
+    if lower.contains("json") || lower.contains("deserialize") {
+        return AgentError::InvalidModelPayload(msg);
+    }
+    AgentError::Provider(msg)
 }
 
 /// 对任意 BYOK LLM 配置执行三项真实连接自检（研发计划 5.1.2 节）：
@@ -427,6 +553,7 @@ pub async fn test_provider_connection(
     cfg: &LlmProviderConfig,
     secret: Option<&SecretString>,
 ) -> ConnectionTestReport {
+    let probe_timeout = Duration::from_secs(25);
     let model = match build_dyn_model(cfg, secret) {
         Ok(m) => m,
         Err(err) => {
@@ -443,50 +570,67 @@ pub async fn test_provider_connection(
         }
     };
 
-    // 1. 基础文本生成测试
+    // 1. 基础文本生成测试（带 25s 超时保护）
     let text_agent = AgentBuilder::new(model.clone())
         .preamble("Reply concisely with OK.")
         .build();
-    let (text_ok, text_detail) = match text_agent
-        .prompt("Ping. Reply OK.")
-        .max_turns(1)
-        .run()
-        .await
+    let (text_ok, text_detail) = match tokio::time::timeout(
+        probe_timeout,
+        text_agent.prompt("Ping. Reply OK.").max_turns(1).run(),
+    )
+    .await
     {
-        Ok(resp) => (
+        Ok(Ok(resp)) => (
             true,
             format!(
                 "OK: {}",
                 resp.output().trim().chars().take(48).collect::<String>()
             ),
         ),
-        Err(err) => (false, err.to_string()),
+        Ok(Err(err)) => (false, err.to_string()),
+        Err(_) => (
+            false,
+            format!("Probe timed out after {}s", probe_timeout.as_secs()),
+        ),
     };
 
-    // 2. 流式输出测试
-    let mut got_stream_item = false;
-    let mut stream = text_agent.prompt("Reply STREAM_OK.").max_turns(1).stream();
-    let mut stream_err = None;
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(MultiTurnStreamItem::StreamAssistantItem(_))
-            | Ok(MultiTurnStreamItem::FinalResponse(_)) => {
-                got_stream_item = true;
+    // 2. 流式输出测试（带 25s 超时保护）
+    let (streaming_ok, streaming_detail) = match tokio::time::timeout(probe_timeout, async {
+        let mut got_stream_item = false;
+        let mut stream = text_agent.prompt("Reply STREAM_OK.").max_turns(1).stream();
+        let mut stream_err = None;
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(MultiTurnStreamItem::StreamAssistantItem(_))
+                | Ok(MultiTurnStreamItem::FinalResponse(_)) => {
+                    got_stream_item = true;
+                }
+                Err(err) => {
+                    stream_err = Some(err.to_string());
+                    break;
+                }
+                _ => {}
             }
-            Err(err) => {
-                stream_err = Some(err.to_string());
-                break;
-            }
-            _ => {}
         }
-    }
-    let (streaming_ok, streaming_detail) = match stream_err {
-        Some(err) => (false, err),
-        None if got_stream_item => (true, "Streaming chunks received".to_string()),
-        None => (false, "No streaming items emitted".to_string()),
+        match stream_err {
+            Some(err) => (false, err),
+            None if got_stream_item => (true, "Streaming chunks received".to_string()),
+            None => (false, "No streaming items emitted".to_string()),
+        }
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => (
+            false,
+            format!(
+                "Streaming probe timed out after {}s",
+                probe_timeout.as_secs()
+            ),
+        ),
     };
 
-    // 3. Tool Calling 兼容性测试
+    // 3. Tool Calling 兼容性测试（带 25s 超时保护）
     let called = Arc::new(AtomicBool::new(false));
     let called_flag = Arc::clone(&called);
     let ping_tool = DynamicTool::new(
@@ -513,23 +657,33 @@ pub async fn test_provider_connection(
         .dynamic_tool(ping_tool)
         .build();
 
-    let (tool_calling_ok, tool_calling_detail) = match tool_agent
-        .prompt("Call echo_ping with message='hello'.")
-        .max_turns(3)
-        .run()
-        .await
+    let (tool_calling_ok, tool_calling_detail) = match tokio::time::timeout(
+        probe_timeout,
+        tool_agent
+            .prompt("Call echo_ping with message='hello'.")
+            .max_turns(3)
+            .run(),
+    )
+    .await
     {
-        Ok(_) if called.load(Ordering::SeqCst) => {
+        Ok(Ok(_)) if called.load(Ordering::SeqCst) => {
             (true, "Tool call executed successfully".to_string())
         }
-        Ok(resp) => (
+        Ok(Ok(resp)) => (
             false,
             format!(
                 "Model replied without invoking tool: {}",
                 resp.output().chars().take(60).collect::<String>()
             ),
         ),
-        Err(err) => (false, err.to_string()),
+        Ok(Err(err)) => (false, err.to_string()),
+        Err(_) => (
+            false,
+            format!(
+                "Tool calling probe timed out after {}s",
+                probe_timeout.as_secs()
+            ),
+        ),
     };
 
     ConnectionTestReport {
@@ -604,22 +758,144 @@ impl AgentBackend for RigBackend {
 
         let _ = events.send(AgentEvent::PlanUpdated(initial_plan));
 
-        let tools = build_rig_tools(env, request.provider.kind);
+        let tools = build_rig_tools(Arc::clone(&env), request.provider.kind);
         let agent = AgentBuilder::new(model)
             .name("folio-research-agent")
             .preamble(&full_preamble)
             .dynamic_tools(tools)
             .build();
 
-        let mut stream = agent
-            .prompt(&request.prompt)
-            .max_turns(request.budget.max_turns.max(1))
-            .stream();
+        let stream_outcome = drive_multi_turn_stream(
+            || {
+                agent
+                    .prompt(&request.prompt)
+                    .max_turns(request.budget.max_turns.max(1))
+                    .stream()
+            },
+            &request,
+            &env,
+            &events,
+            &cancel,
+            RetryPolicy::default(),
+        )
+        .await?;
 
-        let mut accumulated_text = String::new();
-        let mut final_response_fallback = String::new();
-        let mut usage = TokenUsage::default();
+        let edited = plan_edited_by_agent.load(Ordering::SeqCst);
+        let used_tools = tool_calls_used.load(Ordering::SeqCst);
+        let has_artifacts = created_artifact_ids
+            .lock()
+            .map(|g| !g.is_empty())
+            .unwrap_or(false);
+
+        if let Ok(mut guard) = current_plan.lock() {
+            for step in &mut guard.steps {
+                if stream_outcome.graceful_truncated {
+                    if matches!(
+                        step.status,
+                        PlanStepStatus::InProgress | PlanStepStatus::Pending
+                    ) {
+                        step.status = PlanStepStatus::Skipped;
+                        if step.detail.is_none() {
+                            step.detail = Some("受预算/上限约束提前收敛".to_string());
+                        }
+                    }
+                } else if edited {
+                    if matches!(step.status, PlanStepStatus::InProgress) {
+                        step.status = PlanStepStatus::Done;
+                    }
+                } else if matches!(step.status, PlanStepStatus::InProgress) {
+                    step.status = PlanStepStatus::Done;
+                } else if matches!(step.status, PlanStepStatus::Pending) {
+                    if used_tools > 0 && has_artifacts {
+                        step.status = PlanStepStatus::Done;
+                    } else {
+                        step.status = PlanStepStatus::Skipped;
+                    }
+                }
+            }
+            let _ = events.send(AgentEvent::PlanUpdated(guard.clone()));
+        }
+
+        let artifact_ids = created_artifact_ids
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+
+        Ok(AgentOutcome {
+            session_id: request.session_id,
+            final_text: stream_outcome.final_text,
+            artifact_ids,
+            tokens_used: stream_outcome.usage.total_tokens,
+            tool_calls_used: used_tools,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StreamRunOutcome {
+    pub(crate) final_text: String,
+    pub(crate) usage: TokenUsage,
+    pub(crate) graceful_truncated: bool,
+}
+
+fn has_recoverable_research_state(
+    attempt_text: &str,
+    attempt_fallback: &str,
+    env: &ToolRuntimeEnv,
+) -> bool {
+    if !attempt_text.trim().is_empty() || !attempt_fallback.trim().is_empty() {
+        return true;
+    }
+    let has_arts = env
+        .created_artifact_ids
+        .lock()
+        .map(|g| !g.is_empty())
+        .unwrap_or(false);
+    let has_evs = env
+        .session_evidences
+        .lock()
+        .map(|g| !g.is_empty())
+        .unwrap_or(false);
+    has_arts || has_evs || env.tool_calls_used.load(Ordering::SeqCst) > 0
+}
+
+fn build_graceful_recovery_suffix(env: &ToolRuntimeEnv, reason: &str) -> String {
+    let art_count = env
+        .created_artifact_ids
+        .lock()
+        .map(|g| g.len())
+        .unwrap_or(0);
+    let ev_count = env.session_evidences.lock().map(|g| g.len()).unwrap_or(0);
+    let tools_used = env.tool_calls_used.load(Ordering::SeqCst);
+    format!(
+        "\n\n---\n**[优雅收敛说明]** {reason}。系统已保留本轮已完成的 {tools_used} 次工具调用、{ev_count} 条可核验数据证据与 {art_count} 份工作区产物，可在右侧 Artifacts 面板继续查看或基于现有进度追问。"
+    )
+}
+
+pub(crate) async fn drive_multi_turn_stream<F, S>(
+    mut make_stream: F,
+    request: &AgentRequest,
+    env: &ToolRuntimeEnv,
+    events: &AgentEventSender,
+    cancel: &CancellationToken,
+    policy: RetryPolicy,
+) -> Result<StreamRunOutcome, AgentError>
+where
+    F: FnMut() -> S,
+    S: Stream<Item = Result<MultiTurnStreamItem, PromptError>> + Unpin,
+{
+    let mut attempt = 0u32;
+
+    'run: loop {
+        attempt += 1;
+        // 每次尝试独立的状态，重试前确保未对外输出且清零局部计数器，防止重复输出/重复计费。
+        let mut attempt_text = String::new();
+        let mut attempt_fallback = String::new();
+        let mut attempt_had_output = false;
+        let mut attempt_usage = TokenUsage::default();
         let mut think_splitter = ThinkTagSplitter::default();
+
+        let mut stream = make_stream();
 
         loop {
             let next_item = tokio::select! {
@@ -636,6 +912,7 @@ impl AgentBackend for RigBackend {
                     StreamEvent::Reasoning { text, .. },
                 ))) => {
                     if !text.is_empty() {
+                        attempt_had_output = true;
                         let _ = events.send(AgentEvent::ReasoningDelta(text));
                     }
                 }
@@ -643,6 +920,10 @@ impl AgentBackend for RigBackend {
                     text,
                     ..
                 }))) => {
+                    if !text.is_empty() {
+                        // 即使标签切分暂存部分前缀，只要收到上游正文片就锁定本次尝试不可整轮重放。
+                        attempt_had_output = true;
+                    }
                     for (is_think, chunk) in think_splitter.push(&text) {
                         if chunk.is_empty() {
                             continue;
@@ -650,44 +931,152 @@ impl AgentBackend for RigBackend {
                         if is_think {
                             let _ = events.send(AgentEvent::ReasoningDelta(chunk));
                         } else {
-                            accumulated_text.push_str(&chunk);
+                            attempt_text.push_str(&chunk);
                             let _ = events.send(AgentEvent::TextDelta(chunk));
                         }
                     }
                 }
                 Ok(MultiTurnStreamItem::CompletionCall(call)) => {
-                    usage.input_tokens += call.usage.input_tokens.unwrap_or(0);
-                    usage.output_tokens += call.usage.output_tokens.unwrap_or(0);
-                    usage.total_tokens = usage.input_tokens + usage.output_tokens;
-                    usage.tool_calls_used = tool_calls_used.load(Ordering::SeqCst);
-                    let _ = events.send(AgentEvent::UsageUpdated(usage.clone()));
+                    attempt_had_output = true;
+                    attempt_usage.input_tokens += call.usage.input_tokens.unwrap_or(0);
+                    attempt_usage.output_tokens += call.usage.output_tokens.unwrap_or(0);
+                    attempt_usage.total_tokens =
+                        attempt_usage.input_tokens + attempt_usage.output_tokens;
+                    attempt_usage.tool_calls_used = env.tool_calls_used.load(Ordering::SeqCst);
+                    let _ = events.send(AgentEvent::UsageUpdated(attempt_usage.clone()));
 
-                    if usage.total_tokens > request.budget.max_total_tokens {
+                    let max_tok = request.budget.max_total_tokens;
+                    if max_tok > 0
+                        && (attempt_usage.total_tokens * 100) >= (max_tok * 85)
+                        && mark_budget_soft_warning(&request.session_id)
+                    {
+                        let _ = events.send(AgentEvent::StatusNotice(StatusNoticeEvent {
+                            stage: "budget_warning".to_string(),
+                            message: format!(
+                                "Token 用量已达 {}/{}（>=85%），已提示模型收敛输出",
+                                attempt_usage.total_tokens, max_tok
+                            ),
+                            retry_attempt: None,
+                            retry_max_attempts: None,
+                        }));
+                    }
+
+                    if max_tok > 0 && attempt_usage.total_tokens > max_tok {
+                        if has_recoverable_research_state(&attempt_text, &attempt_fallback, env) {
+                            for (is_think, chunk) in think_splitter.finish() {
+                                if !chunk.is_empty() && !is_think {
+                                    attempt_text.push_str(&chunk);
+                                    let _ = events.send(AgentEvent::TextDelta(chunk));
+                                }
+                            }
+                            let reason = format!(
+                                "已触及单轮 Token 预算上限 ({} / {})",
+                                attempt_usage.total_tokens, max_tok
+                            );
+                            let suffix = build_graceful_recovery_suffix(env, &reason);
+                            let _ = events.send(AgentEvent::StatusNotice(StatusNoticeEvent {
+                                stage: "graceful_recovery".to_string(),
+                                message: format!("{reason}，已保留已有产物与证据并收敛总结"),
+                                retry_attempt: None,
+                                retry_max_attempts: None,
+                            }));
+                            let _ = events.send(AgentEvent::TextDelta(suffix.clone()));
+                            let base = if !attempt_text.is_empty() {
+                                attempt_text
+                            } else {
+                                attempt_fallback
+                            };
+                            return Ok(StreamRunOutcome {
+                                final_text: format!("{base}{suffix}"),
+                                usage: attempt_usage,
+                                graceful_truncated: true,
+                            });
+                        }
                         return Err(AgentError::BudgetOrContextExceeded(format!(
                             "token usage {} exceeded budget {}",
-                            usage.total_tokens, request.budget.max_total_tokens
+                            attempt_usage.total_tokens, max_tok
                         )));
                     }
                 }
                 Ok(MultiTurnStreamItem::FinalResponse(resp)) => {
+                    attempt_had_output = true;
                     if !resp.output().is_empty() {
-                        final_response_fallback = resp.output().to_string();
+                        attempt_fallback = resp.output().to_string();
                     }
+                }
+                Ok(
+                    MultiTurnStreamItem::ToolCall { .. }
+                    | MultiTurnStreamItem::ToolExecutionStarted { .. }
+                    | MultiTurnStreamItem::ToolResultItem { .. }
+                    | MultiTurnStreamItem::ToolExecutionCommitted { .. }
+                    | MultiTurnStreamItem::ToolResult { .. },
+                ) => {
+                    // 工具已经实际执行或提交，重试会重复副作用，因此锁定不再整轮重试。
+                    attempt_had_output = true;
                 }
                 Ok(_) => {}
                 Err(err) => {
-                    let msg = err.to_string();
-                    let lower = msg.to_lowercase();
-                    if lower.contains("429") || lower.contains("rate limit") {
-                        return Err(AgentError::RateLimited(msg));
+                    let decision = RetryDecision::from_prompt_error(&err);
+                    if decision.retryable && attempt < policy.max_attempts && !attempt_had_output {
+                        let next_attempt = attempt + 1;
+                        let _ = events.send(AgentEvent::StatusNotice(StatusNoticeEvent {
+                            stage: "retrying".to_string(),
+                            message: format!(
+                                "上游模型连接波动或限流，正在进行第 {next_attempt}/{} 次重试...",
+                                policy.max_attempts
+                            ),
+                            retry_attempt: Some(next_attempt),
+                            retry_max_attempts: Some(policy.max_attempts),
+                        }));
+                        tracing::warn!(
+                            attempt,
+                            max_attempts = policy.max_attempts,
+                            error = %err,
+                            "LLM stream failed before producing output; retrying with exponential backoff"
+                        );
+                        policy.wait(attempt, decision.retry_after, cancel).await?;
+                        continue 'run;
                     }
-                    if lower.contains("context") || lower.contains("token") {
-                        return Err(AgentError::BudgetOrContextExceeded(msg));
+
+                    // 多轮中途已有实质产出时遭遇可重试瞬断或 MaxTurns，保留前序研究结果并优雅收尾。
+                    let is_recoverable_midrun = attempt_had_output
+                        && (decision.retryable || matches!(err, PromptError::MaxTurns { .. }))
+                        && has_recoverable_research_state(&attempt_text, &attempt_fallback, env);
+
+                    if is_recoverable_midrun {
+                        for (is_think, chunk) in think_splitter.finish() {
+                            if !chunk.is_empty() && !is_think {
+                                attempt_text.push_str(&chunk);
+                                let _ = events.send(AgentEvent::TextDelta(chunk));
+                            }
+                        }
+                        let reason = match &err {
+                            PromptError::MaxTurns { max_turns, .. } => {
+                                format!("已达最大轮次预算 ({max_turns} 轮)")
+                            }
+                            _ => format!("多轮推演中途遭遇上游限制或断流 ({err})"),
+                        };
+                        let suffix = build_graceful_recovery_suffix(env, &reason);
+                        let _ = events.send(AgentEvent::StatusNotice(StatusNoticeEvent {
+                            stage: "graceful_recovery".to_string(),
+                            message: format!("{reason}，已自动保留前序研究成果"),
+                            retry_attempt: None,
+                            retry_max_attempts: None,
+                        }));
+                        let _ = events.send(AgentEvent::TextDelta(suffix.clone()));
+                        let base = if !attempt_text.is_empty() {
+                            attempt_text
+                        } else {
+                            attempt_fallback
+                        };
+                        return Ok(StreamRunOutcome {
+                            final_text: format!("{base}{suffix}"),
+                            usage: attempt_usage,
+                            graceful_truncated: true,
+                        });
                     }
-                    if lower.contains("json") || lower.contains("deserialize") {
-                        return Err(AgentError::InvalidModelPayload(msg));
-                    }
-                    return Err(AgentError::Provider(msg));
+
+                    return Err(map_prompt_error(&err));
                 }
             }
         }
@@ -699,46 +1088,22 @@ impl AgentBackend for RigBackend {
             if is_think {
                 let _ = events.send(AgentEvent::ReasoningDelta(chunk));
             } else {
-                accumulated_text.push_str(&chunk);
+                attempt_text.push_str(&chunk);
                 let _ = events.send(AgentEvent::TextDelta(chunk));
             }
         }
 
-        let final_text = if !accumulated_text.is_empty() {
-            accumulated_text
+        let final_text = if !attempt_text.is_empty() {
+            attempt_text
         } else {
-            final_response_fallback
+            attempt_fallback
         };
 
-        let edited = plan_edited_by_agent.load(Ordering::SeqCst);
-        if let Ok(mut guard) = current_plan.lock() {
-            for step in &mut guard.steps {
-                if edited {
-                    if matches!(step.status, PlanStepStatus::InProgress) {
-                        step.status = PlanStepStatus::Done;
-                    }
-                } else if matches!(
-                    step.status,
-                    PlanStepStatus::InProgress | PlanStepStatus::Pending
-                ) {
-                    step.status = PlanStepStatus::Done;
-                }
-            }
-            let _ = events.send(AgentEvent::PlanUpdated(guard.clone()));
-        }
-
-        let artifact_ids = created_artifact_ids
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-
-        Ok(AgentOutcome {
-            session_id: request.session_id,
+        return Ok(StreamRunOutcome {
             final_text,
-            artifact_ids,
-            tokens_used: usage.total_tokens,
-            tool_calls_used: tool_calls_used.load(Ordering::SeqCst),
-        })
+            usage: attempt_usage,
+            graceful_truncated: false,
+        });
     }
 }
 
@@ -802,4 +1167,361 @@ fn longest_tag_prefix_suffix(haystack: &str, tag: &str) -> usize {
         }
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use futures_util::stream;
+    use rig::agent::MultiTurnStreamItem;
+    use rig::completion::PromptError;
+    use rig::error::ProviderError;
+    use rig::http_client::StatusCode;
+    use rig::run::response::{CompletionCall, PromptResponse};
+    use rig::streaming::{Item, Part, StreamEvent};
+    use serde_json::json;
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+
+    use folio_credentials::CredentialRef;
+    use folio_finance::{DataOriginKind, MockFinancialProvider};
+    use folio_sandbox::{PythonSandbox, RuntimeManager, SandboxConfig};
+    use folio_storage::StoragePool;
+
+    use super::{
+        ThinkTagSplitter, drive_multi_turn_stream, map_prompt_error, run_lightweight_completion,
+    };
+    use crate::events::{AgentEvent, ResearchPlan};
+    use crate::models::{
+        AgentError, AgentRequest, BudgetPolicy, LlmProviderConfig, LlmProviderKind,
+    };
+    use crate::output_store::ToolOutputStore;
+    use crate::retry::RetryPolicy;
+    use crate::tools::{AutoApproveGate, ToolRuntimeEnv, make_evidence};
+
+    async fn make_test_env_and_req(
+        session_id: &str,
+        budget: BudgetPolicy,
+    ) -> (Arc<ToolRuntimeEnv>, AgentRequest) {
+        let storage = StoragePool::connect_in_memory().await.unwrap();
+        let finance: Arc<dyn folio_finance::FinancialDataProvider> =
+            Arc::new(MockFinancialProvider::new());
+        let sandbox = Arc::new(
+            PythonSandbox::new(
+                RuntimeManager::default_runtime_dir(),
+                SandboxConfig::default(),
+            )
+            .unwrap(),
+        );
+        let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
+        let (evt_tx, _evt_rx) = mpsc::unbounded_channel();
+        let env = Arc::new(ToolRuntimeEnv {
+            session_id: session_id.to_string(),
+            kernel_session_id: format!("kernel-{session_id}"),
+            finance,
+            storage,
+            sandbox,
+            output_store: Arc::new(ToolOutputStore::default()),
+            workspace_tx: ws_tx,
+            event_tx: evt_tx,
+            cancel: CancellationToken::new(),
+            budget: budget.clone(),
+            tool_calls_used: Arc::new(AtomicU32::new(0)),
+            created_artifact_ids: Arc::new(Mutex::new(Vec::new())),
+            approval_gate: Arc::new(AutoApproveGate),
+            current_plan: Arc::new(Mutex::new(ResearchPlan::default())),
+            plan_edited_by_agent: Arc::new(AtomicBool::new(false)),
+            session_evidences: Arc::new(Mutex::new(Vec::new())),
+        });
+
+        let req = AgentRequest {
+            session_id: session_id.to_string(),
+            kernel_session_id: format!("kernel-{session_id}"),
+            prompt: "Analyze NVDA".to_string(),
+            active_symbol: Some("NVDA".to_string()),
+            watchlist_symbols: vec!["NVDA".to_string()],
+            active_skill: None,
+            history_messages: Vec::new(),
+            provider: LlmProviderConfig {
+                id: "test".to_string(),
+                kind: LlmProviderKind::OpenAi,
+                display_name: "Test".to_string(),
+                base_url: None,
+                model: "gpt-4.1".to_string(),
+                credential_ref: CredentialRef::llm_provider("test").unwrap(),
+                anthropic_version: None,
+            },
+            budget,
+            system_preamble: String::new(),
+        };
+        (env, req)
+    }
+
+    fn text_item(s: &str) -> MultiTurnStreamItem {
+        MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Text {
+            part: Part::new(0),
+            text: s.to_string(),
+        }))
+    }
+
+    fn completion_call_item(input_tokens: u64, output_tokens: u64) -> MultiTurnStreamItem {
+        let usage: rig::completion::Usage = serde_json::from_value(json!({
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "total_tokens": input_tokens + output_tokens
+        }))
+        .unwrap();
+        MultiTurnStreamItem::CompletionCall(CompletionCall::new(0, usage, serde_json::Value::Null))
+    }
+
+    #[tokio::test]
+    async fn stream_retries_before_first_chunk_without_duplicating_text() {
+        let (env, req) = make_test_env_and_req("sess-retry-1", BudgetPolicy::default()).await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let attempts = Arc::new(AtomicU32::new(0));
+        let policy = RetryPolicy {
+            max_attempts: 3,
+            base_delay: Duration::from_millis(2),
+            max_delay: Duration::from_millis(5),
+        };
+
+        let attempts_c = Arc::clone(&attempts);
+        let outcome = drive_multi_turn_stream(
+            move || {
+                let n = attempts_c.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    stream::iter(vec![Err(PromptError::Provider(ProviderError::Truncated))])
+                } else {
+                    stream::iter(vec![
+                        Ok(text_item("<thi")),
+                        Ok(text_item("nk>思考过程</think>最终结论：")),
+                        Ok(text_item("NVDA 营收稳健。")),
+                        Ok(completion_call_item(120, 30)),
+                    ])
+                }
+            },
+            &req,
+            &env,
+            &tx,
+            &cancel,
+            policy,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(!outcome.graceful_truncated);
+        assert_eq!(outcome.final_text, "最终结论：NVDA 营收稳健。");
+        assert_eq!(outcome.usage.total_tokens, 150);
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AgentEvent::StatusNotice(n) if n.stage == "retrying" && n.retry_attempt == Some(2)
+        )));
+    }
+
+    #[tokio::test]
+    async fn stream_does_not_retry_after_partial_output_and_recovers_gracefully() {
+        let (env, req) = make_test_env_and_req("sess-partial-1", BudgetPolicy::default()).await;
+        env.session_evidences.lock().unwrap().push(make_evidence(
+            "NVDA",
+            "spot_price",
+            "158.37",
+            Some("USD".into()),
+            Some("SPOT".into()),
+            None,
+            None,
+            "Mock",
+            "quote",
+            DataOriginKind::LiveQuote,
+        ));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let attempts = Arc::new(AtomicU32::new(0));
+        let policy = RetryPolicy {
+            max_attempts: 4,
+            base_delay: Duration::from_millis(2),
+            max_delay: Duration::from_millis(5),
+        };
+
+        let attempts_c = Arc::clone(&attempts);
+        let outcome = drive_multi_turn_stream(
+            move || {
+                attempts_c.fetch_add(1, Ordering::SeqCst);
+                stream::iter(vec![
+                    Ok(text_item("已获取 NVDA 现价。")),
+                    Err(PromptError::Provider(ProviderError::Stalled(
+                        Duration::from_secs(10),
+                    ))),
+                ])
+            },
+            &req,
+            &env,
+            &tx,
+            &cancel,
+            policy,
+        )
+        .await
+        .unwrap();
+
+        // 已输出部分文本后绝不重试，避免重复输出；且自动收敛保留已产出内容。
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(outcome.graceful_truncated);
+        assert!(outcome.final_text.contains("已获取 NVDA 现价。"));
+        assert!(outcome.final_text.contains("[优雅收敛说明]"));
+
+        let mut has_recovery_notice = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let AgentEvent::StatusNotice(n) = ev
+                && n.stage == "graceful_recovery"
+            {
+                has_recovery_notice = true;
+            }
+        }
+        assert!(has_recovery_notice);
+    }
+
+    #[tokio::test]
+    async fn final_response_marks_attempt_had_output_preventing_retry() {
+        let (env, req) = make_test_env_and_req("sess-final-1", BudgetPolicy::default()).await;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let attempts = Arc::new(AtomicU32::new(0));
+
+        let attempts_c = Arc::clone(&attempts);
+        let res = drive_multi_turn_stream(
+            move || {
+                attempts_c.fetch_add(1, Ordering::SeqCst);
+                let resp = PromptResponse::new("final summary", Default::default());
+                stream::iter(vec![
+                    Ok(MultiTurnStreamItem::FinalResponse(resp)),
+                    Err(PromptError::Provider(ProviderError::Truncated)),
+                ])
+            },
+            &req,
+            &env,
+            &tx,
+            &cancel,
+            RetryPolicy::default(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(res.graceful_truncated);
+        assert!(res.final_text.contains("final summary"));
+    }
+
+    #[tokio::test]
+    async fn token_budget_soft_warning_and_graceful_hard_limit() {
+        let budget = BudgetPolicy {
+            max_total_tokens: 100,
+            ..BudgetPolicy::default()
+        };
+        let (env, req) = make_test_env_and_req("sess-budget-1", budget).await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+
+        let outcome = drive_multi_turn_stream(
+            || {
+                stream::iter(vec![
+                    Ok(text_item("初步估值结论")),
+                    Ok(completion_call_item(70, 20)), // 90 >= 85% 触发软告警
+                    Ok(completion_call_item(20, 10)), // 累计 120 > 100 触发硬阈值收敛
+                ])
+            },
+            &req,
+            &env,
+            &tx,
+            &cancel,
+            RetryPolicy::default(),
+        )
+        .await
+        .unwrap();
+
+        assert!(outcome.graceful_truncated);
+        assert!(outcome.final_text.contains("初步估值结论"));
+        assert!(outcome.final_text.contains("Token 预算上限"));
+
+        let mut stages = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let AgentEvent::StatusNotice(n) = ev {
+                stages.push(n.stage);
+            }
+        }
+        assert!(stages.contains(&"budget_warning".to_string()));
+        assert!(stages.contains(&"graceful_recovery".to_string()));
+    }
+
+    #[test]
+    fn think_tag_splitter_and_error_mapper_behave_accurately() {
+        let mut splitter = ThinkTagSplitter::default();
+        let mut think = String::new();
+        let mut body = String::new();
+        for piece in ["前", "言<th", "ink>内", "部推理</t", "hink>后", "续"] {
+            for (is_t, chunk) in splitter.push(piece) {
+                if is_t {
+                    think.push_str(&chunk);
+                } else {
+                    body.push_str(&chunk);
+                }
+            }
+        }
+        for (is_t, chunk) in splitter.finish() {
+            if is_t {
+                think.push_str(&chunk);
+            } else {
+                body.push_str(&chunk);
+            }
+        }
+        assert_eq!(think, "内部推理");
+        assert_eq!(body, "前言后续");
+
+        let e_auth = map_prompt_error(&PromptError::Provider(ProviderError::from_http_response(
+            StatusCode::UNAUTHORIZED,
+            "bad key",
+        )));
+        assert_eq!(e_auth.error_code(), "authentication_failed");
+        assert!(!e_auth.is_retryable());
+
+        let e_model = map_prompt_error(&PromptError::Provider(ProviderError::from_http_response(
+            StatusCode::NOT_FOUND,
+            "model not found",
+        )));
+        assert_eq!(e_model.error_code(), "model_not_found");
+
+        let e_rate = map_prompt_error(&PromptError::Provider(ProviderError::from_http_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate limit",
+        )));
+        assert_eq!(e_rate.error_code(), "rate_limited");
+        assert!(e_rate.is_retryable());
+    }
+
+    #[tokio::test]
+    async fn run_lightweight_completion_respects_pre_cancelled_token() {
+        let cfg = LlmProviderConfig {
+            id: "test".to_string(),
+            kind: LlmProviderKind::OpenAi,
+            display_name: "Test".to_string(),
+            base_url: None,
+            model: "gpt-4.1".to_string(),
+            credential_ref: CredentialRef::llm_provider("test").unwrap(),
+            anthropic_version: None,
+        };
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let err = run_lightweight_completion(&cfg, None, "sys", "usr", cancel)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AgentError::Cancelled));
+    }
 }

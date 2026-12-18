@@ -9,6 +9,8 @@ pub struct ResearchSkill {
     pub description: String,
     pub instructions: String,
     pub source_path: Option<String>,
+    #[serde(default)]
+    pub triggers: Vec<String>,
 }
 
 /// 加载内置 `skills/*/SKILL.md` 及用户扩展目录 `~/.config/folio/skills/*/SKILL.md`。
@@ -67,7 +69,7 @@ impl SkillsRegistry {
             }
         }
 
-        // 若当前工作目录不在仓库根导致磁盘未找到，回退至编译期内嵌 7 套投研方法论。
+        // 若当前工作目录不在仓库根导致磁盘未找到，回退至编译期内嵌 8 套投研方法论。
         if skills.is_empty() {
             skills = builtin_embedded_skills();
         }
@@ -83,88 +85,173 @@ impl SkillsRegistry {
         self.skills.iter().find(|s| s.id == id)
     }
 
+    /// 根据用户指令多标签加权评分，返回最匹配的最多 `max_skills` 个投研方法论（支持复合任务协同与用户扩展 Skill）。
+    pub fn route_multi(&self, prompt: &str, max_skills: usize) -> Vec<&ResearchSkill> {
+        if max_skills == 0 || prompt.trim().is_empty() {
+            return Vec::new();
+        }
+        let lower = prompt.to_lowercase();
+        let mut scored: Vec<(u32, usize, &ResearchSkill)> = Vec::new();
+
+        for (idx, skill) in self.skills.iter().enumerate() {
+            let mut score = 0u32;
+
+            // 1. 内置领域加权关键词表
+            for (kw, weight) in builtin_skill_keywords(&skill.id) {
+                if lower.contains(kw) {
+                    score += *weight;
+                }
+            }
+
+            // 2. Frontmatter 显式声明的 triggers/keywords（兼容 ~/.config/folio/skills 自定义扩展）
+            for trig in &skill.triggers {
+                let t = trig.trim().to_lowercase();
+                if t.len() >= 2 && lower.contains(&t) {
+                    score += 12;
+                }
+            }
+
+            // 3. 若用户显式点名自定义 Skill 的 id 或 name
+            let norm_id = skill.id.to_lowercase();
+            let norm_name = skill.name.to_lowercase();
+            if lower.contains(&norm_id) || (norm_name.len() >= 3 && lower.contains(&norm_name)) {
+                score += 20;
+            }
+
+            // 阈值过滤：仅命中足够显著的领域信号才注入，简单报价查询不触发方法论。
+            if score >= 10 {
+                scored.push((score, idx, skill));
+            }
+        }
+
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        scored
+            .into_iter()
+            .take(max_skills)
+            .map(|(_, _, s)| s)
+            .collect()
+    }
+
     /// 根据用户自然语言指令自动匹配最契合的投研方法论 Skill，通用指令返回 `None`。
     pub fn auto_route(&self, prompt: &str) -> Option<&ResearchSkill> {
-        let lower = prompt.to_lowercase();
-        let target_id = if lower.contains("dcf")
-            || lower.contains("贴现")
-            || lower.contains("折现")
-            || lower.contains("内在价值")
-            || lower.contains("wacc")
-            || lower.contains("自由现金流估值")
-        {
-            Some("dcf-valuation")
-        } else if lower.contains("备忘录")
-            || lower.contains("memo")
-            || lower.contains("深度报告")
-            || lower.contains("投研报告")
-            || lower.contains("投资报告")
-            || lower.contains("完整分析")
-        {
-            Some("investment-memo")
-        } else if lower.contains("蒙特卡洛")
-            || lower.contains("python")
-            || lower.contains("量化")
-            || lower.contains("相关性")
-            || lower.contains("回归")
-            || lower.contains("quant")
-            || lower.contains("回测")
-            || lower.contains("沙箱")
-        {
-            Some("quant-analysis")
-        } else if lower.contains("同业")
-            || lower.contains("对标")
-            || lower.contains("peer")
-            || lower.contains("竞品")
-            || lower.contains("行业")
-            || lower.contains("可比公司")
-            || lower.contains("横向对比")
-        {
-            Some("sector-research")
-        } else if lower.contains("业绩")
-            || lower.contains("财报季")
-            || lower.contains("earnings")
-            || lower.contains("季报")
-            || lower.contains("预期差")
-            || lower.contains("指引")
-        {
-            Some("earnings-analysis")
-        } else if lower.contains("k线")
-            || lower.contains("k 线")
-            || lower.contains("技术")
-            || lower.contains("均线")
-            || lower.contains("rsi")
-            || lower.contains("macd")
-            || lower.contains("布林")
-            || lower.contains("量价")
-            || lower.contains("支撑")
-            || lower.contains("阻力")
-        {
-            Some("technical-analysis")
-        } else if lower.contains("组合")
-            || lower.contains("持仓")
-            || lower.contains("portfolio")
-            || lower.contains("自选股体检")
-            || lower.contains("风险暴露")
-            || lower.contains("分散度")
-        {
-            Some("portfolio-analysis")
-        } else if lower.contains("报表")
-            || lower.contains("财报")
-            || lower.contains("资产负债")
-            || lower.contains("现金流")
-            || lower.contains("利润表")
-            || lower.contains("基本面")
-            || lower.contains("roe")
-            || lower.contains("roic")
-            || lower.contains("护城河")
-        {
-            Some("fundamental-analysis")
-        } else {
-            None
-        };
+        self.route_multi(prompt, 1).into_iter().next()
+    }
+}
 
-        target_id.and_then(|id| self.get(id))
+/// 供 `todo_tools` 共享的主任务类型推断，确保与 Skill 路由同源一致。
+pub(crate) fn infer_primary_skill_id(prompt: &str) -> &'static str {
+    let lower = prompt.to_lowercase();
+    let candidates = [
+        "dcf-valuation",
+        "investment-memo",
+        "quant-analysis",
+        "sector-research",
+        "earnings-analysis",
+        "technical-analysis",
+        "portfolio-analysis",
+        "fundamental-analysis",
+    ];
+    let mut best_id = "general";
+    let mut best_score = 0u32;
+    for id in candidates {
+        let mut score = 0u32;
+        for (kw, weight) in builtin_skill_keywords(id) {
+            if lower.contains(kw) {
+                score += *weight;
+            }
+        }
+        if score >= 10 && score > best_score {
+            best_score = score;
+            best_id = id;
+        }
+    }
+    best_id
+}
+
+fn builtin_skill_keywords(skill_id: &str) -> &'static [(&'static str, u32)] {
+    match skill_id {
+        "dcf-valuation" => &[
+            ("dcf", 16),
+            ("wacc", 14),
+            ("内在价值", 14),
+            ("自由现金流估值", 16),
+            ("贴现", 12),
+            ("折现", 12),
+            ("敏感性", 6),
+        ],
+        "investment-memo" => &[
+            ("备忘录", 16),
+            ("memo", 15),
+            ("深度投研报告", 18),
+            ("深度报告", 14),
+            ("投研报告", 14),
+            ("投资报告", 14),
+            ("完整分析", 12),
+        ],
+        "quant-analysis" => &[
+            ("蒙特卡洛", 16),
+            ("python", 15),
+            ("quant", 14),
+            ("量化", 14),
+            ("相关性", 12),
+            ("回归", 12),
+            ("回测", 14),
+            ("沙箱", 12),
+            ("分布", 6),
+        ],
+        "sector-research" => &[
+            ("同业", 14),
+            ("可比公司", 15),
+            ("横向对比", 15),
+            ("peer", 14),
+            ("竞品", 13),
+            ("对标", 11),
+            ("行业", 10),
+        ],
+        "earnings-analysis" => &[
+            ("业绩", 13),
+            ("财报季", 15),
+            ("earnings", 15),
+            ("季报", 14),
+            ("预期差", 14),
+            ("指引", 11),
+        ],
+        "technical-analysis" => &[
+            ("k线", 15),
+            ("k 线", 15),
+            ("macd", 15),
+            ("rsi", 14),
+            ("均线", 13),
+            ("布林", 14),
+            ("量价", 13),
+            ("技术形态", 14),
+            ("技术面", 14),
+            ("技术", 10),
+            ("支撑", 10),
+            ("阻力", 10),
+        ],
+        "portfolio-analysis" => &[
+            ("自选股体检", 16),
+            ("持仓", 14),
+            ("portfolio", 15),
+            ("组合", 13),
+            ("风险暴露", 14),
+            ("分散度", 14),
+        ],
+        "fundamental-analysis" => &[
+            ("三大财务报表", 16),
+            ("财务报表", 14),
+            ("资产负债", 13),
+            ("现金流", 10),
+            ("利润表", 13),
+            ("基本面", 13),
+            ("roe", 12),
+            ("roic", 12),
+            ("护城河", 12),
+            ("报表", 10),
+            ("财报", 10),
+        ],
+        _ => &[],
     }
 }
 
@@ -185,9 +272,14 @@ fn user_skills_dir() -> Option<PathBuf> {
         })
 }
 
-fn parse_skill_markdown(id: &str, raw: &str, source_path: Option<String>) -> ResearchSkill {
+pub(crate) fn parse_skill_markdown(
+    id: &str,
+    raw: &str,
+    source_path: Option<String>,
+) -> ResearchSkill {
     let mut name = id.replace('-', " ");
     let mut description = String::new();
+    let mut triggers = Vec::new();
     let mut body = raw.trim().to_string();
 
     if let Some(after_start) = raw.strip_prefix("---")
@@ -202,6 +294,17 @@ fn parse_skill_markdown(id: &str, raw: &str, source_path: Option<String>) -> Res
                 match key {
                     "name" if !val.is_empty() => name = val.to_string(),
                     "description" if !val.is_empty() => description = val.to_string(),
+                    "triggers" | "keywords" if !val.is_empty() => {
+                        for tok in val
+                            .trim_matches(|c| c == '[' || c == ']')
+                            .split([',', '，'])
+                        {
+                            let clean = tok.trim().trim_matches('"').trim_matches('\'');
+                            if !clean.is_empty() {
+                                triggers.push(clean.to_string());
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -223,6 +326,7 @@ fn parse_skill_markdown(id: &str, raw: &str, source_path: Option<String>) -> Res
         description,
         instructions: body,
         source_path,
+        triggers,
     }
 }
 
@@ -273,7 +377,7 @@ fn builtin_embedded_skills() -> Vec<ResearchSkill> {
 
 #[cfg(test)]
 mod tests {
-    use super::SkillsRegistry;
+    use super::{SkillsRegistry, parse_skill_markdown};
 
     #[test]
     fn auto_route_matches_domain_prompts_and_skips_generic_queries() {
@@ -320,5 +424,29 @@ mod tests {
             Some("fundamental-analysis")
         );
         assert!(reg.auto_route("今天 NVDA 现价是多少").is_none());
+    }
+
+    #[test]
+    fn multi_route_combines_quant_and_dcf_and_matches_custom_triggers() {
+        let reg = SkillsRegistry::load_default(None);
+        let multi = reg.route_multi("用 Python 蒙特卡洛对 AAPL 做 DCF 内在价值分布模拟", 2);
+        let ids: Vec<&str> = multi.iter().map(|s| s.id.as_str()).collect();
+        assert!(ids.contains(&"quant-analysis"), "got {ids:?}");
+        assert!(ids.contains(&"dcf-valuation"), "got {ids:?}");
+
+        let custom = parse_skill_markdown(
+            "macro-rates",
+            "---\nname: Macro Rates\ndescription: 美债收益率与降息路径研究\ntriggers: 美债, 降息, 美联储\n---\n# Macro\n1. Check yields.",
+            None,
+        );
+        let custom_reg = SkillsRegistry {
+            skills: vec![custom],
+        };
+        assert_eq!(
+            custom_reg
+                .auto_route("评估美联储降息对高估值科技股影响")
+                .map(|s| s.id.as_str()),
+            Some("macro-rates")
+        );
     }
 }

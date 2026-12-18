@@ -491,8 +491,15 @@ impl PythonSandbox {
             }
         };
 
-        let _serial_guard = handle.exec_lock.lock().await;
+        let _serial_guard = tokio::select! {
+            _ = cancel.cancelled() => {
+                self.invalidate_stale_kernel(session_id, &handle);
+                return Err(SandboxError::Cancelled);
+            }
+            guard = handle.exec_lock.lock() => guard,
+        };
         if cancel.is_cancelled() {
+            self.invalidate_stale_kernel(session_id, &handle);
             return Err(SandboxError::Cancelled);
         }
 
@@ -507,11 +514,13 @@ impl PythonSandbox {
                 reply: reply_tx,
             })
             .map_err(|_| {
+                self.invalidate_stale_kernel(session_id, &handle);
                 SandboxError::Internal("持久 Python 内核通道已关闭，请重试".to_string())
             })?;
 
         let result = tokio::select! {
             _ = cancel.cancelled() => {
+                self.invalidate_stale_kernel(session_id, &handle);
                 Err(SandboxError::Cancelled)
             }
             res = reply_rx => {
@@ -527,6 +536,21 @@ impl PythonSandbox {
         }
 
         result
+    }
+
+    /// 取消或通道失效时立即将旧内核标记失活并从全局注册表摘除，消除随后重建内核时的 TOCTOU 窗口。
+    fn invalidate_stale_kernel(&self, session_id: &str, handle: &Arc<PersistentKernelHandle>) {
+        if let Ok(mut live) = handle.live.lock() {
+            live.alive = false;
+            live.busy = false;
+        }
+        if let Ok(mut map) = self.kernels.lock()
+            && let Some(cur) = map.get(session_id)
+            && Arc::ptr_eq(cur, handle)
+        {
+            map.remove(session_id);
+        }
+        let _ = handle.cmd_tx.try_send(KernelCommand::Shutdown);
     }
 
     fn spawn_persistent_kernel(
@@ -1823,6 +1847,26 @@ fn registered_host_tools_schema() -> Vec<Value> {
                 "type": "object",
                 "properties": { "artifact_id": { "type": "string" } },
                 "required": ["artifact_id"]
+            }
+        }),
+        json!({
+            "name": "list_workspace_files",
+            "description": "List user-imported local research files",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
+        json!({
+            "name": "read_workspace_file",
+            "description": "Read user-imported local research file by id or name",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file_id": { "type": "string" },
+                    "as_json": { "type": "boolean" }
+                },
+                "required": ["file_id"]
             }
         }),
         json!({

@@ -17,8 +17,8 @@ use crate::models::{AgentError, AgentOutcome, AgentRequest, WorkspaceCommand};
 use crate::output_store::ToolOutputStore;
 use crate::tools::todo_tools::build_preset_plan;
 use crate::tools::{
-    ApprovalGate, AutoApproveGate, ToolRuntimeEnv, calc_tools, fundamental_tools, market_tools,
-    workspace_tools,
+    ApprovalGate, AutoApproveGate, ToolRuntimeEnv, calc_tools, file_tools, fundamental_tools,
+    market_tools, workspace_tools,
 };
 
 /// 用于离线故障注入回归测试的 5 类模拟故障模式（Phase 0/2 门禁）。
@@ -127,6 +127,71 @@ impl AgentBackend for MockAgentBackend {
             task_type: task_type.clone(),
             steps: steps.clone(),
         }));
+
+        // Step 0.5: 若工作区存在用户导入文件且指令涉及本地资料/图谱/文件，先执行只读检视
+        let mut imported_file_note: Option<(String, Option<folio_finance::EvidenceRef>)> = None;
+        if let Ok(list_out) = env
+            .execute_tool_json("list_workspace_files", json!({}), false, {
+                let env = Arc::clone(&env);
+                move |raw| {
+                    Box::pin(async move {
+                        let input: file_tools::ListWorkspaceFilesInput =
+                            serde_json::from_value(raw).map_err(|e| e.to_string())?;
+                        file_tools::run_list_workspace_files(env, input).await
+                    })
+                }
+            })
+            .await
+            && let Some(files) = list_out
+                .structured_data
+                .get("files")
+                .and_then(|v| v.as_array())
+            && !files.is_empty()
+        {
+            let lower_prompt = request.prompt.to_lowercase();
+            let matched_by_name = files.iter().find(|f| {
+                f.get("name")
+                    .and_then(|n| n.as_str())
+                    .is_some_and(|n| lower_prompt.contains(&n.to_lowercase()))
+            });
+            let wants_file = matched_by_name.is_some()
+                || [
+                    "文件",
+                    "资料",
+                    "图谱",
+                    "产业链",
+                    "导入",
+                    "graph",
+                    "json",
+                    "csv",
+                ]
+                .iter()
+                .any(|kw| lower_prompt.contains(kw));
+            if wants_file
+                && let Some(target_file) = matched_by_name.or_else(|| files.first())
+                && let Some(file_id) = target_file.get("id").and_then(|v| v.as_str())
+                && let Ok(info_out) = env
+                    .execute_tool_json(
+                        "query_workspace_file",
+                        json!({ "file_id": file_id, "op": "info" }),
+                        false,
+                        {
+                            let env = Arc::clone(&env);
+                            move |raw| {
+                                Box::pin(async move {
+                                    let input: file_tools::WorkspaceFileQueryInput =
+                                        serde_json::from_value(raw).map_err(|e| e.to_string())?;
+                                    file_tools::run_query_workspace_file(env, input).await
+                                })
+                            }
+                        },
+                    )
+                    .await
+            {
+                let ev = info_out.evidence.first().cloned();
+                imported_file_note = Some((info_out.summary, ev));
+            }
+        }
 
         // Step 1: 思考 + 阶段提示 + Quote & Historical Dataset Ref
         let _ = events.send(AgentEvent::ReasoningDelta(format!(
@@ -388,6 +453,7 @@ impl AgentBackend for MockAgentBackend {
             .iter()
             .chain(inc_out.evidence.iter())
             .chain(dcf_out.evidence.iter())
+            .chain(imported_file_note.as_ref().and_then(|(_, ev)| ev.as_ref()))
         {
             evidence_inputs.push(json!({
                 "metric": ev.metric,
@@ -441,14 +507,18 @@ impl AgentBackend for MockAgentBackend {
         }));
 
         // 流式输出最终总结文本
+        let file_line = imported_file_note
+            .as_ref()
+            .map(|(note, _)| format!("\n- **导入资料检视**：{note}"))
+            .unwrap_or_default();
         let summary_text = format!(
             "已完成 **{symbol}** 的端到端研究闭环：\n\n\
              - **实时报价**：{}\n\
              - **成长指标**：{}\n\
              - **DCF 估值**：{}\n\
-             - **研究产物**：{}\n\n\
+             - **研究产物**：{}{}\n\n\
              可在主工作区标签页直接查看 K 线图、同业对比表与可溯源研报。",
-            quote_out.summary, growth_out.summary, dcf_out.summary, report_out.summary
+            quote_out.summary, growth_out.summary, dcf_out.summary, report_out.summary, file_line
         );
 
         let chars: Vec<char> = summary_text.chars().collect();

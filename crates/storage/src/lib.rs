@@ -4,6 +4,7 @@ pub mod models;
 
 pub use dao::artifacts::ArtifactDao;
 pub use dao::cache::{CacheDao, MarketCacheStats};
+pub use dao::files::WorkspaceFileDao;
 pub use dao::insights::{FastInsightDao, NewFastInsight};
 pub use dao::providers::ProviderDao;
 pub use dao::sessions::SessionDao;
@@ -13,7 +14,7 @@ pub use models::{
     AgentEventRecord, ArtifactKind, ArtifactRecord, EvidenceExplanationRecord, EvidenceRefRecord,
     FastInsightRecord, MarketCacheRecord, ProviderCategory, ProviderConfigRecord,
     ResearchWorkspaceRecord, SessionRecord, SessionStatus, ToolAuditLogRecord, WatchlistItemRecord,
-    WatchlistRecord, now_iso8601, parse_iso8601,
+    WatchlistRecord, WorkspaceFileRecord, now_iso8601, parse_iso8601,
 };
 
 #[cfg(test)]
@@ -286,5 +287,69 @@ mod tests {
             session_dao.get("sess-1").await.unwrap().unwrap().title,
             "NVDA 深度估值拆解"
         );
+
+        // 7. Workspace imported files DAO (upsert by sha256, lookup, delete)
+        let file_dao = WorkspaceFileDao::new(&pool);
+        let inserted = file_dao
+            .upsert_by_sha256(&WorkspaceFileRecord {
+                id: "file-1".to_string(),
+                name: "graph.json".to_string(),
+                stored_path: "/tmp/workspace_files/abc_graph.json".to_string(),
+                source_path: Some("/home/user/graph.json".to_string()),
+                mime_type: "application/json".to_string(),
+                extension: "json".to_string(),
+                size_bytes: 1024,
+                line_count: 42,
+                sha256: "deadbeef01".to_string(),
+                schema_hint: Some("nb_alpha.industry_chain.graph.v2".to_string()),
+                summary: "AIDC 产业链图谱: 327 节点 / 445 边".to_string(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(inserted.id, "file-1");
+
+        // 同 sha256 再次导入应保留原 id 并刷新名称与摘要
+        let deduped = file_dao
+            .upsert_by_sha256(&WorkspaceFileRecord {
+                id: "file-2".to_string(),
+                name: "aidc_graph.json".to_string(),
+                stored_path: "/tmp/workspace_files/abc_graph.json".to_string(),
+                source_path: Some("/home/user/aidc_graph.json".to_string()),
+                mime_type: "application/json".to_string(),
+                extension: "json".to_string(),
+                size_bytes: 1024,
+                line_count: 42,
+                sha256: "deadbeef01".to_string(),
+                schema_hint: Some("nb_alpha.industry_chain.graph.v2".to_string()),
+                summary: "AIDC 产业链图谱（已刷新）".to_string(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(deduped.id, "file-1");
+        assert_eq!(deduped.name, "aidc_graph.json");
+        assert_eq!(
+            file_dao
+                .find_by_id_or_name("AIDC_GRAPH.JSON")
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            "file-1"
+        );
+        assert_eq!(file_dao.list(10).await.unwrap().len(), 1);
+        assert_eq!(
+            file_dao
+                .count_by_stored_path("/tmp/workspace_files/abc_graph.json")
+                .await
+                .unwrap(),
+            1
+        );
+        let deleted = file_dao.delete("file-1").await.unwrap();
+        assert!(deleted.is_some());
+        assert!(file_dao.list(10).await.unwrap().is_empty());
     }
 }

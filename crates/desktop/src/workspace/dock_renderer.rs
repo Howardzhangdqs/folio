@@ -233,6 +233,7 @@ impl TabGroupRenderer for FolioTabGroupRenderer {
 
             let mut tab_el = div()
                 .id(("folio-tab", (node.as_u64() << 16) ^ (ix as u64)))
+                .relative()
                 .flex_shrink_0()
                 .whitespace_nowrap()
                 .h_full()
@@ -297,14 +298,23 @@ impl TabGroupRenderer for FolioTabGroupRenderer {
                 })
                 .when(droppable, |el| {
                     let group_drop = group.clone();
-                    el.drag_over::<DragPanel>(|s, _, _, _| {
-                        s.border_l_2()
-                            .border_color(theme::accent_primary())
-                            .bg(theme::accent_bg())
-                    })
-                    .on_drop(move |drag: &DragPanel, window, cx| {
-                        group_drop.drop_panel(drag.clone(), Some(ix), true, window, cx);
-                    })
+                    el.child(
+                        div()
+                            .id((
+                                "folio-tab-drop-overlay",
+                                (node.as_u64() << 16) ^ (ix as u64),
+                            ))
+                            .absolute()
+                            .inset_0()
+                            .drag_over::<DragPanel>(|s, _, _, _| {
+                                s.border_l_2()
+                                    .border_color(theme::accent_primary())
+                                    .bg(theme::accent_bg())
+                            })
+                            .on_drop(move |drag: &DragPanel, window, cx| {
+                                group_drop.drop_panel(drag.clone(), Some(ix), true, window, cx);
+                            }),
+                    )
                 })
                 .child(theme::icon_xs(
                     icon_name,
@@ -329,6 +339,7 @@ impl TabGroupRenderer for FolioTabGroupRenderer {
                         .items_center()
                         .justify_center()
                         .hover(|s| s.bg(theme::bg_active_tab()))
+                        .active(|s| s.bg(theme::bg_hover()))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
                         })

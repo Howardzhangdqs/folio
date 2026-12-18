@@ -12,7 +12,9 @@ use folio_finance::{
     Candle, CandleInterval, DataOriginKind, EvidenceRef, FinancialDataProvider,
     HistoricalPriceRequest, Quote, ScreenerFilter, StatementPeriod, StatementRequest, Symbol,
 };
-use folio_storage::{ArtifactDao, DEFAULT_WATCHLIST_ID, StoragePool, WatchlistDao};
+use folio_storage::{
+    ArtifactDao, DEFAULT_WATCHLIST_ID, StoragePool, WatchlistDao, WorkspaceFileDao,
+};
 
 /// Rust 宿主向隔离 Python 沙箱暴露的数据访问桥接契约。
 #[async_trait]
@@ -387,6 +389,119 @@ impl WorkspaceSandboxBridge {
             "updated_at": rec.updated_at,
         }))
     }
+
+    async fn handle_list_workspace_files(&self) -> Result<Value, String> {
+        let dao = WorkspaceFileDao::new(&self.storage);
+        let items = dao
+            .list(50)
+            .await
+            .map_err(|e| format!("查询已导入本地文件失败: {e}"))?;
+        let rows: Vec<Value> = items
+            .into_iter()
+            .map(|f| {
+                json!({
+                    "id": f.id,
+                    "name": f.name,
+                    "extension": f.extension,
+                    "mime_type": f.mime_type,
+                    "size_bytes": f.size_bytes,
+                    "line_count": f.line_count,
+                    "schema_hint": f.schema_hint,
+                    "summary": f.summary,
+                    "updated_at": f.updated_at,
+                })
+            })
+            .collect();
+        Ok(Value::Array(rows))
+    }
+
+    async fn handle_read_workspace_file(
+        &self,
+        args: &Value,
+        evidence_out: &Mutex<Vec<EvidenceRef>>,
+    ) -> Result<Value, String> {
+        const MAX_SANDBOX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+        let file_key = args
+            .get("file_id")
+            .or_else(|| args.get("id"))
+            .or_else(|| args.get("name"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+            .ok_or_else(|| "缺少必需参数 file_id（可传文件 ID 或精确文件名）".to_string())?;
+
+        let as_json = args
+            .get("as_json")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let dao = WorkspaceFileDao::new(&self.storage);
+        let rec = dao
+            .find_by_id_or_name(file_key)
+            .await
+            .map_err(|e| format!("查询导入文件失败: {e}"))?
+            .ok_or_else(|| {
+                format!(
+                    "未找到工作区导入文件 `{file_key}`，请先调用 list_workspace_files() 确认可用文件"
+                )
+            })?;
+
+        let meta = tokio::fs::metadata(&rec.stored_path)
+            .await
+            .map_err(|e| format!("无法访问已导入文件 `{}` 副本: {e}", rec.name))?;
+        if meta.len() > MAX_SANDBOX_FILE_BYTES {
+            return Err(format!(
+                "文件 `{}` 体积为 {} 字节，超过沙箱直读上限 16 MiB",
+                rec.name,
+                meta.len()
+            ));
+        }
+
+        let raw_text = tokio::fs::read_to_string(&rec.stored_path)
+            .await
+            .map_err(|e| format!("读取导入文件 `{}` 内容失败: {e}", rec.name))?;
+
+        push_evidence(
+            evidence_out,
+            EvidenceRef {
+                id: Uuid::new_v4().to_string(),
+                symbol: "WORKSPACE".to_string(),
+                metric: format!("workspace_file:{}", rec.name),
+                value_text: format!("{} bytes / {} lines", rec.size_bytes, rec.line_count),
+                currency: None,
+                period: Some("IMPORTED".to_string()),
+                fiscal_year: None,
+                formula: None,
+                source: format!("WorkspaceFile:{}", rec.name),
+                endpoint: format!("sandbox:file:{}", rec.id),
+                origin_kind: DataOriginKind::UserAssumption,
+                retrieved_at: Utc::now(),
+            },
+        );
+
+        let mut payload = json!({
+            "id": rec.id,
+            "name": rec.name,
+            "extension": rec.extension,
+            "mime_type": rec.mime_type,
+            "size_bytes": rec.size_bytes,
+            "line_count": rec.line_count,
+            "schema_hint": rec.schema_hint,
+            "summary": rec.summary,
+        });
+
+        if as_json {
+            let parsed: Value = serde_json::from_str(&raw_text)
+                .map_err(|e| format!("将文件 `{}` 解析为 JSON 失败: {e}", rec.name))?;
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("json".to_string(), parsed);
+            }
+        } else if let Some(obj) = payload.as_object_mut() {
+            obj.insert("content".to_string(), Value::String(raw_text));
+        }
+
+        Ok(payload)
+    }
 }
 
 #[async_trait]
@@ -414,6 +529,8 @@ impl SandboxHostBridge for WorkspaceSandboxBridge {
             "get_peers" => self.handle_get_peers(&args, cancel).await,
             "get_news" => self.handle_get_news(&args, cancel).await,
             "read_artifact" => self.handle_read_artifact(&args).await,
+            "list_workspace_files" => self.handle_list_workspace_files().await,
+            "read_workspace_file" => self.handle_read_workspace_file(&args, evidence_out).await,
             other => Err(format!("未知或未授权的宿主接口: {other}")),
         }
     }

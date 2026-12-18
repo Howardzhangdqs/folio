@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -10,13 +11,13 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use folio_agent::{
-    AgentBackend, AgentEvent, AgentOutcome, AgentRuntime, ApprovalDecision, ApprovalRequest,
-    BudgetPolicy, ConnectionTestReport, KernelPromptContext, LlmProviderConfig, LlmProviderKind,
-    LlmProviderProfile, LlmProviderProfileMeta, MockAgentBackend, ModelRole, RigBackend,
-    SkillsRegistry, ToolOutputStore, WatchlistScanInputItem, WorkspaceCommand,
+    AgentBackend, AgentError, AgentEvent, AgentOutcome, AgentRuntime, ApprovalDecision,
+    ApprovalRequest, BudgetPolicy, ConnectionTestReport, KernelPromptContext, LlmProviderConfig,
+    LlmProviderKind, LlmProviderProfile, LlmProviderProfileMeta, MockAgentBackend, ModelRole,
+    RigBackend, SkillsRegistry, ToolOutputStore, WatchlistScanInputItem, WorkspaceCommand,
     audit_artifact_evidences_batch, audit_evidence_record, explain_evidence_item,
     explain_financial_cell, fetch_remote_models, generate_session_title, scan_watchlist_movers,
-    test_provider_connection, tools::ApprovalGate,
+    sha256_hex, test_provider_connection, tools::ApprovalGate, try_generate_session_title,
 };
 use folio_credentials::{CredentialManager, CredentialRef, CredentialStatus};
 use folio_finance::{
@@ -34,7 +35,8 @@ use folio_storage::{
     AgentEventRecord, ArtifactDao, ArtifactKind, ArtifactRecord, CacheDao, DEFAULT_WATCHLIST_ID,
     EvidenceExplanationRecord, EvidenceRefRecord, FastInsightDao, FastInsightRecord,
     MarketCacheStats, NewFastInsight, ProviderCategory, ProviderConfigRecord, ProviderDao,
-    SessionDao, SessionRecord, StoragePool, WatchlistDao, WatchlistItemRecord, now_iso8601,
+    SessionDao, SessionRecord, StoragePool, WatchlistDao, WatchlistItemRecord, WorkspaceFileDao,
+    WorkspaceFileRecord, now_iso8601,
 };
 
 use crate::market_cache::MarketDataCache;
@@ -406,11 +408,37 @@ pub struct AppServices {
     budget_config_path: PathBuf,
     agent_budget: Mutex<BudgetPolicy>,
     pending_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>>,
+    shutdown_cancel: CancellationToken,
+}
+
+impl Drop for AppServices {
+    fn drop(&mut self) {
+        self.shutdown_cancel.cancel();
+    }
+}
+
+struct FastRoleRunResult<T> {
+    value: T,
+    used_cfg: LlmProviderConfig,
+    fell_back_from: Option<(String, String)>,
+}
+
+fn format_agent_error_zh(err: &AgentError) -> String {
+    if matches!(err, AgentError::Cancelled) {
+        return "任务已取消".to_string();
+    }
+    format!(
+        "[{}] {}。建议：{}",
+        err.error_code(),
+        err,
+        err.suggested_action_zh()
+    )
 }
 
 struct ChannelApprovalGate {
     pending: Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>>,
     cancel: CancellationToken,
+    timeout: Duration,
 }
 
 #[async_trait]
@@ -422,6 +450,18 @@ impl ApprovalGate for ChannelApprovalGate {
         }
         tokio::select! {
             res = rx => res.unwrap_or(ApprovalDecision::Deny),
+            _ = tokio::time::sleep(self.timeout) => {
+                if let Ok(mut guard) = self.pending.lock() {
+                    guard.remove(&req.approval_id);
+                }
+                tracing::warn!(
+                    approval_id = %req.approval_id,
+                    tool = %req.tool_name,
+                    timeout_secs = self.timeout.as_secs(),
+                    "Approval request timed out; denying"
+                );
+                ApprovalDecision::Deny
+            }
             _ = self.cancel.cancelled() => {
                 if let Ok(mut guard) = self.pending.lock() {
                     guard.remove(&req.approval_id);
@@ -524,7 +564,13 @@ impl AppServices {
             budget_config_path,
             agent_budget: Mutex::new(agent_budget),
             pending_approvals: Arc::new(Mutex::new(HashMap::new())),
+            shutdown_cancel: CancellationToken::new(),
         }))
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn cancel_background_tasks(&self) {
+        self.shutdown_cancel.cancel();
     }
 
     pub fn resolve_approval(&self, approval_id: &str, decision: ApprovalDecision) {
@@ -615,12 +661,20 @@ impl AppServices {
     }
 
     pub async fn add_to_watchlist(&self, symbol: &str) -> Result<(), String> {
-        let sym = Symbol::new(symbol);
-        let prof = self
-            .finance
-            .company_profile(&sym, CancellationToken::new())
+        self.add_to_watchlist_with_cancel(symbol, self.shutdown_cancel.child_token())
             .await
-            .ok();
+    }
+
+    pub async fn add_to_watchlist_with_cancel(
+        &self,
+        symbol: &str,
+        cancel: CancellationToken,
+    ) -> Result<(), String> {
+        if cancel.is_cancelled() {
+            return Err("任务已取消".to_string());
+        }
+        let sym = Symbol::new(symbol);
+        let prof = self.finance.company_profile(&sym, cancel).await.ok();
         let display_name = folio_finance::localized_display_name(sym.as_str())
             .or_else(|| prof.as_ref().map(|p| p.company_name.as_str()));
         WatchlistDao::new(&self.storage)
@@ -1180,12 +1234,80 @@ impl AppServices {
         test_provider_connection(&cfg, secret.as_ref()).await
     }
 
+    async fn run_fast_with_fallback<T, F, Fut>(
+        &self,
+        cancel: &CancellationToken,
+        mut op: F,
+    ) -> Result<FastRoleRunResult<T>, AgentError>
+    where
+        F: FnMut(LlmProviderConfig, Option<SecretString>, CancellationToken) -> Fut,
+        Fut: Future<Output = Result<T, AgentError>>,
+    {
+        if cancel.is_cancelled() {
+            return Err(AgentError::Cancelled);
+        }
+        let fast_cfg = self.load_fast_llm_config().await;
+        let fast_secret = self.resolve_secret_for_config(&fast_cfg);
+        match op(fast_cfg.clone(), fast_secret, cancel.clone()).await {
+            Ok(value) => Ok(FastRoleRunResult {
+                value,
+                used_cfg: fast_cfg,
+                fell_back_from: None,
+            }),
+            Err(err) => {
+                if !err.should_fallback_from_fast() || cancel.is_cancelled() {
+                    return Err(err);
+                }
+                let primary_cfg = self.load_active_llm_config().await;
+                let same_target = primary_cfg.id == fast_cfg.id
+                    && primary_cfg.model == fast_cfg.model
+                    && primary_cfg.kind == fast_cfg.kind;
+                if same_target {
+                    return Err(err);
+                }
+                tracing::warn!(
+                    fast_model = %fast_cfg.model,
+                    primary_model = %primary_cfg.model,
+                    error_code = err.error_code(),
+                    error = %err,
+                    "Fast model failed; falling back to Primary model"
+                );
+                let primary_secret = self.resolve_secret_for_config(&primary_cfg);
+                let value = op(primary_cfg.clone(), primary_secret, cancel.clone()).await?;
+                Ok(FastRoleRunResult {
+                    value,
+                    used_cfg: primary_cfg,
+                    fell_back_from: Some((fast_cfg.model, err.error_code().to_string())),
+                })
+            }
+        }
+    }
+
     pub async fn explain_artifact_evidence(
         &self,
         artifact_id: &str,
         evidence_id: &str,
         force_refresh: bool,
     ) -> Result<EvidenceExplanationRecord, String> {
+        self.explain_artifact_evidence_with_cancel(
+            artifact_id,
+            evidence_id,
+            force_refresh,
+            self.shutdown_cancel.child_token(),
+        )
+        .await
+    }
+
+    pub async fn explain_artifact_evidence_with_cancel(
+        &self,
+        artifact_id: &str,
+        evidence_id: &str,
+        force_refresh: bool,
+        cancel: CancellationToken,
+    ) -> Result<EvidenceExplanationRecord, String> {
+        if cancel.is_cancelled() {
+            return Err("任务已取消".to_string());
+        }
         let dao = ArtifactDao::new(&self.storage);
         if !force_refresh
             && let Ok(Some(existing)) = dao.get_evidence_explanation(evidence_id).await
@@ -1206,19 +1328,33 @@ impl AppServices {
             .find(|e| e.id == evidence_id)
             .ok_or_else(|| format!("未找到证据记录 `{evidence_id}`"))?;
 
-        let cfg = self.load_fast_llm_config().await;
-        let secret = self.resolve_secret_for_config(&cfg);
-        let draft = explain_evidence_item(&cfg, secret.as_ref(), &ev, &art.title)
+        let art_title = art.title.clone();
+        let res = self
+            .run_fast_with_fallback(&cancel, |cfg, secret, c| {
+                let ev_cloned = ev.clone();
+                let title_cloned = art_title.clone();
+                async move {
+                    explain_evidence_item(&cfg, secret.as_ref(), &ev_cloned, &title_cloned, c).await
+                }
+            })
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format_agent_error_zh(&e))?;
+
+        let mut explanation_markdown = res.value.explanation_markdown;
+        if let Some((fast_m, err_code)) = res.fell_back_from {
+            explanation_markdown = format!(
+                "> 注: 轻量模型 `{fast_m}` 异常 ({err_code})，已自动降级至主力模型 `{}` 生成。\n\n{}",
+                res.used_cfg.model, explanation_markdown
+            );
+        }
 
         let record = EvidenceExplanationRecord {
-            evidence_id: draft.evidence_id,
+            evidence_id: res.value.evidence_id,
             artifact_id: artifact_id.to_string(),
-            verification_status: draft.verification_status.as_str().to_string(),
-            verification_note: Some(draft.verification_note),
-            explanation_markdown: draft.explanation_markdown,
-            model_id: draft.model_id,
+            verification_status: res.value.verification_status.as_str().to_string(),
+            verification_note: Some(res.value.verification_note),
+            explanation_markdown,
+            model_id: res.value.model_id,
             generated_at: now_iso8601(),
         };
         dao.upsert_evidence_explanation(&record)
@@ -1231,6 +1367,46 @@ impl AppServices {
         &self,
         artifact_id: &str,
     ) -> Result<Vec<EvidenceExplanationRecord>, String> {
+        self.batch_explain_artifact_evidences_with_cancel(
+            artifact_id,
+            self.shutdown_cancel.child_token(),
+        )
+        .await
+    }
+
+    pub async fn batch_explain_artifact_evidences_with_cancel(
+        &self,
+        artifact_id: &str,
+        cancel: CancellationToken,
+    ) -> Result<Vec<EvidenceExplanationRecord>, String> {
+        let (saved, failures) = self
+            .batch_explain_artifact_evidences_report(artifact_id, cancel.clone())
+            .await?;
+        if failures.is_empty() {
+            return Ok(saved);
+        }
+        if cancel.is_cancelled() {
+            return Err(format!("批量解读已取消（已容错保存 {} 条）", saved.len()));
+        }
+        if saved.is_empty() {
+            return Err(failures[0].clone());
+        }
+        Err(format!(
+            "已容错保存 {} 条证据解读，另有 {} 条失败（首项: {}）",
+            saved.len(),
+            failures.len(),
+            failures[0]
+        ))
+    }
+
+    pub async fn batch_explain_artifact_evidences_report(
+        &self,
+        artifact_id: &str,
+        cancel: CancellationToken,
+    ) -> Result<(Vec<EvidenceExplanationRecord>, Vec<String>), String> {
+        if cancel.is_cancelled() {
+            return Err("任务已取消".to_string());
+        }
         let dao = ArtifactDao::new(&self.storage);
         let art = dao
             .get(artifact_id)
@@ -1242,15 +1418,23 @@ impl AppServices {
             .await
             .map_err(|e| e.to_string())?;
         if evs.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
 
-        let cfg = self.load_fast_llm_config().await;
-        let secret = self.resolve_secret_for_config(&cfg);
-        let drafts = audit_artifact_evidences_batch(&cfg, secret.as_ref(), &evs, &art.title).await;
+        let fast_cfg = self.load_fast_llm_config().await;
+        let fast_secret = self.resolve_secret_for_config(&fast_cfg);
+        let drafts = audit_artifact_evidences_batch(
+            &fast_cfg,
+            fast_secret.as_ref(),
+            &evs,
+            &art.title,
+            cancel.clone(),
+        )
+        .await;
 
         let mut saved = Vec::new();
-        for res in drafts {
+        let mut failed_items: Vec<(EvidenceRefRecord, AgentError)> = Vec::new();
+        for (ev, res) in evs.iter().zip(drafts) {
             match res {
                 Ok(draft) => {
                     let rec = EvidenceExplanationRecord {
@@ -1262,15 +1446,88 @@ impl AppServices {
                         model_id: draft.model_id,
                         generated_at: now_iso8601(),
                     };
-                    dao.upsert_evidence_explanation(&rec)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    saved.push(rec);
+                    if let Err(err) = dao.upsert_evidence_explanation(&rec).await {
+                        failed_items.push((ev.clone(), AgentError::Storage(err.to_string())));
+                    } else {
+                        saved.push(rec);
+                    }
                 }
-                Err(err) => return Err(err.to_string()),
+                Err(err) => failed_items.push((ev.clone(), err)),
             }
         }
-        Ok(saved)
+
+        let mut failure_msgs = Vec::new();
+        if !failed_items.is_empty() {
+            let primary_cfg = self.load_active_llm_config().await;
+            let can_fallback = !cancel.is_cancelled()
+                && (primary_cfg.id != fast_cfg.id
+                    || primary_cfg.model != fast_cfg.model
+                    || primary_cfg.kind != fast_cfg.kind)
+                && failed_items
+                    .iter()
+                    .any(|(_, err)| err.should_fallback_from_fast());
+
+            if can_fallback {
+                tracing::warn!(
+                    fast_model = %fast_cfg.model,
+                    primary_model = %primary_cfg.model,
+                    failed_count = failed_items.len(),
+                    "Batch evidence explanation had failures on Fast model; retrying failed items on Primary"
+                );
+                let retry_evs: Vec<EvidenceRefRecord> =
+                    failed_items.iter().map(|(ev, _)| ev.clone()).collect();
+                let primary_secret = self.resolve_secret_for_config(&primary_cfg);
+                let retry_drafts = audit_artifact_evidences_batch(
+                    &primary_cfg,
+                    primary_secret.as_ref(),
+                    &retry_evs,
+                    &art.title,
+                    cancel.clone(),
+                )
+                .await;
+
+                for ((ev, orig_err), res) in failed_items.into_iter().zip(retry_drafts) {
+                    match res {
+                        Ok(draft) => {
+                            let md = format!(
+                                "> 注: 轻量模型 `{}` 异常 ({})，已自动降级至主力模型 `{}` 生成。\n\n{}",
+                                fast_cfg.model,
+                                orig_err.error_code(),
+                                primary_cfg.model,
+                                draft.explanation_markdown
+                            );
+                            let rec = EvidenceExplanationRecord {
+                                evidence_id: draft.evidence_id,
+                                artifact_id: artifact_id.to_string(),
+                                verification_status: draft.verification_status.as_str().to_string(),
+                                verification_note: Some(draft.verification_note),
+                                explanation_markdown: md,
+                                model_id: draft.model_id,
+                                generated_at: now_iso8601(),
+                            };
+                            if let Err(err) = dao.upsert_evidence_explanation(&rec).await {
+                                failure_msgs.push(format!("{}: 存储失败 ({err})", ev.metric));
+                            } else {
+                                saved.push(rec);
+                            }
+                        }
+                        Err(err) => {
+                            failure_msgs.push(format!(
+                                "{}: {}",
+                                ev.metric,
+                                format_agent_error_zh(&err)
+                            ));
+                        }
+                    }
+                }
+            } else {
+                for (ev, err) in failed_items {
+                    failure_msgs.push(format!("{}: {}", ev.metric, format_agent_error_zh(&err)));
+                }
+            }
+        }
+
+        Ok((saved, failure_msgs))
     }
 
     pub async fn quick_explain_financial_cell(
@@ -1281,6 +1538,29 @@ impl AppServices {
         value: &str,
         history_summary: &str,
     ) -> Result<FastInsightRecord, String> {
+        self.quick_explain_financial_cell_with_cancel(
+            symbol,
+            metric,
+            period,
+            value,
+            history_summary,
+            self.shutdown_cancel.child_token(),
+        )
+        .await
+    }
+
+    pub async fn quick_explain_financial_cell_with_cancel(
+        &self,
+        symbol: &str,
+        metric: &str,
+        period: &str,
+        value: &str,
+        history_summary: &str,
+        cancel: CancellationToken,
+    ) -> Result<FastInsightRecord, String> {
+        if cancel.is_cancelled() {
+            return Err("任务已取消".to_string());
+        }
         let cache_key = format!(
             "cell:{}:{}:{}",
             symbol.trim().to_uppercase(),
@@ -1292,19 +1572,40 @@ impl AppServices {
             return Ok(cached);
         }
 
-        let cfg = self.load_fast_llm_config().await;
-        let secret = self.resolve_secret_for_config(&cfg);
-        let (summary, sentiment) = explain_financial_cell(
-            &cfg,
-            secret.as_ref(),
-            symbol,
-            metric,
-            period,
-            value,
-            history_summary,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+        let sym_s = symbol.to_string();
+        let metric_s = metric.to_string();
+        let period_s = period.to_string();
+        let value_s = value.to_string();
+        let hist_s = history_summary.to_string();
+
+        let res = self
+            .run_fast_with_fallback(&cancel, |cfg, secret, c| {
+                let sym_c = sym_s.clone();
+                let metric_c = metric_s.clone();
+                let period_c = period_s.clone();
+                let value_c = value_s.clone();
+                let hist_c = hist_s.clone();
+                async move {
+                    explain_financial_cell(
+                        &cfg,
+                        secret.as_ref(),
+                        &sym_c,
+                        &metric_c,
+                        &period_c,
+                        &value_c,
+                        &hist_c,
+                        c,
+                    )
+                    .await
+                }
+            })
+            .await
+            .map_err(|e| format_agent_error_zh(&e))?;
+
+        let (mut summary, sentiment) = res.value;
+        if let Some((fast_m, code)) = res.fell_back_from {
+            summary = format!("[已由 {fast_m} ({code}) 降级至主力模型] {summary}");
+        }
 
         insight_dao
             .upsert(NewFastInsight {
@@ -1313,7 +1614,7 @@ impl AppServices {
                 symbol: Some(symbol),
                 summary_text: &summary,
                 sentiment: sentiment.as_deref(),
-                model_id: &cfg.model,
+                model_id: &res.used_cfg.model,
                 ttl: chrono::Duration::hours(12),
             })
             .await
@@ -1343,6 +1644,17 @@ impl AppServices {
     pub async fn run_watchlist_fast_scan(
         &self,
     ) -> Result<(Vec<WatchlistFastNote>, String), String> {
+        self.run_watchlist_fast_scan_with_cancel(self.shutdown_cancel.child_token())
+            .await
+    }
+
+    pub async fn run_watchlist_fast_scan_with_cancel(
+        &self,
+        cancel: CancellationToken,
+    ) -> Result<(Vec<WatchlistFastNote>, String), String> {
+        if cancel.is_cancelled() {
+            return Err("任务已取消".to_string());
+        }
         let items = self.load_watchlist().await;
         if items.is_empty() {
             return Err("自选股列表为空，请先添加标的".to_string());
@@ -1353,12 +1665,22 @@ impl AppServices {
         for (idx, item) in items.into_iter().take(20).enumerate() {
             let finance = Arc::clone(&self.finance);
             let permit_sem = Arc::clone(&sem);
+            let item_cancel = cancel.clone();
             join_set.spawn(async move {
                 let _permit = permit_sem.acquire_owned().await.ok();
+                if item_cancel.is_cancelled() {
+                    return (
+                        idx,
+                        item.clone(),
+                        Symbol::new(&item.symbol),
+                        None,
+                        Vec::new(),
+                    );
+                }
                 let sym = Symbol::new(&item.symbol);
                 let (quote_res, news_res) = tokio::join!(
-                    finance.quote(&sym, CancellationToken::new()),
-                    finance.stock_news(&sym, 3, CancellationToken::new())
+                    finance.quote(&sym, item_cancel.clone()),
+                    finance.stock_news(&sym, 3, item_cancel)
                 );
                 (idx, item, sym, quote_res.ok(), news_res.unwrap_or_default())
             });
@@ -1366,9 +1688,16 @@ impl AppServices {
 
         let mut fetched = Vec::new();
         while let Some(res) = join_set.join_next().await {
+            if cancel.is_cancelled() {
+                join_set.abort_all();
+                return Err("任务已取消".to_string());
+            }
             if let Ok(row) = res {
                 fetched.push(row);
             }
+        }
+        if cancel.is_cancelled() {
+            return Err("任务已取消".to_string());
         }
         fetched.sort_by_key(|(idx, _, _, _, _)| *idx);
 
@@ -1424,17 +1753,28 @@ impl AppServices {
             .cloned()
             .map(|item| (item.symbol.clone(), item))
             .collect();
-        let cfg = self.load_fast_llm_config().await;
-        let secret = self.resolve_secret_for_config(&cfg);
-        let notes = scan_watchlist_movers(&cfg, secret.as_ref(), scan_inputs).await;
+        let scan_res = self
+            .run_fast_with_fallback(&cancel, |cfg, secret, c| {
+                let inputs = scan_inputs.clone();
+                async move { scan_watchlist_movers(&cfg, secret.as_ref(), inputs, c).await }
+            })
+            .await
+            .map_err(|e| format_agent_error_zh(&e))?;
+        let notes = scan_res.value;
+        let used_model = scan_res.used_cfg.model;
+        let fallback_note = scan_res
+            .fell_back_from
+            .as_ref()
+            .map(|(fast_m, code)| format!("（由 `{fast_m}` 异常 {code} 自动降级）"))
+            .unwrap_or_default();
 
         let insight_dao = FastInsightDao::new(&self.storage);
         let now = now_iso8601();
         let mut out_notes = Vec::new();
         let mut structured_items = Vec::new();
         let mut md = format!(
-            "# 自选股快速巡检简报\n\n> 生成模型: `{}` · 扫描标的: {} 只 · 时间: {}\n\n| 标的 | 最新价 | 涨跌幅 | 信号 | 一句话驱动归因 |\n|---|---:|---:|---|---|\n",
-            cfg.model,
+            "# 自选股快速巡检简报\n\n> 生成模型: `{}`{fallback_note} · 扫描标的: {} 只 · 时间: {}\n\n| 标的 | 最新价 | 涨跌幅 | 信号 | 一句话驱动归因 |\n|---|---:|---:|---|---|\n",
+            used_model,
             notes.len(),
             now.chars().take(19).collect::<String>()
         );
@@ -1507,7 +1847,7 @@ impl AppServices {
             ),
             content_json: serde_json::json!({
                 "kind": "watchlist_fast_scan",
-                "model": cfg.model,
+                "model": used_model,
                 "count": out_notes.len(),
                 "generated_at": now.chars().take(19).collect::<String>(),
                 "items": structured_items,
@@ -1604,9 +1944,44 @@ impl AppServices {
         first_prompt: &str,
         symbol: Option<&str>,
     ) -> Option<String> {
-        let cfg = self.load_fast_llm_config().await;
-        let secret = self.resolve_secret_for_config(&cfg);
-        let title = generate_session_title(&cfg, secret.as_ref(), first_prompt, symbol).await;
+        self.auto_title_session_with_cancel(
+            session_id,
+            first_prompt,
+            symbol,
+            self.shutdown_cancel.child_token(),
+        )
+        .await
+    }
+
+    pub async fn auto_title_session_with_cancel(
+        &self,
+        session_id: &str,
+        first_prompt: &str,
+        symbol: Option<&str>,
+        cancel: CancellationToken,
+    ) -> Option<String> {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let prompt_owned = first_prompt.to_string();
+        let symbol_owned = symbol.map(ToString::to_string);
+        let title = match self
+            .run_fast_with_fallback(&cancel, |cfg, secret, c| {
+                let p = prompt_owned.clone();
+                let s = symbol_owned.clone();
+                async move {
+                    try_generate_session_title(&cfg, secret.as_ref(), &p, s.as_deref(), c).await
+                }
+            })
+            .await
+        {
+            Ok(res) => res.value,
+            Err(AgentError::Cancelled) => return None,
+            Err(_) => {
+                generate_session_title(&mock_demo_llm_config(), None, first_prompt, symbol, cancel)
+                    .await
+            }
+        };
         if SessionDao::new(&self.storage)
             .update_title(session_id, &title)
             .await
@@ -1649,6 +2024,18 @@ impl AppServices {
         &self,
         raw_key: &str,
     ) -> Result<ProviderCapabilities, String> {
+        self.validate_and_save_fmp_key_with_cancel(raw_key, self.shutdown_cancel.child_token())
+            .await
+    }
+
+    pub async fn validate_and_save_fmp_key_with_cancel(
+        &self,
+        raw_key: &str,
+        cancel: CancellationToken,
+    ) -> Result<ProviderCapabilities, String> {
+        if cancel.is_cancelled() {
+            return Err("任务已取消".to_string());
+        }
         let trimmed = raw_key.trim();
         if trimmed.is_empty() {
             return Err("FMP API Key cannot be empty".to_string());
@@ -1661,7 +2048,7 @@ impl AppServices {
         .map_err(|e| e.to_string())?;
 
         let caps = probe_client
-            .validate_key_and_probe(CancellationToken::new())
+            .validate_key_and_probe(cancel)
             .await
             .map_err(|e| e.to_string())?;
 
@@ -1722,9 +2109,19 @@ impl AppServices {
             pending_release: pending_release.clone(),
         };
 
+        let clamped_budget = BudgetPolicy {
+            max_turns: budget.max_turns.clamp(4, 48),
+            max_tool_calls: budget.max_tool_calls.clamp(8, 96),
+            max_total_tokens: budget.max_total_tokens.clamp(50_000, 2_000_000),
+            step_timeout_secs: budget.step_timeout_secs.clamp(15, 180),
+            total_timeout_secs: budget.total_timeout_secs.clamp(60, 900),
+            require_approval_for_writes: budget.require_approval_for_writes,
+        };
+
         let gate: Arc<dyn ApprovalGate> = Arc::new(ChannelApprovalGate {
             pending: Arc::clone(&self.pending_approvals),
             cancel: cancel.clone(),
+            timeout: Duration::from_secs(clamped_budget.step_timeout_secs.max(30)),
         });
 
         let backend: Arc<dyn AgentBackend> = if provider.kind == LlmProviderKind::MockDemo {
@@ -1764,12 +2161,12 @@ impl AppServices {
                 watchlist,
                 active_skill,
                 provider,
-                budget,
+                clamped_budget,
                 event_tx,
                 cancel,
             )
             .await
-            .map_err(|e| e.to_string());
+            .map_err(|e| format_agent_error_zh(&e));
 
         // 若旧释放提示已在本次对话发送给 Agent，且期间未触发新的内核释放事件，则清除旧挂起标志
         if let Some(consumed) = pending_release
@@ -1781,6 +2178,341 @@ impl AppServices {
 
         out
     }
+
+    pub async fn list_workspace_files(&self) -> Vec<WorkspaceFileRecord> {
+        WorkspaceFileDao::new(&self.storage)
+            .list(50)
+            .await
+            .unwrap_or_default()
+    }
+
+    /// 校验并导入本地研究资料文件（复制托管副本到 `<data_dir>/workspace_files` 并注册到 SQLite），
+    /// 供 Agent 工具与 Python 沙箱安全按需读取。
+    pub async fn import_workspace_files(&self, paths: Vec<PathBuf>) -> WorkspaceFileImportResult {
+        let mut result = WorkspaceFileImportResult::default();
+        if paths.is_empty() {
+            return result;
+        }
+
+        let files_dir = self.data_dir.join("workspace_files");
+        if let Err(err) = std::fs::create_dir_all(&files_dir) {
+            result.skipped.push((
+                "workspace_files".to_string(),
+                format!("创建工作区文件托管目录失败: {err}"),
+            ));
+            return result;
+        }
+
+        let dao = WorkspaceFileDao::new(&self.storage);
+        for path in paths {
+            let display_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| path.display().to_string());
+
+            let meta = match tokio::fs::metadata(&path).await {
+                Ok(m) => m,
+                Err(err) => {
+                    result
+                        .skipped
+                        .push((display_name, format!("无法读取文件信息: {err}")));
+                    continue;
+                }
+            };
+            if !meta.is_file() {
+                result
+                    .skipped
+                    .push((display_name, "仅支持导入普通文件，不支持目录".to_string()));
+                continue;
+            }
+            if meta.len() > MAX_IMPORT_FILE_BYTES {
+                result.skipped.push((
+                    display_name,
+                    format!(
+                        "文件大小 {:.1} MB 超过 32 MB 导入上限",
+                        meta.len() as f64 / (1024.0 * 1024.0)
+                    ),
+                ));
+                continue;
+            }
+
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+
+            let bytes = match tokio::fs::read(&path).await {
+                Ok(b) => b,
+                Err(err) => {
+                    result
+                        .skipped
+                        .push((display_name, format!("读取文件内容失败: {err}")));
+                    continue;
+                }
+            };
+            if !is_allowed_text_extension(&ext) {
+                if bytes.contains(&0) {
+                    result.skipped.push((
+                        display_name,
+                        "不支持二进制文件（仅支持 JSON/Markdown/CSV/TXT 等文本研究资料）"
+                            .to_string(),
+                    ));
+                    continue;
+                }
+                if std::str::from_utf8(&bytes).is_err() {
+                    result.skipped.push((
+                        display_name,
+                        format!("不支持的扩展名 `.{ext}` 或非 UTF-8 编码文件"),
+                    ));
+                    continue;
+                }
+            } else if bytes.contains(&0) {
+                result.skipped.push((
+                    display_name,
+                    "文件内容包含二进制 NUL 字节，已跳过导入".to_string(),
+                ));
+                continue;
+            }
+
+            let text = match String::from_utf8(bytes) {
+                Ok(t) => t,
+                Err(_) => {
+                    result.skipped.push((
+                        display_name,
+                        "仅支持 UTF-8 编码的文本/JSON/CSV 文件".to_string(),
+                    ));
+                    continue;
+                }
+            };
+
+            let digest = sha256_hex(text.as_bytes());
+            let safe_name = sanitize_import_filename(&display_name);
+            let stored_file_name = format!("{}_{}", &digest[..16], safe_name);
+            let stored_path = files_dir.join(stored_file_name);
+
+            if let Err(err) = tokio::fs::write(&stored_path, text.as_bytes()).await {
+                result
+                    .skipped
+                    .push((display_name, format!("写入工作区托管副本失败: {err}")));
+                continue;
+            }
+
+            let line_count = if text.is_empty() {
+                0
+            } else {
+                text.lines().count() as i64
+            };
+            let (mime_type, schema_hint, summary) =
+                inspect_imported_text_file(&display_name, &ext, &text);
+
+            let rec = WorkspaceFileRecord {
+                id: format!("file-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
+                name: display_name.clone(),
+                stored_path: stored_path.display().to_string(),
+                source_path: Some(path.display().to_string()),
+                mime_type,
+                extension: ext,
+                size_bytes: text.len() as i64,
+                line_count,
+                sha256: digest,
+                schema_hint,
+                summary,
+                created_at: String::new(),
+                updated_at: String::new(),
+            };
+
+            match dao.upsert_by_sha256(&rec).await {
+                Ok(saved) => result.imported.push(saved),
+                Err(err) => result
+                    .skipped
+                    .push((display_name, format!("保存文件注册表失败: {err}"))),
+            }
+        }
+
+        result
+    }
+
+    /// 移除指定已导入研究文件（当磁盘托管副本不再被任何记录引用时一并清理）。
+    pub async fn remove_workspace_file(&self, file_id: &str) -> Result<bool, String> {
+        let dao = WorkspaceFileDao::new(&self.storage);
+        let removed = dao
+            .delete(file_id)
+            .await
+            .map_err(|e| format!("移除导入文件失败: {e}"))?;
+        let Some(rec) = removed else {
+            return Ok(false);
+        };
+        let remaining = dao
+            .count_by_stored_path(&rec.stored_path)
+            .await
+            .unwrap_or(1);
+        if remaining == 0 {
+            let _ = tokio::fs::remove_file(&rec.stored_path).await;
+        }
+        Ok(true)
+    }
+}
+
+pub const MAX_IMPORT_FILE_BYTES: u64 = 32 * 1024 * 1024;
+
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceFileImportResult {
+    pub imported: Vec<WorkspaceFileRecord>,
+    pub skipped: Vec<(String, String)>,
+}
+
+fn is_allowed_text_extension(ext: &str) -> bool {
+    matches!(
+        ext,
+        "json"
+            | "jsonl"
+            | "md"
+            | "markdown"
+            | "txt"
+            | "csv"
+            | "tsv"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "xml"
+            | "html"
+            | "htm"
+            | "log"
+            | "py"
+            | "sql"
+    )
+}
+
+fn sanitize_import_filename(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('_');
+    if trimmed.is_empty() {
+        "imported_file.txt".to_string()
+    } else {
+        trimmed.chars().take(80).collect()
+    }
+}
+
+/// 自动识别导入研究资料的文件类型、结构提示与精炼中文摘要（纯函数，无副作用）。
+pub fn inspect_imported_text_file(
+    _name: &str,
+    ext: &str,
+    content: &str,
+) -> (String, Option<String>, String) {
+    let mime = match ext {
+        "json" | "jsonl" => "application/json",
+        "md" | "markdown" => "text/markdown",
+        "csv" => "text/csv",
+        "tsv" => "text/tab-separated-values",
+        "yaml" | "yml" => "application/yaml",
+        _ => "text/plain",
+    }
+    .to_string();
+
+    if matches!(ext, "json" | "")
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(content)
+    {
+        if let Some(obj) = val.as_object() {
+            let schema_ver = obj
+                .get("schema_version")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            if schema_ver
+                .as_deref()
+                .is_some_and(|s| s.contains("industry_chain.graph"))
+                || (obj.get("nodes").is_some_and(|v| v.is_array())
+                    && obj.get("edges").is_some_and(|v| v.is_array()))
+            {
+                let title = obj
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("产业链图谱");
+                let nodes_len = obj
+                    .get("nodes")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                let edges_len = obj
+                    .get("edges")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                let hint = schema_ver.or_else(|| Some("industry_chain_graph".to_string()));
+                let summary = format!("{title}: {nodes_len} 节点 / {edges_len} 边");
+                return ("application/json".to_string(), hint, summary);
+            }
+            let sample_keys: Vec<&str> = obj.keys().take(4).map(String::as_str).collect();
+            let summary = format!(
+                "JSON 对象 ({} 个顶层字段: {})",
+                obj.len(),
+                sample_keys.join(", ")
+            );
+            return ("application/json".to_string(), schema_ver, summary);
+        }
+        if let Some(arr) = val.as_array() {
+            let summary = format!("JSON 数组 ({} 条记录)", arr.len());
+            return ("application/json".to_string(), None, summary);
+        }
+    }
+
+    if matches!(ext, "csv" | "tsv") {
+        let sep = if ext == "tsv" { '\t' } else { ',' };
+        let mut lines = content.lines().filter(|l| !l.trim().is_empty());
+        if let Some(header) = lines.next() {
+            let cols: Vec<&str> = header.split(sep).map(str::trim).collect();
+            let rows_count = lines.count();
+            let head_cols: Vec<&str> = cols.iter().take(4).copied().collect();
+            let summary = format!(
+                "{} 表格 ({} 列 [{}], {} 行数据)",
+                ext.to_ascii_uppercase(),
+                cols.len(),
+                head_cols.join(", "),
+                rows_count
+            );
+            return (mime, Some("tabular".to_string()), summary);
+        }
+    }
+
+    let line_count = content.lines().count();
+    if matches!(ext, "md" | "markdown") {
+        if let Some(heading) = content
+            .lines()
+            .map(str::trim)
+            .find(|l| l.starts_with('#'))
+            .map(|l| l.trim_start_matches('#').trim())
+            .filter(|s| !s.is_empty())
+        {
+            return (
+                mime,
+                Some("markdown".to_string()),
+                format!("{heading} ({line_count} 行)"),
+            );
+        }
+        return (
+            mime,
+            Some("markdown".to_string()),
+            format!("Markdown 文档 ({line_count} 行)"),
+        );
+    }
+
+    let summary = format!(
+        "文本文档 ({line_count} 行, {} 字符)",
+        content.chars().count()
+    );
+    (mime, None, summary)
 }
 
 async fn seed_default_watchlist(storage: &StoragePool) -> anyhow::Result<()> {
@@ -1889,6 +2621,7 @@ impl AppServices {
             db_path,
             agent_budget: Mutex::new(BudgetPolicy::default()),
             pending_approvals: Arc::new(Mutex::new(HashMap::new())),
+            shutdown_cancel: CancellationToken::new(),
         }))
     }
 }
@@ -2101,6 +2834,451 @@ mod tests {
         assert_eq!(persisted.max_turns, 48);
         assert!(!persisted.require_approval_for_writes);
 
+        drop(svc);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn fast_model_failure_falls_back_to_primary_and_propagates_cancel() {
+        let tmp = test_temp_dir("fast-fallback-cancel");
+        let svc = AppServices::for_test(tmp.clone()).unwrap();
+        let rt = Arc::clone(&svc.runtime);
+
+        rt.block_on(async {
+            // 配置无密钥的 CustomOpenAi 作为 Fast 模型（会返回 MissingCredential），Primary 保持 MockDemo
+            svc.upsert_llm_profile(UpsertLlmProfileInput {
+                id: Some("broken-fast".to_string()),
+                kind: LlmProviderKind::CustomOpenAi,
+                display_name: "Broken Fast Gateway".to_string(),
+                base_url: Some("http://127.0.0.1:9/v1".to_string()),
+                default_model: "qwen-broken-fast".to_string(),
+                models: vec!["qwen-broken-fast".to_string()],
+                api_key: None,
+                set_as_primary: false,
+                set_as_fast: true,
+                fast_model: Some("qwen-broken-fast".to_string()),
+            })
+            .await
+            .unwrap();
+
+            assert_eq!(svc.load_fast_llm_config().await.model, "qwen-broken-fast");
+            assert_eq!(
+                svc.load_active_llm_config().await.kind,
+                LlmProviderKind::MockDemo
+            );
+
+            // 1. 预取消令牌应立即阻断而不触发降级回退
+            let cancelled = CancellationToken::new();
+            cancelled.cancel();
+            let scan_cancel_err = svc
+                .run_watchlist_fast_scan_with_cancel(cancelled.clone())
+                .await
+                .unwrap_err();
+            assert!(scan_cancel_err.contains("取消"));
+            assert!(
+                svc.quick_explain_financial_cell_with_cancel(
+                    "NVDA",
+                    "毛利率",
+                    "FY2025",
+                    "75.0%",
+                    "FY2024=72.7%",
+                    cancelled.clone(),
+                )
+                .await
+                .unwrap_err()
+                .contains("取消")
+            );
+            assert!(
+                svc.auto_title_session_with_cancel(
+                    "s-cancel",
+                    "分析 NVDA",
+                    Some("NVDA"),
+                    cancelled
+                )
+                .await
+                .is_none()
+            );
+
+            // 2. 自选股快扫从失效 Fast 自动降级到 Primary (MockDemo)
+            let (notes, art_id) = svc
+                .run_watchlist_fast_scan_with_cancel(CancellationToken::new())
+                .await
+                .unwrap();
+            assert!(!notes.is_empty());
+            let (art, evs, _) = svc
+                .load_artifact_detail_with_explanations(&art_id)
+                .await
+                .unwrap();
+            assert!(
+                art.markdown_body
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("自动降级")
+            );
+
+            // 3. 单条与批量证据解读自动降级到 Primary
+            let single = svc
+                .explain_artifact_evidence_with_cancel(
+                    &art_id,
+                    &evs[0].id,
+                    true,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            assert!(single.explanation_markdown.contains("已自动降级至主力模型"));
+            assert_eq!(single.model_id, "folio-mock-analyst-v1");
+
+            let (batch_saved, batch_failures) = svc
+                .batch_explain_artifact_evidences_report(&art_id, CancellationToken::new())
+                .await
+                .unwrap();
+            assert!(batch_failures.is_empty());
+            assert_eq!(batch_saved.len(), evs.len());
+
+            // 4. 财报单元格快解自动降级到 Primary
+            let cell = svc
+                .quick_explain_financial_cell_with_cancel(
+                    "NVDA",
+                    "毛利率",
+                    "FY2025",
+                    "75.0%",
+                    "FY2024=72.7%",
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            assert!(cell.summary_text.contains("降级至主力模型"));
+            assert_eq!(cell.model_id, "folio-mock-analyst-v1");
+
+            // 5. 自动会话命名从失效 Fast 自动降级到 Primary
+            let sid = "sess-auto-title-fallback";
+            SessionDao::new(&svc.storage)
+                .create(&SessionRecord {
+                    id: sid.to_string(),
+                    workspace_id: None,
+                    title: "临时标题".to_string(),
+                    symbol: Some("NVDA".to_string()),
+                    skill_name: None,
+                    provider_id: Some("mock-demo".to_string()),
+                    status: "completed".to_string(),
+                    token_budget: 400_000,
+                    tool_call_budget: 32,
+                    tokens_used: 0,
+                    tool_calls_used: 0,
+                    error_message: None,
+                    created_at: now_iso8601(),
+                    updated_at: now_iso8601(),
+                })
+                .await
+                .unwrap();
+            let title = svc
+                .auto_title_session_with_cancel(
+                    sid,
+                    "请对比 NVDA 与 AMD 估值",
+                    Some("NVDA"),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            assert!(!title.trim().is_empty());
+
+            // 4. cancel_background_tasks 应立即取消派生子令牌
+            let child = svc.shutdown_cancel.child_token();
+            assert!(!child.is_cancelled());
+            svc.cancel_background_tasks();
+            assert!(child.is_cancelled());
+        });
+
+        drop(rt);
+        drop(svc);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn batch_explain_persists_partial_successes_and_summarizes_failures() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let tmp = test_temp_dir("batch-partial");
+        let svc = AppServices::for_test(tmp.clone()).unwrap();
+        let rt = Arc::clone(&svc.runtime);
+
+        rt.block_on(async {
+            // 启动本地轻量 HTTP Mock 服务：第 1 次请求返回 200 OK，其余请求返回 400 Bad Request
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hit_count = Arc::new(AtomicUsize::new(0));
+            let hit_clone = Arc::clone(&hit_count);
+
+            let server_task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let idx = hit_clone.fetch_add(1, Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let _ = socket.read(&mut buf).await;
+                        let (status, body) = if idx == 0 {
+                            (
+                                "200 OK",
+                                serde_json::json!({
+                                    "id": "chatcmpl-1",
+                                    "object": "chat.completion",
+                                    "created": 1700000000,
+                                    "model": "test-model",
+                                    "choices": [{
+                                        "index": 0,
+                                        "message": {
+                                            "role": "assistant",
+                                            "content": "这是有效的单条证据解读。"
+                                        },
+                                        "finish_reason": "stop"
+                                    }],
+                                    "usage": {
+                                        "prompt_tokens": 10,
+                                        "completion_tokens": 8,
+                                        "total_tokens": 18
+                                    }
+                                })
+                                .to_string(),
+                            )
+                        } else {
+                            (
+                                "400 Bad Request",
+                                serde_json::json!({
+                                    "error": {
+                                        "message": "bad request for second evidence",
+                                        "type": "invalid_request_error"
+                                    }
+                                })
+                                .to_string(),
+                            )
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            // 将本地服务同时设为 Primary 与 Fast，验证部分失败不丢弃已成功结果
+            svc.upsert_llm_profile(UpsertLlmProfileInput {
+                id: Some("local-partial".to_string()),
+                kind: LlmProviderKind::CustomOpenAi,
+                display_name: "Local Partial Mock".to_string(),
+                base_url: Some(format!("http://{addr}/v1")),
+                default_model: "test-model".to_string(),
+                models: vec!["test-model".to_string()],
+                api_key: Some("sk-local-test".to_string()),
+                set_as_primary: true,
+                set_as_fast: true,
+                fast_model: Some("test-model".to_string()),
+            })
+            .await
+            .unwrap();
+
+            let art_id = "art-partial-1";
+            let now = now_iso8601();
+            let art = ArtifactRecord {
+                id: art_id.to_string(),
+                session_id: None,
+                symbol: Some("NVDA".to_string()),
+                kind: ArtifactKind::ResearchReport.as_str().to_string(),
+                title: "Partial Batch Test".to_string(),
+                content_json: "{}".to_string(),
+                markdown_body: Some("# Test".to_string()),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            };
+            let evs = vec![
+                EvidenceRefRecord {
+                    id: "ev-p-1".to_string(),
+                    artifact_id: art_id.to_string(),
+                    symbol: "NVDA".to_string(),
+                    metric: "营业收入".to_string(),
+                    value_text: "$130.5B".to_string(),
+                    currency: Some("USD".to_string()),
+                    period: Some("FY2025".to_string()),
+                    fiscal_year: Some(2025),
+                    formula: None,
+                    source: "FMP".to_string(),
+                    endpoint: "income-statement".to_string(),
+                    retrieved_at: now.clone(),
+                },
+                EvidenceRefRecord {
+                    id: "ev-p-2".to_string(),
+                    artifact_id: art_id.to_string(),
+                    symbol: "NVDA".to_string(),
+                    metric: "净利润".to_string(),
+                    value_text: "$72.9B".to_string(),
+                    currency: Some("USD".to_string()),
+                    period: Some("FY2025".to_string()),
+                    fiscal_year: Some(2025),
+                    formula: None,
+                    source: "FMP".to_string(),
+                    endpoint: "income-statement".to_string(),
+                    retrieved_at: now,
+                },
+            ];
+            ArtifactDao::new(&svc.storage)
+                .save_with_evidence(&art, &evs)
+                .await
+                .unwrap();
+
+            let (saved, failures) = svc
+                .batch_explain_artifact_evidences_report(art_id, CancellationToken::new())
+                .await
+                .unwrap();
+            assert_eq!(saved.len(), 1);
+            assert_eq!(failures.len(), 1);
+
+            // 验证已成功的那条已落盘，不会因另一条失败而被回滚丢弃
+            let persisted = ArtifactDao::new(&svc.storage)
+                .list_evidence_explanations(art_id)
+                .await
+                .unwrap();
+            assert_eq!(persisted.len(), 1);
+            assert_eq!(persisted[0].explanation_markdown, "这是有效的单条证据解读。");
+
+            server_task.abort();
+        });
+
+        drop(rt);
+        drop(svc);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn approval_gate_denies_on_timeout_and_cancel_and_cleans_pending() {
+        let tmp = test_temp_dir("approval-gate");
+        let svc = AppServices::for_test(tmp.clone()).unwrap();
+        let rt = Arc::clone(&svc.runtime);
+
+        rt.block_on(async {
+            // 1. 超时自动拒绝并清理 pending
+            let gate_timeout = ChannelApprovalGate {
+                pending: Arc::clone(&svc.pending_approvals),
+                cancel: CancellationToken::new(),
+                timeout: Duration::from_millis(30),
+            };
+            let decision = gate_timeout
+                .request_approval(ApprovalRequest {
+                    approval_id: "ap-timeout".to_string(),
+                    tool_name: "run_python_analysis".to_string(),
+                    reason: "test timeout".to_string(),
+                    preview_args: serde_json::json!({}),
+                })
+                .await;
+            assert_eq!(decision, ApprovalDecision::Deny);
+            assert!(svc.pending_approvals.lock().unwrap().is_empty());
+
+            // 2. 取消自动拒绝并清理 pending
+            let cancel = CancellationToken::new();
+            let gate_cancel = ChannelApprovalGate {
+                pending: Arc::clone(&svc.pending_approvals),
+                cancel: cancel.clone(),
+                timeout: Duration::from_secs(30),
+            };
+            let cancel_trigger = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                cancel.cancel();
+            });
+            let decision = gate_cancel
+                .request_approval(ApprovalRequest {
+                    approval_id: "ap-cancel".to_string(),
+                    tool_name: "update_watchlist".to_string(),
+                    reason: "test cancel".to_string(),
+                    preview_args: serde_json::json!({}),
+                })
+                .await;
+            let _ = cancel_trigger.await;
+            assert_eq!(decision, ApprovalDecision::Deny);
+            assert!(svc.pending_approvals.lock().unwrap().is_empty());
+
+            // 3. 显式批准正常放行
+            let gate_ok = ChannelApprovalGate {
+                pending: Arc::clone(&svc.pending_approvals),
+                cancel: CancellationToken::new(),
+                timeout: Duration::from_secs(5),
+            };
+            let svc_clone = Arc::clone(&svc);
+            let resolver = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                svc_clone.resolve_approval("ap-ok", ApprovalDecision::Approve);
+            });
+            let decision = gate_ok
+                .request_approval(ApprovalRequest {
+                    approval_id: "ap-ok".to_string(),
+                    tool_name: "run_python_analysis".to_string(),
+                    reason: "test approve".to_string(),
+                    preview_args: serde_json::json!({}),
+                })
+                .await;
+            let _ = resolver.await;
+            assert_eq!(decision, ApprovalDecision::Approve);
+            assert!(svc.pending_approvals.lock().unwrap().is_empty());
+        });
+
+        drop(rt);
+        drop(svc);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn import_workspace_files_detects_graph_dedups_and_rejects_binary() {
+        let tmp = test_temp_dir("import-files");
+        let svc = AppServices::for_test(tmp.clone()).unwrap();
+        let rt = Arc::clone(&svc.runtime);
+
+        let src_dir = tmp.join("src_inputs");
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        let graph_file = src_dir.join("graph.json");
+        std::fs::write(
+            &graph_file,
+            r#"{"schema_version":"nb_alpha.industry_chain.graph.v2","title":"AIDC 产业链研究","nodes":[{"node_id":"n1"}],"edges":[{"edge_id":"e1"}]}"#,
+        )
+        .unwrap();
+
+        let bin_file = src_dir.join("binary.dat");
+        std::fs::write(&bin_file, [0u8, 159, 146, 150, 0]).unwrap();
+
+        rt.block_on(async {
+            let res1 = svc
+                .import_workspace_files(vec![graph_file.clone(), bin_file.clone(), src_dir.clone()])
+                .await;
+            assert_eq!(res1.imported.len(), 1);
+            assert_eq!(res1.skipped.len(), 2);
+            assert_eq!(
+                res1.imported[0].schema_hint.as_deref(),
+                Some("nb_alpha.industry_chain.graph.v2")
+            );
+            assert!(res1.imported[0].summary.contains("1 节点 / 1 边"));
+
+            let stored_copy = PathBuf::from(&res1.imported[0].stored_path);
+            assert!(stored_copy.exists());
+
+            // 相同内容重复导入自动去重并保留原 ID
+            let res2 = svc.import_workspace_files(vec![graph_file.clone()]).await;
+            assert_eq!(res2.imported.len(), 1);
+            assert_eq!(res2.imported[0].id, res1.imported[0].id);
+            assert_eq!(svc.list_workspace_files().await.len(), 1);
+
+            // 删除记录同时清理磁盘副本
+            assert!(
+                svc.remove_workspace_file(&res1.imported[0].id)
+                    .await
+                    .unwrap()
+            );
+            assert!(!stored_copy.exists());
+            assert!(svc.list_workspace_files().await.is_empty());
+        });
+
+        drop(rt);
         drop(svc);
         let _ = std::fs::remove_dir_all(&tmp);
     }

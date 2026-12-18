@@ -177,7 +177,7 @@ pub fn render_candlestick_canvas(props: CandlestickChartProps) -> impl IntoEleme
     let latest_is_gain = latest_candle.map(|c| c.close >= c.open).unwrap_or(true);
     let latest_price_str = latest_close
         .map(|p| format!("{currency_symbol}{p:.2}"))
-        .unwrap_or_else(|| "--".to_string());
+        .unwrap_or_else(|| theme::EMPTY_VALUE.to_string());
     let latest_y_frac = latest_close
         .map(|p| ((max_p - p) / span_p).clamp(0.03, 0.90) as f32)
         .unwrap_or(0.5);

@@ -13,34 +13,61 @@ use folio_storage::ArtifactKind;
 use crate::models::ToolOutput;
 use crate::tools::{ToolRuntimeEnv, make_evidence, to_json_val};
 
+/// K 线采样周期。
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+pub enum CandleIntervalInput {
+    #[serde(rename = "daily", alias = "1day", alias = "1D")]
+    Daily,
+    #[serde(rename = "5min")]
+    FiveMin,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SearchStockInput {
+    /// 公司名称或股票代码检索词（例如 `"NVIDIA"` 或 `"NVDA"`）
     pub query: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SymbolOnlyInput {
+    /// 标准股票代码（例如 `"NVDA"`, `"AAPL"`, `"0700.HK"`, `"600519.SS"`）
     pub symbol: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct HistoricalPricesInput {
+    /// 标准股票代码
     pub symbol: String,
+    /// 拉取 K 线根数（默认 120，建议 `30..=365`）
+    #[serde(default)]
     pub limit: Option<usize>,
-    pub interval: Option<String>,
+    /// 采样周期：`daily`（日线，默认）或 `5min`（5 分钟线）
+    #[serde(default)]
+    pub interval: Option<CandleIntervalInput>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ScreenStocksInput {
+    /// 行业板块过滤（如 `"Technology"`）
+    #[serde(default)]
     pub sector: Option<String>,
+    /// 交易所过滤（如 `"NASDAQ"`, `"NYSE"`, `"HKSE"`）
+    #[serde(default)]
     pub exchange: Option<String>,
+    /// 最低市值过滤（美元整数）
+    #[serde(default)]
     pub market_cap_more_than: Option<i64>,
+    /// 最大返回数量（默认 20）
+    #[serde(default)]
     pub limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct StockNewsInput {
+    /// 标准股票代码
     pub symbol: String,
+    /// 返回新闻条数（默认 5）
+    #[serde(default)]
     pub limit: Option<usize>,
 }
 
@@ -152,8 +179,8 @@ pub async fn run_get_historical_prices(
     input: HistoricalPricesInput,
 ) -> Result<ToolOutput, String> {
     let sym = Symbol::new(&input.symbol);
-    let interval = match input.interval.as_deref() {
-        Some("5min") => CandleInterval::FiveMin,
+    let interval = match input.interval {
+        Some(CandleIntervalInput::FiveMin) => CandleInterval::FiveMin,
         _ => CandleInterval::Daily,
     };
     let candles = env

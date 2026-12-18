@@ -109,7 +109,7 @@ pub struct ChartViewActions {
 
 fn format_market_amount(region: MarketRegion, cur_sym: &str, amount: f64) -> String {
     if !amount.is_finite() || amount <= 0.0 {
-        return "--".to_string();
+        return theme::EMPTY_VALUE.to_string();
     }
     match region {
         MarketRegion::Cn | MarketRegion::Hk => {
@@ -278,7 +278,7 @@ pub fn render_chart_view(props: ChartViewProps<'_>, actions: ChartViewActions) -
 
     let price_str = latest_price
         .map(|p| format!("{cur_sym}{p:.2}"))
-        .unwrap_or_else(|| "--".to_string());
+        .unwrap_or_else(|| theme::EMPTY_VALUE.to_string());
     let chg_val_opt = quote
         .and_then(|q| q.change.and_then(|v| v.to_f64()))
         .or_else(|| last_daily.and_then(|c| c.change.and_then(|v| v.to_f64())));
@@ -295,7 +295,7 @@ pub fn render_chart_view(props: ChartViewProps<'_>, actions: ChartViewActions) -
     };
     let chg_amt_str = chg_val_opt
         .map(|v| format!("{v:+.2}"))
-        .unwrap_or_else(|| "--".to_string());
+        .unwrap_or_else(|| theme::EMPTY_VALUE.to_string());
 
     let high_val = quote
         .and_then(|q| q.day_high.and_then(|v| v.to_f64()))
@@ -314,11 +314,6 @@ pub fn render_chart_view(props: ChartViewProps<'_>, actions: ChartViewActions) -
                 .profile
                 .and_then(|p| p.market_cap.and_then(|v| v.to_f64()))
         });
-    let pe_ttm = props
-        .statements
-        .and_then(|s| s.key_metrics.first())
-        .and_then(|m| m.pe_ratio)
-        .filter(|v| v.is_finite() && *v > 0.0);
 
     let vol_val = quote
         .and_then(|q| q.volume)
@@ -337,32 +332,32 @@ pub fn render_chart_view(props: ChartViewProps<'_>, actions: ChartViewActions) -
         _ => None,
     };
 
-    let quote_cell = |lbl: &'static str, val: String, val_color: Hsla| {
+    let quote_chip = |lbl: &'static str, val: String, val_color: Hsla| {
         div()
             .flex()
             .items_baseline()
-            .justify_between()
-            .gap_2()
+            .gap_1()
+            .whitespace_nowrap()
             .child(div().text_xs().text_color(theme::text_muted()).child(lbl))
             .child(
                 div()
                     .text_xs()
                     .font_family(theme::mono_font())
                     .font_weight(FontWeight::MEDIUM)
+                    .text_right()
                     .text_color(val_color)
-                    .whitespace_nowrap()
                     .child(val),
             )
     };
 
     let fmt_opt_price = |v: Option<f64>| -> String {
         v.map(|p| format!("{p:.2}"))
-            .unwrap_or_else(|| "--".to_string())
+            .unwrap_or_else(|| theme::EMPTY_VALUE.to_string())
     };
 
     let header = div()
         .px_3()
-        .py_2()
+        .py_1p5()
         .bg(theme::bg_sidebar())
         .border_b_1()
         .border_color(theme::border_subtle())
@@ -370,151 +365,109 @@ pub fn render_chart_view(props: ChartViewProps<'_>, actions: ChartViewActions) -
         .items_center()
         .justify_between()
         .flex_wrap()
-        .gap_4()
+        .gap_3()
         .child(
-            div().flex().items_center().gap_3().child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .child(
-                        div()
-                            .text_2xl()
-                            .font_weight(FontWeight::BOLD)
-                            .font_family(theme::mono_font())
-                            .text_color(chg_color)
-                            .child(price_str),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .px_1p5()
-                                    .py(px(1.0))
-                                    .rounded_sm()
-                                    .font_family(theme::mono_font())
-                                    .bg(if is_up {
-                                        theme::gain_bg()
-                                    } else {
-                                        theme::loss_bg()
-                                    })
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(chg_color)
-                                    .child(format!("{chg_prefix} {chg_amt_str} ({chg_pct:+.2}%)")),
-                            )
-                            .child(
-                                div()
-                                    .px_1p5()
-                                    .py(px(1.0))
-                                    .rounded_sm()
-                                    .bg(theme::bg_elevated())
-                                    .text_xs()
-                                    .text_color(theme::text_muted())
-                                    .child(region.label_zh()),
-                            ),
-                    ),
-            ),
-        )
-        .child(
-            // 3 列 × 3 行紧凑盘口矩阵（高/低/开相对昨收独立着色）
             div()
                 .flex()
                 .items_center()
-                .gap_5()
-                .flex_wrap()
+                .gap_2p5()
                 .child(
                     div()
-                        .w(px(98.0))
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
-                        .child(quote_cell(
-                            "高",
-                            fmt_opt_price(high_val),
-                            color_vs_ref(high_val, prev_close_val),
-                        ))
-                        .child(quote_cell(
-                            "低",
-                            fmt_opt_price(low_val),
-                            color_vs_ref(low_val, prev_close_val),
-                        ))
-                        .child(quote_cell(
-                            "开",
-                            fmt_opt_price(open_val),
-                            color_vs_ref(open_val, prev_close_val),
-                        )),
+                        .text_xl()
+                        .font_weight(FontWeight::BOLD)
+                        .font_family(theme::mono_font())
+                        .text_color(chg_color)
+                        .child(price_str),
                 )
                 .child(
                     div()
-                        .w(px(126.0))
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
-                        .child(quote_cell(
-                            "昨收",
-                            if prev_close_val > 0.0 {
-                                format!("{prev_close_val:.2}")
-                            } else {
-                                "--".to_string()
-                            },
-                            theme::text_secondary(),
-                        ))
-                        .child(quote_cell(
-                            "市值",
-                            mcap_val
-                                .map(|m| format_market_amount(region, cur_sym, m))
-                                .unwrap_or_else(|| "--".to_string()),
-                            theme::text_primary(),
-                        ))
-                        .child(quote_cell(
-                            "市盈TTM",
-                            pe_ttm
-                                .map(|pe| format!("{pe:.2}"))
-                                .unwrap_or_else(|| "--".to_string()),
-                            theme::text_primary(),
-                        )),
-                )
-                .child(
-                    div()
-                        .w(px(126.0))
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
-                        .child(quote_cell(
-                            "量比",
-                            vol_ratio
-                                .map(|r| format!("{r:.2}"))
-                                .unwrap_or_else(|| "--".to_string()),
-                            match vol_ratio {
-                                Some(r) if r >= 1.0 => theme::gain_color(),
-                                Some(_) => theme::loss_color(),
-                                None => theme::text_muted(),
-                            },
-                        ))
-                        .child(quote_cell(
-                            "振幅",
-                            amplitude_pct
-                                .map(|a| format!("{a:.2}%"))
-                                .unwrap_or_else(|| "--".to_string()),
-                            theme::text_primary(),
-                        ))
-                        .child(quote_cell(
-                            "额",
-                            turnover_val
-                                .map(|a| format_market_amount(region, cur_sym, a))
-                                .unwrap_or_else(|| "--".to_string()),
-                            theme::text_primary(),
-                        )),
+                        .px_1p5()
+                        .py(px(1.0))
+                        .rounded_sm()
+                        .font_family(theme::mono_font())
+                        .bg(if is_up {
+                            theme::gain_bg()
+                        } else {
+                            theme::loss_bg()
+                        })
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(chg_color)
+                        .whitespace_nowrap()
+                        .child(format!("{chg_prefix} {chg_amt_str} ({chg_pct:+.2}%)")),
                 ),
+        )
+        .child(
+            // 单行紧凑盘口 Strip（高/低/开相对昨收独立着色，去掉与右侧概况重复的市盈率）
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .flex_wrap()
+                .child(quote_chip(
+                    "高",
+                    fmt_opt_price(high_val),
+                    color_vs_ref(high_val, prev_close_val),
+                ))
+                .child(quote_chip(
+                    "低",
+                    fmt_opt_price(low_val),
+                    color_vs_ref(low_val, prev_close_val),
+                ))
+                .child(quote_chip(
+                    "开",
+                    fmt_opt_price(open_val),
+                    color_vs_ref(open_val, prev_close_val),
+                ))
+                .child(quote_chip(
+                    "昨收",
+                    if prev_close_val > 0.0 {
+                        format!("{prev_close_val:.2}")
+                    } else {
+                        theme::EMPTY_VALUE.to_string()
+                    },
+                    theme::text_secondary(),
+                ))
+                .child(quote_chip(
+                    "市值",
+                    mcap_val
+                        .map(|m| format_market_amount(region, cur_sym, m))
+                        .unwrap_or_else(|| theme::EMPTY_VALUE.to_string()),
+                    theme::text_primary(),
+                ))
+                .child(quote_chip(
+                    "量比",
+                    vol_ratio
+                        .map(|r| {
+                            let arrow = if r >= 1.0 { "▲" } else { "▼" };
+                            format!("{arrow}{r:.2}")
+                        })
+                        .unwrap_or_else(|| theme::EMPTY_VALUE.to_string()),
+                    match vol_ratio {
+                        Some(r) if r >= 1.0 => theme::gain_color(),
+                        Some(_) => theme::loss_color(),
+                        None => theme::text_muted(),
+                    },
+                ))
+                .child(quote_chip(
+                    "振幅",
+                    amplitude_pct
+                        .map(|a| format!("{a:.2}%"))
+                        .unwrap_or_else(|| theme::EMPTY_VALUE.to_string()),
+                    theme::text_primary(),
+                ))
+                .child(quote_chip(
+                    "额",
+                    turnover_val
+                        .map(|a| format_market_amount(region, cur_sym, a))
+                        .unwrap_or_else(|| theme::EMPTY_VALUE.to_string()),
+                    theme::text_primary(),
+                )),
         );
 
     // 3. 周期与均线/操作控制栏
     let mut period_nav = div()
-        .h(px(34.0))
+        .h(px(32.0))
         .px_3()
         .bg(theme::bg_sidebar())
         .border_b_1()
@@ -721,7 +674,7 @@ pub fn render_chart_view(props: ChartViewProps<'_>, actions: ChartViewActions) -
                 .rounded_sm()
                 .cursor_pointer()
                 .bg(if props.show_side_rail {
-                    theme::bg_active_tab()
+                    theme::accent_bg()
                 } else {
                     theme::bg_surface()
                 })
@@ -798,7 +751,7 @@ pub fn render_chart_view(props: ChartViewProps<'_>, actions: ChartViewActions) -
             .overflow_hidden()
             .flex()
             .items_center()
-            .gap_3()
+            .gap_2()
             .text_xs()
             .font_family(theme::mono_font());
         if let Some(c) = focus_candle {
@@ -819,6 +772,7 @@ pub fn render_chart_view(props: ChartViewProps<'_>, actions: ChartViewActions) -
             } else {
                 0.0
             };
+            let p_arrow = if diff >= 0.0 { "▲" } else { "▼" };
             let p_color = if diff >= 0.0 {
                 theme::gain_color()
             } else {
@@ -830,28 +784,33 @@ pub fn render_chart_view(props: ChartViewProps<'_>, actions: ChartViewActions) -
                 c.date.as_str()
             };
             bar = bar
-                .child(div().text_color(theme::text_muted()).child(format!(
-                    "[{}] {}",
-                    props.chart_period.label(),
-                    time_disp
-                )))
                 .child(
                     div()
+                        .whitespace_nowrap()
+                        .text_color(theme::text_muted())
+                        .child(format!("[{}] {}", props.chart_period.label(), time_disp)),
+                )
+                .child(
+                    div()
+                        .whitespace_nowrap()
                         .text_color(theme::ma_sma5())
-                        .child(format!("均价:{cur_sym}{vw:.2}")),
+                        .child(format!("均:{cur_sym}{vw:.2}")),
                 )
                 .child(
                     div()
+                        .whitespace_nowrap()
                         .text_color(theme::text_primary())
-                        .child(format!("最新:{cur_sym}{p:.2}")),
+                        .child(format!("现:{cur_sym}{p:.2}")),
                 )
                 .child(
                     div()
+                        .whitespace_nowrap()
                         .text_color(p_color)
-                        .child(format!("{diff:+.2} ({diff_pct:+.2}%)")),
+                        .child(format!("{p_arrow}{diff:+.2} ({diff_pct:+.2}%)")),
                 )
                 .child(
                     div()
+                        .whitespace_nowrap()
                         .text_color(theme::text_secondary())
                         .child(format!("量:{}", format_volume(c.volume))),
                 );
@@ -875,7 +834,7 @@ pub fn render_chart_view(props: ChartViewProps<'_>, actions: ChartViewActions) -
             .overflow_hidden()
             .flex()
             .items_center()
-            .gap_3()
+            .gap_1p5()
             .text_xs()
             .font_family(theme::mono_font());
         if let Some(c) = focus_candle {
@@ -892,6 +851,7 @@ pub fn render_chart_view(props: ChartViewProps<'_>, actions: ChartViewActions) -
                 c.date.get(..10).unwrap_or(c.date.as_str())
             };
             let c_up = c.close >= c.open;
+            let c_arrow = if c_up { "▲" } else { "▼" };
             let c_color = if c_up {
                 theme::gain_color()
             } else {
@@ -899,34 +859,39 @@ pub fn render_chart_view(props: ChartViewProps<'_>, actions: ChartViewActions) -
             };
             let pct_part = c
                 .change_percent
-                .map(|p| format!("({p:+.2}%)"))
+                .map(|p| format!("({c_arrow}{p:+.2}%)"))
                 .unwrap_or_default();
 
             bar = bar
                 .child(
                     div()
+                        .whitespace_nowrap()
                         .text_color(theme::text_muted())
-                        .child(format!("[{prefix}] {date_disp}")),
+                        .child(format!("{prefix} {date_disp}")),
                 )
                 .child(
                     div()
+                        .whitespace_nowrap()
                         .text_color(theme::text_secondary())
-                        .child(format!("开:{cur_sym}{}", c.open)),
+                        .child(format!("开:{}", c.open)),
                 )
                 .child(
                     div()
+                        .whitespace_nowrap()
                         .text_color(theme::gain_color())
-                        .child(format!("高:{cur_sym}{}", c.high)),
+                        .child(format!("高:{}", c.high)),
                 )
                 .child(
                     div()
+                        .whitespace_nowrap()
                         .text_color(theme::loss_color())
-                        .child(format!("低:{cur_sym}{}", c.low)),
+                        .child(format!("低:{}", c.low)),
                 )
                 .child(
                     div()
+                        .whitespace_nowrap()
                         .text_color(c_color)
-                        .child(format!("收:{cur_sym}{} {pct_part}", c.close)),
+                        .child(format!("收:{}{pct_part}", c.close)),
                 );
 
             if let Some(ind) = active_indicators.as_ref() {
@@ -935,11 +900,12 @@ pub fn render_chart_view(props: ChartViewProps<'_>, actions: ChartViewActions) -
                         .copied()
                         .flatten()
                         .map(|v| format!("{v:.2}"))
-                        .unwrap_or_else(|| "--".to_string())
+                        .unwrap_or_else(|| theme::EMPTY_VALUE.to_string())
                 };
                 if props.show_sma5 {
                     bar = bar.child(
                         div()
+                            .whitespace_nowrap()
                             .text_color(theme::ma_sma5())
                             .child(format!("MA5:{}", fmt_ma(&ind.sma_5))),
                     );
@@ -947,6 +913,7 @@ pub fn render_chart_view(props: ChartViewProps<'_>, actions: ChartViewActions) -
                 if props.show_sma10 {
                     bar = bar.child(
                         div()
+                            .whitespace_nowrap()
                             .text_color(theme::ma_sma10())
                             .child(format!("MA10:{}", fmt_ma(&ind.sma_10))),
                     );
@@ -954,6 +921,7 @@ pub fn render_chart_view(props: ChartViewProps<'_>, actions: ChartViewActions) -
                 if props.show_sma20 {
                     bar = bar.child(
                         div()
+                            .whitespace_nowrap()
                             .text_color(theme::ma_sma20())
                             .child(format!("MA20:{}", fmt_ma(&ind.sma_20))),
                     );
@@ -961,6 +929,7 @@ pub fn render_chart_view(props: ChartViewProps<'_>, actions: ChartViewActions) -
                 if props.show_sma50 {
                     bar = bar.child(
                         div()
+                            .whitespace_nowrap()
                             .text_color(theme::ma_sma50())
                             .child(format!("MA50:{}", fmt_ma(&ind.sma_50))),
                     );
@@ -986,9 +955,9 @@ pub fn render_chart_view(props: ChartViewProps<'_>, actions: ChartViewActions) -
     let right_hint_line = if props.chart_period.is_intraday() {
         props.intraday_notice.unwrap_or("").to_string()
     } else if total_bars_in_period > point_count {
-        format!("显示 {point_count}/{total_bars_in_period} 根 · 滚轮缩放 · 拖拽平移")
+        format!("{point_count}/{total_bars_in_period}")
     } else {
-        "滚轮缩放 · 拖拽平移 · 双击重置".to_string()
+        String::new()
     };
 
     // 5. 主画布区（含缩放、平移、十字光标联动）
@@ -1260,19 +1229,20 @@ pub fn render_chart_view(props: ChartViewProps<'_>, actions: ChartViewActions) -
                                 FontWeight::NORMAL
                             })
                             .bg(if active {
-                                theme::bg_active_tab()
+                                theme::accent_bg()
                             } else {
                                 theme::bg_root()
                             })
-                            .border_b_2()
+                            .border_1()
                             .border_color(if active {
-                                theme::accent_primary()
+                                theme::border_focus()
                             } else {
                                 theme::bg_root()
                             })
                             .hover(|s| s.bg(theme::bg_hover()))
+                            .active(|s| s.bg(theme::bg_active_tab()))
                             .text_color(if active {
-                                theme::text_primary()
+                                theme::accent_text()
                             } else {
                                 theme::text_muted()
                             })
@@ -1303,7 +1273,7 @@ pub fn render_chart_view(props: ChartViewProps<'_>, actions: ChartViewActions) -
 
         Some(
             div()
-                .w(px(232.0))
+                .w(px(208.0))
                 .flex_shrink_0()
                 .h_full()
                 .bg(theme::bg_sidebar())
@@ -1373,7 +1343,7 @@ fn render_range_bar(
     };
     let fmt = |v: Option<f64>| {
         v.map(|p| format!("{cur_sym}{p:.2}"))
-            .unwrap_or_else(|| "--".to_string())
+            .unwrap_or_else(|| theme::EMPTY_VALUE.to_string())
     };
     div()
         .flex()
@@ -1583,14 +1553,14 @@ fn render_side_rail_tape(
                                     div()
                                         .font_family(theme::mono_font())
                                         .text_color(theme::gain_color())
-                                        .child(format!("买量 {up_pct:.0}%")),
+                                        .child(format!("▲ 买量 {up_pct:.0}%")),
                                 )
                                 .child(div().text_color(theme::text_muted()).child("周期量能"))
                                 .child(
                                     div()
                                         .font_family(theme::mono_font())
                                         .text_color(theme::loss_color())
-                                        .child(format!("卖量 {down_pct:.0}%")),
+                                        .child(format!("▼ 卖量 {down_pct:.0}%")),
                                 ),
                         )
                         .child(
@@ -1643,12 +1613,12 @@ fn render_side_rail_overview(
     let fmt_x = |v: Option<f64>| {
         v.filter(|x| x.is_finite())
             .map(|x| format!("{x:.2}x"))
-            .unwrap_or_else(|| "--".to_string())
+            .unwrap_or_else(|| theme::EMPTY_VALUE.to_string())
     };
     let fmt_pct = |v: Option<f64>| {
         v.filter(|x| x.is_finite())
             .map(|x| format!("{:.2}%", x * 100.0))
-            .unwrap_or_else(|| "--".to_string())
+            .unwrap_or_else(|| theme::EMPTY_VALUE.to_string())
     };
 
     let kv_row = |k: &'static str, v: String, c: Hsla| {
@@ -1685,20 +1655,20 @@ fn render_side_rail_overview(
         Some(r) if r >= 70.0 => (format!("{r:.1} 超买"), theme::gain_color()),
         Some(r) if r <= 30.0 => (format!("{r:.1} 超卖"), theme::loss_color()),
         Some(r) => (format!("{r:.1} 中性"), theme::text_primary()),
-        None => ("--".to_string(), theme::text_muted()),
+        None => (theme::EMPTY_VALUE.to_string(), theme::text_muted()),
     };
 
     let macd_signal = match sum.and_then(|s| s.macd_histogram) {
-        Some(h) if h > 0.0 => (format!("+{h:.3} 红柱"), theme::gain_color()),
-        Some(h) if h < 0.0 => (format!("{h:.3} 绿柱"), theme::loss_color()),
+        Some(h) if h > 0.0 => (format!("▲ +{h:.3} 多头"), theme::gain_color()),
+        Some(h) if h < 0.0 => (format!("▼ {h:.3} 空头"), theme::loss_color()),
         Some(h) => (format!("{h:.3} 平轴"), theme::text_secondary()),
-        None => ("--".to_string(), theme::text_muted()),
+        None => (theme::EMPTY_VALUE.to_string(), theme::text_muted()),
     };
 
     let kdj_signal = match (sum.and_then(|s| s.kdj_k), sum.and_then(|s| s.kdj_d)) {
-        (Some(k), Some(d)) if k > d => (format!("金叉 {k:.0}/{d:.0}"), theme::gain_color()),
-        (Some(k), Some(d)) => (format!("死叉 {k:.0}/{d:.0}"), theme::loss_color()),
-        _ => ("--".to_string(), theme::text_muted()),
+        (Some(k), Some(d)) if k > d => (format!("▲ 金叉 {k:.0}/{d:.0}"), theme::gain_color()),
+        (Some(k), Some(d)) => (format!("▼ 死叉 {k:.0}/{d:.0}"), theme::loss_color()),
+        _ => (theme::EMPTY_VALUE.to_string(), theme::text_muted()),
     };
 
     let boll_signal = match (
@@ -1709,7 +1679,7 @@ fn render_side_rail_overview(
         (Some(p), Some(u), Some(_)) if p >= u => ("触及上轨".to_string(), theme::gain_color()),
         (Some(p), Some(_), Some(l)) if p <= l => ("触及下轨".to_string(), theme::loss_color()),
         (Some(_), Some(u), Some(l)) => (format!("{cur_sym}{l:.1}~{u:.1}"), theme::text_secondary()),
-        _ => ("--".to_string(), theme::text_muted()),
+        _ => (theme::EMPTY_VALUE.to_string(), theme::text_muted()),
     };
 
     div()
@@ -1772,7 +1742,7 @@ fn render_side_rail_overview(
                     profile
                         .and_then(|p| p.beta)
                         .map(|b| format!("{b:.2}"))
-                        .unwrap_or_else(|| "--".to_string()),
+                        .unwrap_or_else(|| theme::EMPTY_VALUE.to_string()),
                     theme::text_secondary(),
                 )),
         )

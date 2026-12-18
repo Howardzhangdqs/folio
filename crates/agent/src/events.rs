@@ -80,6 +80,16 @@ pub struct TokenUsage {
     pub tool_calls_used: u32,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatusNoticeEvent {
+    pub stage: String,
+    pub message: String,
+    #[serde(default)]
+    pub retry_attempt: Option<u32>,
+    #[serde(default)]
+    pub retry_max_attempts: Option<u32>,
+}
+
 /// 统一 Agent 事件流协议（对应研发计划 5.2.2 节），推送至 GPUI 并落盘 SQLite。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
@@ -89,6 +99,7 @@ pub enum AgentEvent {
         title: String,
     },
     PlanUpdated(ResearchPlan),
+    StatusNotice(StatusNoticeEvent),
     ReasoningDelta(String),
     TextDelta(String),
     ToolCallStarted(ToolCallEvent),
@@ -103,6 +114,10 @@ pub enum AgentEvent {
     RunFailed {
         session_id: String,
         error: String,
+        #[serde(default)]
+        error_code: Option<String>,
+        #[serde(default)]
+        retryable: bool,
     },
     Cancelled {
         session_id: String,
@@ -114,6 +129,7 @@ impl AgentEvent {
         match self {
             Self::RunStarted { .. } => "run_started",
             Self::PlanUpdated(_) => "plan_updated",
+            Self::StatusNotice(_) => "status_notice",
             Self::ReasoningDelta(_) => "reasoning_delta",
             Self::TextDelta(_) => "text_delta",
             Self::ToolCallStarted(_) => "tool_call_started",

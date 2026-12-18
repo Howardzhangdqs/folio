@@ -16,6 +16,7 @@ use gpui_kit::{
 use serde::Deserialize;
 
 use folio_agent::{EvidenceVerificationStatus, audit_evidence_record};
+use folio_finance::{MarketRegion, currency_symbol};
 use folio_sandbox::{EmittedMetrics, EmittedSeries, EmittedTable};
 use folio_storage::{ArtifactRecord, EvidenceExplanationRecord, EvidenceRefRecord};
 
@@ -148,7 +149,10 @@ pub fn render_artifact_view(
         .unwrap_or_else(|| format!("```json\n{}\n```", art.content_json));
 
     let art_title = art.title.clone();
-    let art_sym = art.symbol.clone().unwrap_or_else(|| "-".to_string());
+    let art_sym = art
+        .symbol
+        .clone()
+        .unwrap_or_else(|| theme::EMPTY_VALUE.to_string());
     let ask_cb = actions.on_ask_agent.clone();
     let on_batch_explain = actions.on_batch_explain;
     let on_export_markdown = actions.on_export_markdown;
@@ -160,8 +164,7 @@ pub fn render_artifact_view(
         .min_w_0()
         .overflow_hidden()
         .overflow_y_scrollbar()
-        .p_5()
-        .rounded_lg()
+        .p_4()
         .bg(theme::bg_surface())
         .border_1()
         .border_color(theme::border_subtle())
@@ -174,14 +177,14 @@ pub fn render_artifact_view(
                 .flex_wrap()
                 .items_start()
                 .justify_between()
-                .gap_3()
-                .pb_3()
+                .gap_2()
+                .pb_2p5()
                 .border_b_1()
                 .border_color(theme::border_subtle())
                 .child(
                     div()
                         .flex_1()
-                        .min_w(px(220.0))
+                        .min_w(px(180.0))
                         .overflow_hidden()
                         .flex()
                         .flex_col()
@@ -191,7 +194,7 @@ pub fn render_artifact_view(
                                 .w_full()
                                 .min_w_0()
                                 .overflow_hidden()
-                                .text_lg()
+                                .text_base()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme::text_primary())
                                 .child(art.title.clone()),
@@ -219,9 +222,9 @@ pub fn render_artifact_view(
                                     .secondary()
                                     .disabled(props.batch_explaining)
                                     .label(if props.batch_explaining {
-                                        "正在批量解读..."
+                                        "解读中..."
                                     } else {
-                                        "批量解读证据"
+                                        "批量解读"
                                     })
                                     .on_click(move |_, _, cx| on_batch_explain(cx)),
                             )
@@ -230,7 +233,7 @@ pub fn render_artifact_view(
                             Button::new("btn-art-export-md")
                                 .compact()
                                 .secondary()
-                                .label("导出 Markdown")
+                                .label("导出 MD")
                                 .on_click(move |_, _, cx| on_export_markdown(cx)),
                         )
                         .child(
@@ -238,9 +241,9 @@ pub fn render_artifact_view(
                                 .id("btn-art-ask-agent")
                                 .flex_shrink_0()
                                 .whitespace_nowrap()
-                                .px_3()
-                                .py_1p5()
-                                .rounded_md()
+                                .px_2p5()
+                                .py_1()
+                                .rounded_sm()
                                 .cursor_pointer()
                                 .bg(theme::button_surface())
                                 .border_1()
@@ -249,7 +252,7 @@ pub fn render_artifact_view(
                                 .active(|s| s.bg(theme::button_surface_active()))
                                 .flex()
                                 .items_center()
-                                .gap_1p5()
+                                .gap_1()
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme::text_primary())
@@ -262,7 +265,7 @@ pub fn render_artifact_view(
                                     );
                                 })
                                 .child(theme::icon_xs(IconName::Compass, theme::accent_text()))
-                                .child("复核并延展"),
+                                .child("复核延展"),
                         ),
                 ),
         )
@@ -322,32 +325,31 @@ pub fn render_artifact_view(
             body_container
         });
 
-    // 右侧可点击溯源 Evidence 分栏面板：上方证据列表独立滚动 + 下方详卡与 AI 解读常驻可见
+    // 右侧可点击溯源 Evidence 分栏面板：贴边窄栏 + 上方列表 + 下方单层审计
     let mut right_ev = div()
-        .w(px(340.0))
+        .w(px(292.0))
         .h_full()
         .flex_shrink_0()
         .overflow_hidden()
-        .p_3()
-        .rounded_lg()
         .bg(theme::bg_surface())
         .border_1()
         .border_color(theme::border_subtle())
         .flex()
         .flex_col()
-        .gap_2()
         .child(
             div()
                 .w_full()
                 .min_w_0()
                 .flex_shrink_0()
+                .px_3()
+                .py_2()
+                .bg(theme::bg_elevated())
+                .border_b_1()
+                .border_color(theme::border_subtle())
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap_1p5()
-                .pb_1()
-                .border_b_1()
-                .border_color(theme::border_subtle())
                 .child(
                     div()
                         .flex()
@@ -361,7 +363,7 @@ pub fn render_artifact_view(
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme::text_secondary())
                                 .truncate()
-                                .child(format!("可验证证据链（共 {} 条）", props.evidences.len())),
+                                .child(format!("证据链 ({})", props.evidences.len())),
                         ),
                 )
                 .when(props.batch_explaining, |el| {
@@ -373,11 +375,9 @@ pub fn render_artifact_view(
         right_ev = right_ev.child(
             div()
                 .p_3()
-                .rounded_md()
-                .bg(theme::bg_root())
                 .text_xs()
                 .text_color(theme::text_muted())
-                .child("当前产物尚未关联独立的 EvidenceRef 证据记录。"),
+                .child("当前产物尚未关联独立的 EvidenceRef 记录。"),
         );
     } else {
         let mut ev_list = div()
@@ -387,9 +387,9 @@ pub fn render_artifact_view(
             .overflow_y_scrollbar()
             .pr(px(theme::SCROLLBAR_GUTTER_PX))
             .flex()
-            .flex_col()
-            .gap_1p5();
+            .flex_col();
 
+        let total_ev = props.evidences.len();
         for (idx, ev) in props.evidences.iter().enumerate() {
             let is_sel = props.selected_evidence_id == Some(ev.id.as_str());
             let ev_id = ev.id.clone();
@@ -397,6 +397,7 @@ pub fn render_artifact_view(
             let origin_label = origin_badge_label(ev);
             let (verify_status, _) = audit_evidence_record(ev);
             let has_exp = props.explanations.contains_key(&ev.id);
+            let formatted_val = format_evidence_value(ev);
 
             ev_list = ev_list.child(
                 div()
@@ -404,26 +405,34 @@ pub fn render_artifact_view(
                     .w_full()
                     .min_w_0()
                     .overflow_hidden()
-                    .p_2p5()
-                    .rounded_md()
+                    .px_2p5()
+                    .py_2()
                     .cursor_pointer()
                     .bg(if is_sel {
                         theme::accent_bg()
                     } else {
-                        theme::bg_root()
+                        theme::bg_surface()
                     })
                     .border_1()
                     .border_color(if is_sel {
                         theme::border_focus()
-                    } else {
+                    } else if idx + 1 < total_ev {
                         theme::border_subtle()
+                    } else {
+                        theme::bg_surface()
                     })
-                    .hover(|s| s.border_color(theme::border_strong()))
+                    .hover(|s| {
+                        s.bg(if is_sel {
+                            theme::accent_bg()
+                        } else {
+                            theme::bg_hover()
+                        })
+                    })
                     .active(|s| s.bg(theme::bg_active_tab()))
                     .on_click(move |_, _, cx| cb(ev_id.clone(), cx))
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap_0p5()
                     .child(
                         div()
                             .w_full()
@@ -457,12 +466,10 @@ pub fn render_artifact_view(
                                     .child(
                                         div()
                                             .whitespace_nowrap()
-                                            .px_1p5()
-                                            .py_0p5()
+                                            .px_1()
+                                            .py(px(1.0))
                                             .rounded_sm()
                                             .bg(theme::bg_elevated())
-                                            .border_1()
-                                            .border_color(theme::border_subtle())
                                             .text_color(verification_color(verify_status))
                                             .child(origin_label),
                                     ),
@@ -477,7 +484,7 @@ pub fn render_artifact_view(
                             .font_family(theme::mono_font())
                             .text_color(theme::text_primary())
                             .truncate()
-                            .child(ev.value_text.clone()),
+                            .child(formatted_val),
                     )
                     .child(
                         div()
@@ -490,7 +497,7 @@ pub fn render_artifact_view(
                                 "{} · {} · {}",
                                 ev.source,
                                 ev.endpoint,
-                                ev.period.as_deref().unwrap_or("-")
+                                ev.period.as_deref().unwrap_or(theme::EMPTY_VALUE)
                             )),
                     )
                     .when_some(ev.formula.clone(), |el, formula| {
@@ -498,10 +505,10 @@ pub fn render_artifact_view(
                             div()
                                 .w_full()
                                 .min_w_0()
-                                .overflow_hidden()
                                 .text_xs()
                                 .text_color(theme::text_secondary())
-                                .child(format!("计算公式: {formula}")),
+                                .truncate()
+                                .child(format!("公式: {formula}")),
                         )
                     }),
             );
@@ -517,13 +524,13 @@ pub fn render_artifact_view(
             right_ev = right_ev.child(
                 div()
                     .id("artifact-ev-detail-scroll")
-                    .max_h(px(360.0))
+                    .max_h(px(340.0))
                     .flex_shrink_0()
                     .overflow_y_scrollbar()
                     .pr(px(theme::SCROLLBAR_GUTTER_PX))
                     .border_t_1()
-                    .border_color(theme::border_subtle())
-                    .pt_2()
+                    .border_color(theme::border_strong())
+                    .bg(theme::bg_elevated())
                     .child(render_selected_evidence_audit_card(
                         selected_ev,
                         props.explanations.get(&selected_ev.id),
@@ -541,10 +548,10 @@ pub fn render_artifact_view(
         .size_full()
         .min_w_0()
         .overflow_hidden()
-        .p_3()
+        .p_2p5()
         .bg(theme::bg_root())
         .flex()
-        .gap_3()
+        .gap_2p5()
         .child(left_doc)
         .child(right_ev)
 }
@@ -563,23 +570,19 @@ fn render_selected_evidence_audit_card(
     let ev_id_regen = ev.id.clone();
     let sym_jump = ev.symbol.clone();
     let ep_jump = ev.endpoint.clone();
+    let formatted_val = format_evidence_value(ev);
     let ask_prompt = format!(
         "请深度核查 {} 的证据「{}」（数值 {}，周期 {}，来源 {} / {}），分析其在当前研究结论中的关键假设与敏感性。",
         ev.symbol,
         ev.metric,
-        ev.value_text,
-        ev.period.as_deref().unwrap_or("-"),
+        formatted_val,
+        ev.period.as_deref().unwrap_or(theme::EMPTY_VALUE),
         ev.source,
         ev.endpoint
     );
 
     let mut card = div()
-        .mt_1()
-        .p_3()
-        .rounded_lg()
-        .bg(theme::bg_elevated())
-        .border_1()
-        .border_color(theme::border_strong())
+        .p_2p5()
         .flex()
         .flex_col()
         .gap_2()
@@ -588,7 +591,7 @@ fn render_selected_evidence_audit_card(
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap_2()
+                .gap_1p5()
                 .child(
                     div()
                         .flex()
@@ -602,17 +605,17 @@ fn render_selected_evidence_audit_card(
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme::text_primary())
                                 .truncate()
-                                .child("可信溯源与 AI 解读"),
+                                .child("证据溯源与解读"),
                         ),
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .px_1p5()
-                        .py_0p5()
+                        .py(px(1.0))
                         .rounded_sm()
                         .bg(theme::bg_root())
-                        .border_1()
-                        .border_color(theme::border_subtle())
                         .text_xs()
                         .text_color(verification_color(status))
                         .child(status.label_zh()),
@@ -620,35 +623,28 @@ fn render_selected_evidence_audit_card(
         )
         .child(
             div()
-                .p_2()
-                .rounded_md()
-                .bg(theme::bg_root())
-                .border_1()
-                .border_color(theme::border_subtle())
                 .flex()
                 .flex_col()
                 .gap_1()
                 .child(
                     div()
                         .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::text_secondary())
-                        .child("确定性核验事实层"),
+                        .child(note),
                 )
-                .child(div().text_xs().text_color(theme::text_muted()).child(note))
                 .child(
                     div()
                         .text_xs()
                         .font_family(theme::mono_font())
                         .text_color(theme::text_muted())
                         .child(format!(
-                            "采集时间: {}",
+                            "采集: {}",
                             ev.retrieved_at.chars().take(19).collect::<String>()
                         )),
                 )
                 .child(
                     div()
-                        .pt_1()
+                        .pt_0p5()
                         .flex()
                         .flex_wrap()
                         .gap_1p5()
@@ -672,11 +668,13 @@ fn render_selected_evidence_audit_card(
         );
 
     let on_explain_fresh = on_explain.clone();
+    let model_name = exp
+        .map(|e| e.model_id.as_str())
+        .unwrap_or(fast_model_label)
+        .to_string();
     let mut ai_layer = div()
-        .p_2()
-        .rounded_md()
-        .bg(theme::bg_surface())
-        .border_1()
+        .pt_2()
+        .border_t_1()
         .border_color(theme::border_subtle())
         .flex()
         .flex_col()
@@ -689,22 +687,22 @@ fn render_selected_evidence_audit_card(
                 .gap_1p5()
                 .child(
                     div()
+                        .flex_shrink_0()
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::text_secondary())
-                        .child("模型辅助解读（以原始事实为准）"),
+                        .child("快速解读"),
                 )
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .text_xs()
                         .font_family(theme::mono_font())
+                        .text_right()
                         .text_color(theme::text_muted())
                         .truncate()
-                        .child(
-                            exp.map(|e| e.model_id.as_str())
-                                .unwrap_or(fast_model_label)
-                                .to_string(),
-                        ),
+                        .child(model_name),
                 ),
         );
 
@@ -718,7 +716,7 @@ fn render_selected_evidence_audit_card(
                 .text_xs()
                 .text_color(theme::text_muted())
                 .child(Spinner::new().with_size(Size::XSmall))
-                .child("正在调用高速模型生成口径与风险解读..."),
+                .child("正在生成解读..."),
         );
     } else if let Some(exp_rec) = exp {
         ai_layer = ai_layer
@@ -734,27 +732,20 @@ fn render_selected_evidence_audit_card(
                     Button::new("btn-ev-regen-explain")
                         .compact()
                         .secondary()
-                        .label("重新生成解读")
+                        .label("重新解读")
                         .on_click(move |_, _, cx| {
                             on_explain_fresh(ev_id_regen.clone(), true, cx);
                         }),
                 ),
             );
     } else {
-        ai_layer = ai_layer
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme::text_muted())
-                    .child("尚未生成 AI 解释，点击下方按钮由高速模型即时解读指标口径与局限性。"),
-            )
-            .child(
-                Button::new("btn-ev-quick-explain")
-                    .compact()
-                    .primary()
-                    .label("快速解读该证据")
-                    .on_click(move |_, _, cx| on_explain(ev_id_gen.clone(), false, cx)),
-            );
+        ai_layer = ai_layer.child(
+            Button::new("btn-ev-quick-explain")
+                .compact()
+                .primary()
+                .label("快速解读该证据")
+                .on_click(move |_, _, cx| on_explain(ev_id_gen.clone(), false, cx)),
+        );
     }
 
     card = card.child(ai_layer);
@@ -814,24 +805,35 @@ fn render_watchlist_scan_body(scan: &WatchlistScanArtifactContent) -> impl IntoE
     );
 
     for (idx, item) in scan.items.iter().enumerate() {
+        let row_region = MarketRegion::detect(&item.symbol, None, None);
         let (signal_label, signal_color, signal_bg) = match item.sentiment.as_str() {
             "positive" => ("偏多", theme::status_ok(), theme::gain_bg()),
             "caution" => ("留意", theme::status_err(), theme::loss_bg()),
             _ => ("中性", theme::text_muted(), theme::bg_elevated()),
         };
         let change_color = match item.change_pct {
-            Some(pct) if pct > 0.0 => theme::gain_color(),
-            Some(pct) if pct < 0.0 => theme::loss_color(),
+            Some(pct) if pct > 0.0 => theme::market_gain_color(row_region),
+            Some(pct) if pct < 0.0 => theme::market_loss_color(row_region),
             _ => theme::text_secondary(),
         };
+        let change_disp =
+            if item.change_pct_text.starts_with('▲') || item.change_pct_text.starts_with('▼') {
+                item.change_pct_text.clone()
+            } else {
+                match item.change_pct {
+                    Some(pct) if pct >= 0.0 => format!("▲ {}", item.change_pct_text),
+                    Some(_) => format!("▼ {}", item.change_pct_text),
+                    None => item.change_pct_text.clone(),
+                }
+            };
 
         container = container.child(
             div()
                 .id(("wl-scan-row", idx))
                 .w_full()
                 .min_w_0()
-                .p_3()
-                .rounded_md()
+                .px_3()
+                .py_2p5()
                 .bg(theme::bg_root())
                 .border_1()
                 .border_color(theme::border_subtle())
@@ -881,6 +883,7 @@ fn render_watchlist_scan_body(scan: &WatchlistScanArtifactContent) -> impl IntoE
                                         .text_sm()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .font_family(theme::mono_font())
+                                        .text_right()
                                         .text_color(theme::text_primary())
                                         .child(item.price_text.clone()),
                                 )
@@ -889,17 +892,16 @@ fn render_watchlist_scan_body(scan: &WatchlistScanArtifactContent) -> impl IntoE
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
                                         .font_family(theme::mono_font())
+                                        .text_right()
                                         .text_color(change_color)
-                                        .child(item.change_pct_text.clone()),
+                                        .child(change_disp),
                                 )
                                 .child(
                                     div()
-                                        .px_2()
+                                        .px_1p5()
                                         .py_0p5()
                                         .rounded_sm()
                                         .bg(signal_bg)
-                                        .border_1()
-                                        .border_color(theme::border_subtle())
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(signal_color)
@@ -930,25 +932,45 @@ fn render_watchlist_scan_body(scan: &WatchlistScanArtifactContent) -> impl IntoE
     container
 }
 
+fn format_evidence_value(ev: &EvidenceRefRecord) -> String {
+    let raw = ev.value_text.trim();
+    if raw.is_empty() {
+        return theme::EMPTY_VALUE.to_string();
+    }
+    let is_plain_number = raw
+        .chars()
+        .all(|c| c.is_ascii_digit() || c == '.' || c == '-');
+    if is_plain_number && let Ok(v) = raw.parse::<f64>() {
+        let abs = v.abs();
+        let cur = ev.currency.as_deref().map(currency_symbol).unwrap_or("");
+        if abs >= 1e12 {
+            return format!("{cur}{:.2}T", v / 1e12);
+        } else if abs >= 1e9 {
+            return format!("{cur}{:.2}B", v / 1e9);
+        } else if abs >= 1e6 {
+            return format!("{cur}{:.2}M", v / 1e6);
+        }
+    }
+    raw.to_string()
+}
+
 fn render_quant_summary_strip(quant: &QuantArtifactContent) -> impl IntoElement {
     div()
         .px_3()
-        .py_2()
-        .rounded_md()
+        .py_1p5()
         .bg(theme::bg_root())
         .border_1()
         .border_color(theme::border_subtle())
         .flex()
         .flex_wrap()
         .items_center()
-        .gap_4()
+        .gap_3()
         .text_xs()
         .font_family(theme::mono_font())
         .text_color(theme::text_secondary())
-        .child(format!("沙箱耗时: {} ms", quant.duration_ms))
-        .child(format!("宿主 RPC 取数: {} 次", quant.rpc_calls_used))
-        .child(format!("采集证据链: {} 条", quant.evidence_count))
-        .child("隔离引擎: Wasmtime 51 · wasi-python (Zero Host FS/Net)")
+        .child(format!("耗时 {} ms", quant.duration_ms))
+        .child(format!("RPC {} 次", quant.rpc_calls_used))
+        .child(format!("证据 {} 条", quant.evidence_count))
 }
 
 fn render_quant_metrics_card(m: &EmittedMetrics) -> impl IntoElement {
@@ -960,12 +982,11 @@ fn render_quant_metrics_card(m: &EmittedMetrics) -> impl IntoElement {
         };
         grid = grid.child(
             div()
-                .min_w(px(140.0))
+                .min_w(px(136.0))
                 .max_w_full()
                 .overflow_hidden()
-                .px_3()
-                .py_2()
-                .rounded_md()
+                .px_2p5()
+                .py_1p5()
                 .bg(theme::bg_root())
                 .border_1()
                 .border_color(theme::border_subtle())
@@ -988,6 +1009,7 @@ fn render_quant_metrics_card(m: &EmittedMetrics) -> impl IntoElement {
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .font_family(theme::mono_font())
+                        .text_right()
                         .text_color(theme::text_primary())
                         .truncate()
                         .child(val_str),
@@ -999,8 +1021,7 @@ fn render_quant_metrics_card(m: &EmittedMetrics) -> impl IntoElement {
         .w_full()
         .min_w_0()
         .overflow_hidden()
-        .p_3p5()
-        .rounded_lg()
+        .p_3()
         .bg(theme::bg_elevated())
         .border_1()
         .border_color(theme::border_subtle())
@@ -1022,7 +1043,7 @@ fn render_quant_metrics_card(m: &EmittedMetrics) -> impl IntoElement {
 
 fn format_quant_cell(cell: &serde_json::Value) -> String {
     match cell {
-        serde_json::Value::Null => "-".to_string(),
+        serde_json::Value::Null => theme::EMPTY_VALUE.to_string(),
         serde_json::Value::String(s) => s.clone(),
         serde_json::Value::Number(n) => {
             if let Some(f) = n.as_f64() {
@@ -1044,8 +1065,7 @@ fn render_quant_table(table_idx: usize, t: &EmittedTable) -> impl IntoElement {
         .w_full()
         .min_w_0()
         .overflow_hidden()
-        .p_3p5()
-        .rounded_lg()
+        .p_3()
         .bg(theme::bg_root())
         .border_1()
         .border_color(theme::border_subtle())
@@ -1077,7 +1097,7 @@ fn render_quant_table(table_idx: usize, t: &EmittedTable) -> impl IntoElement {
                         .font_family(theme::mono_font())
                         .text_color(theme::text_muted())
                         .child(format!(
-                            "共 {} 行（展示前 {} 行）",
+                            "{} 行 (展示 {})",
                             t.total_rows,
                             t.rows.len().min(60)
                         )),
@@ -1089,6 +1109,7 @@ fn render_quant_table(table_idx: usize, t: &EmittedTable) -> impl IntoElement {
         .len()
         .max(t.rows.iter().map(|r| r.len()).max().unwrap_or(0));
     let mut col_widths = Vec::with_capacity(col_count);
+    let mut col_numeric = Vec::with_capacity(col_count);
     for col_idx in 0..col_count {
         let mut max_units = t
             .columns
@@ -1099,7 +1120,9 @@ fn render_quant_table(table_idx: usize, t: &EmittedTable) -> impl IntoElement {
                     .sum::<f32>()
             })
             .unwrap_or(0.0);
-        for row in t.rows.iter().take(20) {
+        let mut seen_digit = false;
+        let mut all_num = !t.rows.is_empty();
+        for row in t.rows.iter().take(60) {
             if let Some(val) = row.get(col_idx) {
                 let s = format_quant_cell(val);
                 let u: f32 = s
@@ -1109,9 +1132,16 @@ fn render_quant_table(table_idx: usize, t: &EmittedTable) -> impl IntoElement {
                 if u > max_units {
                     max_units = u;
                 }
+                if s.chars().any(|c| c.is_ascii_digit()) {
+                    seen_digit = true;
+                }
+                if !theme::looks_like_numeric_cell(&s) {
+                    all_num = false;
+                }
             }
         }
-        col_widths.push((max_units * 7.2 + 20.0).clamp(84.0, 200.0));
+        col_numeric.push(seen_digit && all_num);
+        col_widths.push((max_units * 7.2 + 20.0).clamp(80.0, 200.0));
     }
     let gap_total = col_count.saturating_sub(1) as f32 * 8.0;
     let total_min_w = col_widths.iter().sum::<f32>() + gap_total + 24.0;
@@ -1121,7 +1151,6 @@ fn render_quant_table(table_idx: usize, t: &EmittedTable) -> impl IntoElement {
         .w_full()
         .flex()
         .flex_col()
-        .gap_0p5()
         .pb(px(theme::SCROLLBAR_GUTTER_PX));
 
     let mut header = div()
@@ -1131,15 +1160,17 @@ fn render_quant_table(table_idx: usize, t: &EmittedTable) -> impl IntoElement {
         .gap_2()
         .px_2p5()
         .py_1p5()
-        .rounded_sm()
         .bg(theme::bg_elevated())
+        .border_b_1()
+        .border_color(theme::border_strong())
         .text_xs()
         .font_weight(FontWeight::SEMIBOLD)
+        .font_family(theme::mono_font())
         .text_color(theme::text_secondary());
     for (c_idx, col) in t.columns.iter().enumerate() {
-        let col_w = col_widths.get(c_idx).copied().unwrap_or(84.0);
+        let col_w = col_widths.get(c_idx).copied().unwrap_or(80.0);
         let mut cell = div().flex_1().min_w(px(col_w)).overflow_hidden().truncate();
-        if c_idx > 0 {
+        if col_numeric.get(c_idx).copied().unwrap_or(c_idx > 0) {
             cell = cell.text_right();
         }
         header = header.child(cell.child(col.clone()));
@@ -1154,20 +1185,21 @@ fn render_quant_table(table_idx: usize, t: &EmittedTable) -> impl IntoElement {
             .gap_2()
             .px_2p5()
             .py_1p5()
-            .rounded_sm()
             .bg(if r_idx % 2 == 0 {
                 theme::bg_surface()
             } else {
                 theme::bg_root()
             })
+            .border_b_1()
+            .border_color(theme::border_subtle())
             .text_xs()
             .font_family(theme::mono_font())
             .text_color(theme::text_primary());
         for (c_idx, cell) in row.iter().enumerate() {
-            let col_w = col_widths.get(c_idx).copied().unwrap_or(84.0);
+            let col_w = col_widths.get(c_idx).copied().unwrap_or(80.0);
             let cell_str = format_quant_cell(cell);
             let mut cell_el = div().flex_1().min_w(px(col_w)).overflow_hidden().truncate();
-            if c_idx > 0 {
+            if col_numeric.get(c_idx).copied().unwrap_or(c_idx > 0) {
                 cell_el = cell_el.text_right();
             }
             r_div = r_div.child(cell_el.child(cell_str));
@@ -1184,4 +1216,48 @@ fn render_quant_table(table_idx: usize, t: &EmittedTable) -> impl IntoElement {
             .child(table_track),
     );
     container
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_evidence_value_compacts_large_plain_numbers() {
+        let make_ev = |val: &str, cur: Option<&str>| EvidenceRefRecord {
+            id: "e1".to_string(),
+            artifact_id: "a1".to_string(),
+            symbol: "NVDA".to_string(),
+            metric: "fcf".to_string(),
+            value_text: val.to_string(),
+            currency: cur.map(ToString::to_string),
+            period: None,
+            fiscal_year: None,
+            formula: None,
+            source: "DCF".to_string(),
+            endpoint: "calc".to_string(),
+            retrieved_at: String::new(),
+        };
+
+        assert_eq!(
+            format_evidence_value(&make_ev("72000000000", Some("USD"))),
+            "$72.00B"
+        );
+        assert_eq!(
+            format_evidence_value(&make_ev("1500000", Some("CNY"))),
+            "¥1.50M"
+        );
+        assert_eq!(
+            format_evidence_value(&make_ev("74.91", Some("USD"))),
+            "74.91"
+        );
+        assert_eq!(
+            format_evidence_value(&make_ev("$158.37 (+2.03%)", Some("USD"))),
+            "$158.37 (+2.03%)"
+        );
+        assert_eq!(
+            format_evidence_value(&make_ev("", None)),
+            theme::EMPTY_VALUE
+        );
+    }
 }

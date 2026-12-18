@@ -13,7 +13,7 @@ use gpui_kit::{
     component::scroll::ScrollableElement,
     component::spinner::Spinner,
     component::tooltip::Tooltip,
-    component::{Sizable as _, Size},
+    component::{Disableable as _, Sizable as _, Size},
     div,
     prelude::FluentBuilder as _,
     px, relative,
@@ -23,7 +23,7 @@ use folio_agent::{
     AgentEvent, ApprovalDecision, ApprovalRequest, ArtifactSummary, LlmProviderProfile,
     PlanStepStatus, ResearchPlan, TokenUsage,
 };
-use folio_storage::{AgentEventRecord, SessionRecord, SessionStatus};
+use folio_storage::{AgentEventRecord, SessionRecord, SessionStatus, WorkspaceFileRecord};
 
 use crate::theme;
 
@@ -93,6 +93,7 @@ pub struct AgentPanelViewProps<'a> {
     pub usage: &'a TokenUsage,
     pub prompt_input: &'a Entity<InputState>,
     pub include_active_context: bool,
+    pub workspace_files: &'a [WorkspaceFileRecord],
     pub pending_approvals: &'a [ApprovalRequest],
     pub scroll_handle: &'a ScrollHandle,
     pub show_jump_to_bottom: bool,
@@ -106,9 +107,13 @@ pub type ToggleSegmentCb = std::rc::Rc<Box<dyn Fn(usize, usize, &mut App)>>;
 pub type ScrollWheelCb = Box<dyn Fn(&ScrollEvent, &mut Window, &mut App)>;
 pub type SwitchModelCb = std::rc::Rc<Box<dyn Fn(String, String, &mut App)>>;
 pub type SelectSessionCb = std::rc::Rc<Box<dyn Fn(String, &mut App)>>;
+pub type ImportFilesCb = std::rc::Rc<Box<dyn Fn(&mut Window, &mut App)>>;
+pub type RemoveFileCb = std::rc::Rc<Box<dyn Fn(String, &mut App)>>;
 
 pub struct AgentPanelActions {
     pub on_toggle_context: Box<dyn Fn(&mut App)>,
+    pub on_import_files: ImportFilesCb,
+    pub on_remove_file: RemoveFileCb,
     pub on_quick_prompt: QuickPromptCb,
     pub on_toggle_plan: Box<dyn Fn(&mut App)>,
     pub on_toggle_segment: ToggleSegmentCb,
@@ -169,6 +174,8 @@ pub fn render_agent_panel(
 ) -> impl IntoElement + use<> {
     let AgentPanelActions {
         on_toggle_context,
+        on_import_files,
+        on_remove_file,
         on_quick_prompt,
         on_toggle_plan,
         on_toggle_segment,
@@ -233,6 +240,7 @@ pub fn render_agent_panel(
                         theme::border_subtle()
                     })
                     .hover(|s| s.bg(theme::bg_hover()))
+                    .active(|s| s.bg(theme::bg_active_tab()))
                     .flex()
                     .items_center()
                     .gap_1p5()
@@ -240,14 +248,7 @@ pub fn render_agent_panel(
                     .tooltip(|window, cx| {
                         Tooltip::new("快捷切换主力投研模型或打开模型配置").build(window, cx)
                     })
-                    .child(if props.is_running {
-                        Spinner::new()
-                            .with_size(Size::XSmall)
-                            .color(theme::accent_text())
-                            .into_any_element()
-                    } else {
-                        theme::icon_xs(IconName::Cpu, theme::accent_text()).into_any_element()
-                    })
+                    .child(theme::icon_xs(IconName::Cpu, theme::accent_text()))
                     .child(
                         div()
                             .flex_1()
@@ -381,9 +382,13 @@ pub fn render_agent_panel(
                             .id("btn-picker-open-settings")
                             .flex_shrink_0()
                             .whitespace_nowrap()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
                             .cursor_pointer()
                             .text_color(theme::accent_text())
-                            .hover(|s| s.underline())
+                            .hover(|s| s.underline().bg(theme::bg_hover()))
+                            .active(|s| s.bg(theme::bg_active_tab()))
                             .on_click(move |_, window, cx| on_open_model_settings(window, cx))
                             .child("配置更多模型"),
                     ),
@@ -426,6 +431,7 @@ pub fn render_agent_panel(
                             theme::border_subtle()
                         })
                         .hover(|s| s.bg(theme::bg_hover()))
+                        .active(|s| s.bg(theme::bg_active_tab()))
                         .flex()
                         .items_center()
                         .justify_between()
@@ -530,6 +536,7 @@ pub fn render_agent_panel(
                             theme::border_subtle()
                         })
                         .hover(|s| s.bg(theme::bg_hover()))
+                        .active(|s| s.bg(theme::bg_active_tab()))
                         .on_click(move |_, _, cx| cb(sid.clone(), cx))
                         .flex()
                         .flex_col()
@@ -547,15 +554,23 @@ pub fn render_agent_panel(
                                 .flex()
                                 .items_center()
                                 .justify_between()
+                                .gap_2()
                                 .text_xs()
                                 .text_color(theme::text_muted())
                                 .child(format!(
-                                    "{} · {} · {} tok",
+                                    "{} · {}",
                                     sess.symbol.as_deref().unwrap_or("-"),
                                     status_label,
-                                    sess.tokens_used
                                 ))
-                                .child(sess.updated_at.chars().take(16).collect::<String>()),
+                                .child(
+                                    div().flex_shrink_0().font_family(theme::mono_font()).child(
+                                        format!(
+                                            "{} tok · {}",
+                                            sess.tokens_used,
+                                            sess.updated_at.chars().take(16).collect::<String>()
+                                        ),
+                                    ),
+                                ),
                         ),
                 );
             }
@@ -603,37 +618,24 @@ pub fn render_agent_panel(
                         .w_full()
                         .min_w_0()
                         .overflow_hidden()
-                        .p_3()
-                        .rounded_lg()
+                        .p_2p5()
+                        .rounded_md()
                         .bg(theme::bg_elevated())
                         .border_1()
                         .border_color(theme::border_strong())
                         .flex()
-                        .flex_col()
-                        .gap_1p5()
+                        .items_stretch()
+                        .gap_2p5()
                         .child(
                             div()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .child(
-                                    div()
-                                        .w(px(2.0))
-                                        .h(px(12.0))
-                                        .rounded_sm()
-                                        .bg(theme::accent_primary()),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme::accent_text())
-                                        .child("我的指令"),
-                                ),
+                                .w(px(2.0))
+                                .flex_shrink_0()
+                                .rounded_sm()
+                                .bg(theme::accent_primary()),
                         )
                         .child(
                             div()
-                                .w_full()
+                                .flex_1()
                                 .min_w_0()
                                 .overflow_hidden()
                                 .text_sm()
@@ -717,9 +719,8 @@ pub fn render_agent_panel(
                 .cursor_pointer()
                 .bg(theme::bg_elevated())
                 .border_1()
-                .border_color(theme::border_strong())
-                .shadow_md()
-                .hover(|s| s.bg(theme::bg_hover()).border_color(theme::border_focus()))
+                .border_color(theme::border_focus())
+                .hover(|s| s.bg(theme::bg_hover()))
                 .active(|s| s.bg(theme::bg_active_tab()))
                 .flex()
                 .items_center()
@@ -821,10 +822,6 @@ pub fn render_agent_panel(
 
     if !props.composer_expanded {
         let on_expand = on_expand_composer;
-        let usage_text = format!(
-            "{} tok · {} 工具",
-            props.usage.total_tokens, props.usage.tool_calls_used
-        );
         panel = panel.child(
             div()
                 .px_2p5()
@@ -895,37 +892,69 @@ pub fn render_agent_panel(
                                 }),
                         ),
                 )
-                .child(
+                .child({
+                    let on_imp = std::rc::Rc::clone(&on_import_files);
+                    let file_cnt = props.workspace_files.len();
+                    let has_files = file_cnt > 0;
                     div()
+                        .id("agent-import-files-collapsed")
                         .flex_shrink_0()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .bg(if has_files {
+                            theme::accent_bg()
+                        } else {
+                            theme::bg_root()
+                        })
+                        .border_1()
+                        .border_color(if has_files {
+                            theme::border_focus()
+                        } else {
+                            theme::border_subtle()
+                        })
+                        .hover(|s| s.bg(theme::bg_hover()).border_color(theme::border_strong()))
+                        .active(|s| s.bg(theme::bg_active_tab()))
                         .flex()
                         .items_center()
-                        .gap_1p5()
-                        .when(props.is_running, |el| {
-                            let on_stop = on_cancel;
-                            el.child(
-                                Button::new("agent-stop")
-                                    .compact()
-                                    .danger()
-                                    .label("停止")
-                                    .on_click(move |_, _, cx| on_stop(cx)),
+                        .gap_1()
+                        .on_click(move |_, window, cx| on_imp(window, cx))
+                        .tooltip(|window, cx| {
+                            Tooltip::new("导入本地研究资料供智能体读取（也支持直接拖入窗口）")
+                                .build(window, cx)
+                        })
+                        .child(theme::icon_xs(
+                            IconName::FileText,
+                            if has_files {
+                                theme::accent_text()
+                            } else {
+                                theme::text_muted()
+                            },
+                        ))
+                        .when(has_files, |d| {
+                            d.child(
+                                div()
+                                    .font_family(theme::mono_font())
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::accent_text())
+                                    .child(format!("{file_cnt}")),
                             )
                         })
-                        .when(!props.is_running && props.usage.total_tokens > 0, |el| {
-                            let tip_usage = usage_text.clone();
-                            el.child(
-                                div()
-                                    .id("agent-collapsed-usage")
-                                    .text_xs()
-                                    .font_family(theme::mono_font())
-                                    .text_color(theme::text_muted())
-                                    .tooltip(move |window, cx| {
-                                        Tooltip::new(tip_usage.clone()).build(window, cx)
-                                    })
-                                    .child(format!("{} tok", props.usage.total_tokens)),
-                            )
-                        }),
-                ),
+                })
+                .when(props.is_running, |el| {
+                    let on_stop = on_cancel;
+                    el.child(
+                        div().flex_shrink_0().child(
+                            Button::new("agent-stop")
+                                .compact()
+                                .danger()
+                                .label("停止")
+                                .on_click(move |_, _, cx| on_stop(cx)),
+                        ),
+                    )
+                }),
         );
     } else {
         let composer_actions = div()
@@ -957,15 +986,20 @@ pub fn render_agent_panel(
                     );
                 }
                 btns.child(
-                    Button::new("agent-send")
-                        .compact()
-                        .primary()
-                        .label(if props.is_running {
-                            "推演中..."
-                        } else {
-                            "发送研究"
-                        })
-                        .on_click(move |_, window, cx| on_send(window, cx)),
+                    div()
+                        .when(props.is_running, |d| d.cursor_not_allowed())
+                        .child(
+                            Button::new("agent-send")
+                                .compact()
+                                .primary()
+                                .disabled(props.is_running)
+                                .label(if props.is_running {
+                                    "推演中..."
+                                } else {
+                                    "发送研究"
+                                })
+                                .on_click(move |_, window, cx| on_send(window, cx)),
+                        ),
                 )
             });
 
@@ -987,56 +1021,87 @@ pub fn render_agent_panel(
                         .text_xs()
                         .child(
                             div()
-                                .id("btn-toggle-ctx")
-                                .px_2()
-                                .py_0p5()
-                                .rounded_md()
-                                .cursor_pointer()
-                                .border_1()
-                                .border_color(if props.include_active_context {
-                                    theme::border_focus()
-                                } else {
-                                    theme::border_subtle()
-                                })
-                                .bg(if props.include_active_context {
-                                    theme::accent_bg()
-                                } else {
-                                    theme::bg_elevated()
-                                })
-                                .hover(|s| s.bg(theme::bg_hover()))
-                                .active(|s| s.bg(theme::bg_active_tab()))
                                 .flex()
                                 .items_center()
-                                .gap_1()
-                                .font_weight(if props.include_active_context {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(if props.include_active_context {
-                                    theme::accent_text()
-                                } else {
-                                    theme::text_muted()
-                                })
-                                .on_click(move |_, _, cx| on_toggle_context(cx))
-                                .tooltip(|window, cx| {
-                                    Tooltip::new(
-                                        "开启时自动将当前标的与自选股清单注入智能体上下文，点击可切换开关",
-                                    )
-                                    .build(window, cx)
-                                })
-                                .child(theme::icon_xs(
-                                    IconName::Database,
-                                    if props.include_active_context {
-                                        theme::accent_text()
-                                    } else {
-                                        theme::text_muted()
-                                    },
-                                ))
-                                .child(if props.include_active_context {
-                                    format!("上下文: {}", props.active_symbol)
-                                } else {
-                                    "上下文: 关闭".to_string()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .id("btn-toggle-ctx")
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .border_1()
+                                        .border_color(if props.include_active_context {
+                                            theme::border_focus()
+                                        } else {
+                                            theme::border_subtle()
+                                        })
+                                        .bg(if props.include_active_context {
+                                            theme::accent_bg()
+                                        } else {
+                                            theme::bg_elevated()
+                                        })
+                                        .hover(|s| s.bg(theme::bg_hover()))
+                                        .active(|s| s.bg(theme::bg_active_tab()))
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .font_weight(if props.include_active_context {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if props.include_active_context {
+                                            theme::accent_text()
+                                        } else {
+                                            theme::text_muted()
+                                        })
+                                        .on_click(move |_, _, cx| on_toggle_context(cx))
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new(
+                                                "开启时自动将当前标的与自选股清单注入智能体上下文，点击可切换开关",
+                                            )
+                                            .build(window, cx)
+                                        })
+                                        .child(theme::icon_xs(
+                                            IconName::Database,
+                                            if props.include_active_context {
+                                                theme::accent_text()
+                                            } else {
+                                                theme::text_muted()
+                                            },
+                                        ))
+                                        .child(if props.include_active_context {
+                                            format!("上下文: {}", props.active_symbol)
+                                        } else {
+                                            "上下文: 关闭".to_string()
+                                        }),
+                                )
+                                .child({
+                                    let on_imp = std::rc::Rc::clone(&on_import_files);
+                                    div()
+                                        .id("btn-import-files-expanded")
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .border_1()
+                                        .border_color(theme::border_subtle())
+                                        .bg(theme::bg_elevated())
+                                        .hover(|s| s.bg(theme::bg_hover()).border_color(theme::border_strong()))
+                                        .active(|s| s.bg(theme::bg_active_tab()))
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .text_color(theme::text_secondary())
+                                        .on_click(move |_, window, cx| on_imp(window, cx))
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("选择并导入本地文件（支持拖入窗口，供智能体与沙箱读取）")
+                                                .build(window, cx)
+                                        })
+                                        .child(theme::icon_xs(IconName::Plus, theme::text_muted()))
+                                        .child("资料")
                                 }),
                         )
                         .child(
@@ -1061,6 +1126,7 @@ pub fn render_agent_panel(
                                         .rounded_sm()
                                         .cursor_pointer()
                                         .hover(|s| s.bg(theme::bg_hover()))
+                                        .active(|s| s.bg(theme::bg_active_tab()))
                                         .flex()
                                         .items_center()
                                         .gap_0p5()
@@ -1074,6 +1140,59 @@ pub fn render_agent_panel(
                                 ),
                         ),
                 )
+                .when(!props.workspace_files.is_empty(), |el| {
+                    let mut chips = div().w_full().flex().flex_wrap().gap_1();
+                    for (idx, file) in props.workspace_files.iter().take(6).enumerate() {
+                        let fid = file.id.clone();
+                        let on_rm = std::rc::Rc::clone(&on_remove_file);
+                        let tip = format!("{} · {} ({})", file.id, file.summary, format_compact_bytes(file.size_bytes));
+                        chips = chips.child(
+                            div()
+                                .id(("composer-file-chip", idx))
+                                .max_w(px(180.0))
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(theme::bg_elevated())
+                                .border_1()
+                                .border_color(theme::border_subtle())
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .text_xs()
+                                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                                .child(theme::icon_xs(IconName::FileText, theme::accent_text()))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_color(theme::text_secondary())
+                                        .truncate()
+                                        .child(file.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family(theme::mono_font())
+                                        .text_color(theme::text_muted())
+                                        .child(format_compact_bytes(file.size_bytes)),
+                                )
+                                .child(
+                                    div()
+                                        .id(("composer-file-rm", idx))
+                                        .flex_shrink_0()
+                                        .p_0p5()
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme::bg_hover()))
+                                        .active(|s| s.bg(theme::bg_active_tab()))
+                                        .on_click(move |_, _, cx| on_rm(fid.clone(), cx))
+                                        .child(theme::icon_xs(IconName::X, theme::text_muted())),
+                                ),
+                        );
+                    }
+                    el.child(chips)
+                })
                 .child(Input::new(props.prompt_input).cleanable(true))
                 .child(composer_actions),
         );
@@ -1120,7 +1239,7 @@ fn render_sticky_todo_bar(
         .flex()
         .flex_col();
 
-    let status_icon = if in_progress_step.is_some() {
+    let status_icon = if !expanded && in_progress_step.is_some() {
         Spinner::new()
             .with_size(Size::XSmall)
             .color(theme::accent_text())
@@ -1345,58 +1464,12 @@ fn render_assistant_turn_timeline(
         .w_full()
         .min_w_0()
         .overflow_hidden()
-        .p_3()
-        .rounded_lg()
-        .bg(theme::bg_surface())
-        .border_1()
-        .border_color(if turn.is_running {
-            theme::border_focus()
-        } else {
-            theme::border_subtle()
-        })
+        .pb_3()
+        .border_b_1()
+        .border_color(theme::border_subtle())
         .flex()
         .flex_col()
-        .gap_2()
-        .child(
-            div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme::text_primary())
-                                .child("Folio 分析"),
-                        )
-                        .when(turn.is_running, |el| {
-                            el.child(
-                                Spinner::new()
-                                    .with_size(Size::XSmall)
-                                    .color(theme::accent_text()),
-                            )
-                        }),
-                )
-                .when(!turn.segments.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .text_xs()
-                            .font_family(theme::mono_font())
-                            .text_color(theme::text_muted())
-                            .child(format!("{} 阶段", turn.segments.len())),
-                    )
-                }),
-        );
+        .gap_2();
 
     if turn.segments.is_empty() && turn.is_running && turn.error.is_none() && !turn.cancelled {
         card = card.child(
@@ -1406,6 +1479,11 @@ fn render_assistant_turn_timeline(
                 .gap_1p5()
                 .text_xs()
                 .text_color(theme::text_muted())
+                .child(
+                    Spinner::new()
+                        .with_size(Size::XSmall)
+                        .color(theme::accent_text()),
+                )
                 .child("正在规划与调取工具..."),
         );
     }
@@ -1454,7 +1532,7 @@ fn render_assistant_turn_timeline(
                     .w_full()
                     .min_w_0()
                     .rounded_md()
-                    .bg(theme::bg_root())
+                    .bg(theme::bg_surface())
                     .border_1()
                     .border_color(theme::border_subtle())
                     .overflow_hidden()
@@ -1493,8 +1571,6 @@ fn render_assistant_turn_timeline(
                                     })
                                     .child(
                                         div()
-                                            .flex_1()
-                                            .min_w_0()
                                             .text_xs()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(if !finished {
@@ -1502,12 +1578,18 @@ fn render_assistant_turn_timeline(
                                             } else {
                                                 theme::text_secondary()
                                             })
-                                            .truncate()
                                             .child(if !finished {
-                                                format!("思考中（{char_count} 字）...")
+                                                "思考中"
                                             } else {
-                                                format!("思考过程（{char_count} 字）")
+                                                "思考过程"
                                             }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_family(theme::mono_font())
+                                            .text_color(theme::text_muted())
+                                            .child(format!("({char_count} 字)")),
                                     ),
                             )
                             .child(theme::icon_xs(
@@ -1529,11 +1611,24 @@ fn render_assistant_turn_timeline(
                             .py_2()
                             .border_t_1()
                             .border_color(theme::border_subtle())
-                            .border_l_2()
-                            .border_color(theme::border_strong())
-                            .text_xs()
-                            .text_color(theme::text_secondary())
-                            .child(text.clone()),
+                            .flex()
+                            .items_stretch()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .w(px(2.0))
+                                    .flex_shrink_0()
+                                    .rounded_sm()
+                                    .bg(theme::border_strong()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(theme::text_secondary())
+                                    .child(text.clone()),
+                            ),
                     );
                 }
                 think_box.into_any_element()
@@ -1571,28 +1666,37 @@ fn render_assistant_turn_timeline(
                 let failed_count = calls.iter().filter(|c| c.succeeded == Some(false)).count();
                 let total_ms: u64 = calls.iter().filter_map(|c| c.duration_ms).sum();
 
-                let header_label = if total_tools == 1 {
+                let (header_title, header_meta) = if total_tools == 1 {
                     let c = &calls[0];
                     if c.succeeded.is_none() {
-                        format!("调用工具: {}", c.tool_name)
+                        (format!("调用 {}", c.tool_name), String::new())
                     } else if c.succeeded == Some(false) {
-                        format!("工具异常: {}", c.tool_name)
+                        (format!("异常 {}", c.tool_name), "失败".to_string())
                     } else {
-                        format!("调用 {}（{}ms）", c.tool_name, c.duration_ms.unwrap_or(0))
+                        (
+                            format!("调用 {}", c.tool_name),
+                            format!("{}ms", c.duration_ms.unwrap_or(0)),
+                        )
                     }
                 } else if any_running {
-                    format!("工具调用中（{total_tools} 项）")
+                    ("工具调用中".to_string(), format!("{total_tools} 项"))
                 } else if failed_count > 0 {
-                    format!("工具调用（{total_tools} 项 · {failed_count} 项异常 · {total_ms}ms）")
+                    (
+                        "工具调用".to_string(),
+                        format!("{total_tools} 项 · {failed_count} 异常 · {total_ms}ms"),
+                    )
                 } else {
-                    format!("工具调用（{total_tools} 项 · {total_ms}ms）")
+                    (
+                        "工具调用".to_string(),
+                        format!("{total_tools} 项 · {total_ms}ms"),
+                    )
                 };
 
                 let mut group_box = div()
                     .w_full()
                     .min_w_0()
                     .rounded_md()
-                    .bg(theme::bg_root())
+                    .bg(theme::bg_surface())
                     .border_1()
                     .border_color(theme::border_subtle())
                     .overflow_hidden()
@@ -1620,13 +1724,13 @@ fn render_assistant_turn_timeline(
                                     .flex()
                                     .items_center()
                                     .gap_1p5()
-                                    .child(if any_running {
+                                    .child(if any_running && !*expanded {
                                         Spinner::new()
                                             .with_size(Size::XSmall)
                                             .color(theme::accent_text())
                                             .into_any_element()
                                     } else {
-                                        theme::icon_xs(IconName::Cpu, theme::text_secondary())
+                                        theme::icon_xs(IconName::Terminal, theme::text_secondary())
                                             .into_any_element()
                                     })
                                     .child(
@@ -1637,32 +1741,50 @@ fn render_assistant_turn_timeline(
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme::text_primary())
                                             .truncate()
-                                            .child(header_label),
+                                            .child(header_title),
                                     ),
                             )
-                            .child(theme::icon_xs(
-                                if *expanded {
-                                    IconName::ChevronDown
-                                } else {
-                                    IconName::ChevronRight
-                                },
-                                theme::text_muted(),
-                            )),
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .when(!header_meta.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .whitespace_nowrap()
+                                                .text_xs()
+                                                .font_family(theme::mono_font())
+                                                .text_color(if failed_count > 0 {
+                                                    theme::status_err()
+                                                } else {
+                                                    theme::text_muted()
+                                                })
+                                                .child(header_meta),
+                                        )
+                                    })
+                                    .child(theme::icon_xs(
+                                        if *expanded {
+                                            IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronRight
+                                        },
+                                        theme::text_muted(),
+                                    )),
+                            ),
                     );
 
                 if *expanded {
                     let mut list = div()
                         .w_full()
                         .min_w_0()
-                        .px_2()
-                        .pb_2()
-                        .pt_1p5()
                         .border_t_1()
                         .border_color(theme::border_subtle())
                         .flex()
-                        .flex_col()
-                        .gap_1();
-                    for tc in calls {
+                        .flex_col();
+                    let call_count = calls.len();
+                    for (call_idx, tc) in calls.iter().enumerate() {
                         let status_badge = match tc.succeeded {
                             None => Spinner::new()
                                 .with_size(Size::XSmall)
@@ -1693,12 +1815,11 @@ fn render_assistant_turn_timeline(
                             .w_full()
                             .min_w_0()
                             .overflow_hidden()
-                            .px_2()
+                            .px_2p5()
                             .py_1p5()
-                            .rounded_sm()
-                            .bg(theme::bg_surface())
-                            .border_1()
-                            .border_color(theme::border_subtle())
+                            .when(call_idx + 1 < call_count, |el| {
+                                el.border_b_1().border_color(theme::border_subtle())
+                            })
                             .flex()
                             .flex_col()
                             .gap_0p5()
@@ -1793,34 +1914,7 @@ fn render_assistant_turn_timeline(
     }
 
     if !turn.artifacts.is_empty() {
-        let mut arts_box = div()
-            .w_full()
-            .min_w_0()
-            .pt_2()
-            .border_t_1()
-            .border_color(theme::border_subtle())
-            .flex()
-            .flex_col()
-            .gap_1p5()
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .child(theme::icon_xs(IconName::Bookmark, theme::accent_text()))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::text_secondary())
-                            .truncate()
-                            .child("本轮研究产物（点击在中央视图打开）"),
-                    ),
-            );
+        let mut arts_box = div().w_full().min_w_0().pt_1().flex().flex_col().gap_1p5();
         for (idx, art) in turn.artifacts.iter().enumerate() {
             let aid = art.id.clone();
             let cb = on_open_artifact.clone();
@@ -1834,7 +1928,7 @@ fn render_assistant_turn_timeline(
                     .py_2()
                     .rounded_md()
                     .cursor_pointer()
-                    .bg(theme::bg_elevated())
+                    .bg(theme::bg_surface())
                     .border_1()
                     .border_color(theme::border_subtle())
                     .hover(|s| s.border_color(theme::border_focus()).bg(theme::bg_hover()))
@@ -1849,10 +1943,19 @@ fn render_assistant_turn_timeline(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme::text_primary())
-                            .truncate()
-                            .child(art.title.clone()),
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(theme::icon_xs(IconName::Bookmark, theme::accent_text()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::text_primary())
+                                    .truncate()
+                                    .child(art.title.clone()),
+                            ),
                     )
                     .child(
                         div()
@@ -1932,7 +2035,7 @@ fn render_empty_starter_cards(
                 div()
                     .text_xs()
                     .text_color(theme::text_muted())
-                    .child("选择预设任务或直接在下方输入分析指令，所有结论均附带原始数据证据链。"),
+                    .child("预设流程与自定义指令均附原始证据链。"),
             ),
     );
 
@@ -2039,22 +2142,6 @@ fn render_empty_starter_cards(
             Some("fundamental-analysis"),
         ),
         (
-            "同业横向估值对标",
-            "行业对标",
-            format!(
-                "请对 {active_symbol} 进行同业横向对标分析，比较其 PE、EV/EBITDA、毛利率与 ROE 竞争位次。"
-            ),
-            Some("sector-research"),
-        ),
-        (
-            "量价动能与关键位",
-            "技术形态",
-            format!(
-                "请分析 {active_symbol} 当前 K 线趋势、SMA 均线排列、RSI/MACD 指标信号与关键支撑阻力位。"
-            ),
-            Some("technical-analysis"),
-        ),
-        (
             "Python 蒙特卡洛量化模拟",
             "Wasm 沙箱",
             format!(
@@ -2120,6 +2207,17 @@ fn render_empty_starter_cards(
 }
 
 /// 从持久化 `agent_events` 重放并还原历史研究会话时间线。
+pub(crate) fn format_compact_bytes(size_bytes: i64) -> String {
+    let b = size_bytes.max(0) as f64;
+    if b < 1024.0 {
+        format!("{}B", size_bytes.max(0))
+    } else if b < 1024.0 * 1024.0 {
+        format!("{:.1}KB", b / 1024.0)
+    } else {
+        format!("{:.1}MB", b / (1024.0 * 1024.0))
+    }
+}
+
 pub fn replay_session_events_to_entries(
     session: &SessionRecord,
     events: &[AgentEventRecord],
@@ -2221,8 +2319,35 @@ pub fn replay_session_events_to_entries(
                 }
                 turn.error = None;
             }
-            AgentEvent::RunFailed { error, .. } => {
-                turn.error = Some(error);
+            AgentEvent::StatusNotice(notice) => {
+                let line = match (notice.retry_attempt, notice.retry_max_attempts) {
+                    (Some(a), Some(m)) => {
+                        format!("> [{}] {} ({}/{})\n", notice.stage, notice.message, a, m)
+                    }
+                    _ => format!("> [{}] {}\n", notice.stage, notice.message),
+                };
+                if let Some(TimelineSegment::Text { text, .. }) = turn.segments.last_mut() {
+                    if !text.ends_with('\n') && !text.is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str(&line);
+                } else {
+                    let id = next_seg_id;
+                    next_seg_id += 1;
+                    turn.segments.push(TimelineSegment::Text {
+                        id,
+                        text: line,
+                        streaming: false,
+                    });
+                }
+            }
+            AgentEvent::RunFailed {
+                error, error_code, ..
+            } => {
+                turn.error = Some(match error_code {
+                    Some(code) => format!("[{code}] {error}"),
+                    None => error,
+                });
             }
             AgentEvent::Cancelled { .. } => {
                 turn.cancelled = true;
@@ -2378,6 +2503,73 @@ mod tests {
                     |s| matches!(s, TimelineSegment::Text { text, .. } if text.contains("结论"))
                 ));
                 assert!(turn.segments.iter().any(|s| matches!(s, TimelineSegment::ToolGroup { calls, .. } if calls[0].succeeded == Some(true))));
+            }
+            other => panic!("expected AssistantTurn, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn replay_handles_status_notice_and_structured_run_failed() {
+        let session = SessionRecord {
+            id: "sess-replay-err".to_string(),
+            workspace_id: None,
+            title: "失败重放".to_string(),
+            symbol: Some("NVDA".to_string()),
+            skill_name: None,
+            provider_id: Some("openai".to_string()),
+            status: "failed".to_string(),
+            token_budget: 400_000,
+            tool_call_budget: 32,
+            tokens_used: 100,
+            tool_calls_used: 0,
+            error_message: None,
+            created_at: "2026-12-09T00:00:00Z".to_string(),
+            updated_at: "2026-12-09T00:01:00Z".to_string(),
+        };
+        let events = vec![
+            AgentEventRecord {
+                id: 1,
+                session_id: "sess-replay-err".to_string(),
+                seq: 1,
+                event_type: "status_notice".to_string(),
+                payload_json: serde_json::to_string(&AgentEvent::StatusNotice(
+                    folio_agent::StatusNoticeEvent {
+                        stage: "retrying".to_string(),
+                        message: "触发限流，正在重试".to_string(),
+                        retry_attempt: Some(1),
+                        retry_max_attempts: Some(3),
+                    },
+                ))
+                .unwrap(),
+                created_at: String::new(),
+            },
+            AgentEventRecord {
+                id: 2,
+                session_id: "sess-replay-err".to_string(),
+                seq: 2,
+                event_type: "run_failed".to_string(),
+                payload_json: serde_json::to_string(&AgentEvent::RunFailed {
+                    session_id: "sess-replay-err".to_string(),
+                    error: "429 Too Many Requests".to_string(),
+                    error_code: Some("rate_limited".to_string()),
+                    retryable: true,
+                })
+                .unwrap(),
+                created_at: String::new(),
+            },
+        ];
+
+        let entries = replay_session_events_to_entries(&session, &events);
+        assert_eq!(entries.len(), 2);
+        match &entries[1] {
+            ChatEntry::AssistantTurn(turn) => {
+                assert!(turn.segments.iter().any(
+                    |s| matches!(s, TimelineSegment::Text { text, .. } if text.contains("retrying") && text.contains("1/3"))
+                ));
+                assert_eq!(
+                    turn.error.as_deref(),
+                    Some("[rate_limited] 429 Too Many Requests")
+                );
             }
             other => panic!("expected AssistantTurn, got {other:?}"),
         }

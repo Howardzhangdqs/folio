@@ -268,35 +268,28 @@ pub fn render_sub_chart_section(
             let v_str = focus_idx
                 .and_then(|i| vols.get(i))
                 .map(|v| format_compact_vol(*v))
-                .unwrap_or_else(|| "--".to_string());
+                .unwrap_or_else(|| theme::EMPTY_VALUE.to_string());
             let m5_str = focus_idx
                 .and_then(|i| mavol5.get(i).copied().flatten())
                 .map(format_compact_vol)
-                .unwrap_or_else(|| "--".to_string());
+                .unwrap_or_else(|| theme::EMPTY_VALUE.to_string());
             let m10_str = focus_idx
                 .and_then(|i| mavol10.get(i).copied().flatten())
                 .map(format_compact_vol)
-                .unwrap_or_else(|| "--".to_string());
+                .unwrap_or_else(|| theme::EMPTY_VALUE.to_string());
             div()
                 .flex()
                 .items_center()
-                .gap_3()
+                .gap_2()
+                .whitespace_nowrap()
                 .text_xs()
                 .font_family(theme::mono_font())
-                .child(div().text_color(primary_text).child(format!("VOL:{v_str}")))
-                .child(div().text_color(ma5_color).child(format!("MA5:{m5_str}")))
-                .child(
-                    div()
-                        .text_color(ma10_color)
-                        .child(format!("MA10:{m10_str}")),
-                )
+                .child(div().text_color(primary_text).child(format!("量:{v_str}")))
+                .child(div().text_color(ma5_color).child(format!("M5:{m5_str}")))
+                .child(div().text_color(ma10_color).child(format!("M10:{m10_str}")))
         }
         SubChartIndicator::Macd => {
-            let tag = if props.is_intraday {
-                "MACDFS(12,26,9)"
-            } else {
-                "MACD(12,26,9)"
-            };
+            let tag = if props.is_intraday { "MACDFS" } else { "MACD" };
             let d = focus_idx.and_then(|i| macd_diff.get(i).copied().flatten());
             let e = focus_idx.and_then(|i| macd_dea.get(i).copied().flatten());
             let h = focus_idx.and_then(|i| macd_hist.get(i).copied().flatten());
@@ -308,7 +301,8 @@ pub fn render_sub_chart_section(
             div()
                 .flex()
                 .items_center()
-                .gap_2p5()
+                .gap_2()
+                .whitespace_nowrap()
                 .text_xs()
                 .font_family(theme::mono_font())
                 .child(div().text_color(muted_text).child(tag))
@@ -325,7 +319,7 @@ pub fn render_sub_chart_section(
                 .child(
                     div()
                         .text_color(h_color)
-                        .child(format!("MACD:{}", fmt_opt(h, 3, true))),
+                        .child(format!("柱:{}", fmt_opt(h, 3, true))),
                 )
         }
         SubChartIndicator::Rsi => {
@@ -339,7 +333,8 @@ pub fn render_sub_chart_section(
             div()
                 .flex()
                 .items_center()
-                .gap_2p5()
+                .gap_2()
+                .whitespace_nowrap()
                 .text_xs()
                 .font_family(theme::mono_font())
                 .child(
@@ -356,10 +351,11 @@ pub fn render_sub_chart_section(
             div()
                 .flex()
                 .items_center()
-                .gap_2p5()
+                .gap_2()
+                .whitespace_nowrap()
                 .text_xs()
                 .font_family(theme::mono_font())
-                .child(div().text_color(muted_text).child("KDJ(9,3,3)"))
+                .child(div().text_color(muted_text).child("KDJ"))
                 .child(
                     div()
                         .text_color(primary_text)
@@ -386,10 +382,11 @@ pub fn render_sub_chart_section(
         switch_pills = switch_pills.child(
             div()
                 .id(("subchart-ind", idx))
-                .px_2()
+                .px_1p5()
                 .py(px(2.0))
                 .rounded_sm()
                 .cursor_pointer()
+                .whitespace_nowrap()
                 .text_xs()
                 .font_weight(if active {
                     FontWeight::SEMIBOLD
@@ -437,7 +434,7 @@ pub fn render_sub_chart_section(
                 .min_w_0()
                 .overflow_hidden()
                 .flex()
-                .justify_end()
+                .justify_start()
                 .child(readout_row),
         );
 
@@ -786,6 +783,6 @@ fn fmt_opt(val: Option<f64>, decimals: usize, signed: bool) -> String {
     match val {
         Some(v) if signed => format!("{v:+.prec$}", prec = decimals),
         Some(v) => format!("{v:.prec$}", prec = decimals),
-        None => "--".to_string(),
+        None => theme::EMPTY_VALUE.to_string(),
     }
 }

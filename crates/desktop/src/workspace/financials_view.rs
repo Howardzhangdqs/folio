@@ -702,7 +702,7 @@ pub fn render_financials_view(
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::text_secondary())
-                .child("财务指标（点击数值可追溯证据）"),
+                .child("财务指标"),
         );
     for h in &headers {
         header_row = header_row.child(
@@ -840,7 +840,6 @@ pub fn render_financials_view(
             .min_w_0()
             .overflow_hidden()
             .p_3()
-            .rounded_lg()
             .bg(theme::bg_elevated())
             .border_1()
             .border_color(theme::border_strong())
@@ -868,7 +867,6 @@ pub fn render_financials_view(
                                     .w(px(2.5))
                                     .h(px(32.0))
                                     .flex_shrink_0()
-                                    .rounded_sm()
                                     .bg(theme::accent_primary()),
                             )
                             .child(
@@ -878,7 +876,7 @@ pub fn render_financials_view(
                                     .overflow_hidden()
                                     .flex()
                                     .flex_col()
-                                    .gap_1()
+                                    .gap_0p5()
                                     .child(
                                         div()
                                             .w_full()
@@ -899,7 +897,7 @@ pub fn render_financials_view(
                                                     .text_color(theme::text_primary())
                                                     .truncate()
                                                     .child(format!(
-                                                        "证据链审计 · {} | {} ({})",
+                                                        "{} · {} ({})",
                                                         ev.symbol, ev.metric, ev.period
                                                     )),
                                             ),
@@ -913,7 +911,7 @@ pub fn render_financials_view(
                                             .text_color(theme::text_secondary())
                                             .truncate()
                                             .child(format!(
-                                                "数值: {}  ·  数据源: {}  ·  接口: /stable/{}",
+                                                "{} · {} (/stable/{})",
                                                 ev.value, ev.source, ev.endpoint
                                             )),
                                     ),
@@ -931,8 +929,8 @@ pub fn render_financials_view(
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
                                     .px_2p5()
-                                    .py_1p5()
-                                    .rounded_md()
+                                    .py_1()
+                                    .rounded_sm()
                                     .cursor_pointer()
                                     .bg(theme::button_surface())
                                     .border_1()
@@ -959,16 +957,16 @@ pub fn render_financials_view(
                                     .id("btn-audit-ask-agent")
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
-                                    .px_3()
-                                    .py_1p5()
-                                    .rounded_md()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_sm()
                                     .cursor_pointer()
                                     .bg(theme::accent_primary())
                                     .hover(|s| s.bg(theme::accent_hover()))
                                     .active(|s| s.bg(theme::accent_active()))
                                     .flex()
                                     .items_center()
-                                    .gap_1p5()
+                                    .gap_1()
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme::accent_on_fill())
@@ -991,9 +989,9 @@ pub fn render_financials_view(
                                     .id("btn-audit-close")
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
-                                    .px_2p5()
-                                    .py_1p5()
-                                    .rounded_md()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_sm()
                                     .cursor_pointer()
                                     .bg(theme::bg_surface())
                                     .border_1()
@@ -1003,18 +1001,15 @@ pub fn render_financials_view(
                                     .text_xs()
                                     .text_color(theme::text_secondary())
                                     .on_click(move |_, _, cx| on_clear_inspect(cx))
-                                    .child("关闭 (Esc)"),
+                                    .child("关闭"),
                             ),
                     ),
             )
             .when(quick_explain.loading, |el| {
                 el.child(
                     div()
-                        .px_2p5()
-                        .py_1p5()
-                        .rounded_md()
-                        .bg(theme::bg_surface())
-                        .border_1()
+                        .pt_2()
+                        .border_t_1()
                         .border_color(theme::border_subtle())
                         .flex()
                         .items_center()
@@ -1022,16 +1017,14 @@ pub fn render_financials_view(
                         .text_xs()
                         .text_color(theme::text_muted())
                         .child(Spinner::new().with_size(Size::XSmall))
-                        .child("正在调用高速模型生成指标快解..."),
+                        .child("正在生成指标快解..."),
                 )
             })
             .when_some(quick_explain.result, |el, res| {
                 el.child(
                     div()
-                        .p_2p5()
-                        .rounded_md()
-                        .bg(theme::bg_surface())
-                        .border_1()
+                        .pt_2()
+                        .border_t_1()
                         .border_color(theme::border_subtle())
                         .flex()
                         .flex_col()
@@ -1046,7 +1039,7 @@ pub fn render_financials_view(
                                     div()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme::accent_text())
-                                        .child("轻量模型快解（以原始报表数值为准）"),
+                                        .child("指标快解"),
                                 )
                                 .child(
                                     div()

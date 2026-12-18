@@ -152,7 +152,7 @@ pub fn render_intraday_canvas(props: IntradayChartProps) -> impl IntoElement {
         vec!["09:30".into(), "11:30".into(), "15:00".into()]
     } else if is_five_day {
         if day_labels.is_empty() {
-            vec!["--".into()]
+            vec![theme::EMPTY_VALUE.into()]
         } else {
             day_labels
         }

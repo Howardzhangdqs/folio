@@ -1,6 +1,7 @@
 use futures_util::stream::{self, StreamExt};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 
 use folio_storage::EvidenceRefRecord;
 
@@ -124,7 +125,11 @@ pub async fn explain_evidence_item(
     secret: Option<&SecretString>,
     ev: &EvidenceRefRecord,
     artifact_title: &str,
+    cancel: CancellationToken,
 ) -> Result<EvidenceExplanationDraft, AgentError> {
+    if cancel.is_cancelled() {
+        return Err(AgentError::Cancelled);
+    }
     let (status, note) = audit_evidence_record(ev);
 
     if cfg.kind == LlmProviderKind::MockDemo {
@@ -170,7 +175,7 @@ pub async fn explain_evidence_item(
     );
 
     let explanation_markdown =
-        run_lightweight_completion(cfg, secret, system_prompt, &user_prompt).await?;
+        run_lightweight_completion(cfg, secret, system_prompt, &user_prompt, cancel).await?;
 
     Ok(EvidenceExplanationDraft {
         evidence_id: ev.id.clone(),
@@ -187,15 +192,20 @@ pub async fn audit_artifact_evidences_batch(
     secret: Option<&SecretString>,
     evidences: &[EvidenceRefRecord],
     artifact_title: &str,
+    cancel: CancellationToken,
 ) -> Vec<Result<EvidenceExplanationDraft, AgentError>> {
     stream::iter(evidences.iter().cloned())
-        .map(|ev| async move { explain_evidence_item(cfg, secret, &ev, artifact_title).await })
+        .map(|ev| {
+            let cancel = cancel.clone();
+            async move { explain_evidence_item(cfg, secret, &ev, artifact_title, cancel).await }
+        })
         .buffered(4)
         .collect()
         .await
 }
 
 /// 为「财务报表」中选中的单元格生成 1-2 秒行内快速解读。
+#[allow(clippy::too_many_arguments)]
 pub async fn explain_financial_cell(
     cfg: &LlmProviderConfig,
     secret: Option<&SecretString>,
@@ -204,7 +214,11 @@ pub async fn explain_financial_cell(
     period: &str,
     value: &str,
     history_summary: &str,
+    cancel: CancellationToken,
 ) -> Result<(String, Option<String>), AgentError> {
+    if cancel.is_cancelled() {
+        return Err(AgentError::Cancelled);
+    }
     if cfg.kind == LlmProviderKind::MockDemo {
         let text = format!(
             "【快速解读】{symbol} 在 {period} 的「{metric}」为 {value}。{history_summary} 建议结合同业毛利率、经营现金流兑现率及资本开支节奏交叉验证趋势持续性。"
@@ -219,7 +233,7 @@ pub async fn explain_financial_cell(
     let user_prompt = format!(
         "标的: {symbol}\n指标: {metric}\n报告期: {period}\n当前值: {value}\n历史对照: {history_summary}"
     );
-    let raw = run_lightweight_completion(cfg, secret, system_prompt, &user_prompt).await?;
+    let raw = run_lightweight_completion(cfg, secret, system_prompt, &user_prompt, cancel).await?;
     Ok(parse_sentiment_and_summary(&raw))
 }
 
@@ -241,72 +255,134 @@ pub struct WatchlistScanNote {
 }
 
 /// 并发扫描自选股行情与新闻快照，为每只标的生成简洁异动归因与情绪标签。
+/// 若取消、遇到认证/模型配置错误或全部请求均失败，将返回 `Err(AgentError)` 而不再静默吞错。
 pub async fn scan_watchlist_movers(
     cfg: &LlmProviderConfig,
     secret: Option<&SecretString>,
     items: Vec<WatchlistScanInputItem>,
-) -> Vec<WatchlistScanNote> {
-    stream::iter(items)
-        .map(|item| async move {
-            if cfg.kind == LlmProviderKind::MockDemo {
-                let sentiment = if item.change_pct_text.starts_with('+') {
-                    "positive"
-                } else if item.change_pct_text.starts_with('-') {
-                    "caution"
-                } else {
-                    "neutral"
-                };
-                let headline = item
-                    .news_headlines
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| "暂无重大突发新闻，跟随板块波动".to_string());
-                return WatchlistScanNote {
-                    symbol: item.symbol,
-                    summary_text: format!(
-                        "现价 {} ({})，热点: {}",
-                        item.price_text, item.change_pct_text, headline
-                    ),
-                    sentiment: sentiment.to_string(),
-                    model_id: cfg.model.clone(),
-                };
-            }
+    cancel: CancellationToken,
+) -> Result<Vec<WatchlistScanNote>, AgentError> {
+    if cancel.is_cancelled() {
+        return Err(AgentError::Cancelled);
+    }
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
 
-            let system_prompt = "你是高速金融资讯扫描助手。根据标的涨跌幅与新闻标题，用 1 句不超过 45 字的中文概括驱动因素。\n\
-                输出格式严格为:\n\
-                SENTIMENT: positive|neutral|caution\n\
-                SUMMARY: <一句中文归因，不使用破折号>";
-            let news_block = if item.news_headlines.is_empty() {
-                "近期无新抓取新闻标题".to_string()
-            } else {
-                item.news_headlines.join(" | ")
-            };
-            let user_prompt = format!(
-                "标的: {} ({})\n现价: {} ({})\n近期新闻: {}",
-                item.symbol, item.display_name, item.price_text, item.change_pct_text, news_block
-            );
+    let results: Vec<Result<WatchlistScanNote, (WatchlistScanInputItem, AgentError)>> =
+        stream::iter(items)
+            .map(|item| {
+                let cancel = cancel.clone();
+                async move {
+                    if cancel.is_cancelled() {
+                        return Err((item, AgentError::Cancelled));
+                    }
+                    if cfg.kind == LlmProviderKind::MockDemo {
+                        let sentiment = if item.change_pct_text.starts_with('+') {
+                            "positive"
+                        } else if item.change_pct_text.starts_with('-') {
+                            "caution"
+                        } else {
+                            "neutral"
+                        };
+                        let headline = item
+                            .news_headlines
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| "暂无重大突发新闻，跟随板块波动".to_string());
+                        return Ok(WatchlistScanNote {
+                            symbol: item.symbol,
+                            summary_text: format!(
+                                "现价 {} ({})，热点: {}",
+                                item.price_text, item.change_pct_text, headline
+                            ),
+                            sentiment: sentiment.to_string(),
+                            model_id: cfg.model.clone(),
+                        });
+                    }
 
-            match run_lightweight_completion(cfg, secret, system_prompt, &user_prompt).await {
-                Ok(raw) => {
-                    let (summary, sent) = parse_sentiment_and_summary(&raw);
-                    WatchlistScanNote {
-                        symbol: item.symbol,
-                        summary_text: summary,
-                        sentiment: sent.unwrap_or_else(|| "neutral".to_string()),
-                        model_id: cfg.model.clone(),
+                    let system_prompt = "你是高速金融资讯扫描助手。根据标的涨跌幅与新闻标题，用 1 句不超过 45 字的中文概括驱动因素。\n\
+                        输出格式严格为:\n\
+                        SENTIMENT: positive|neutral|caution\n\
+                        SUMMARY: <一句中文归因，不使用破折号>";
+                    let news_block = if item.news_headlines.is_empty() {
+                        "近期无新抓取新闻标题".to_string()
+                    } else {
+                        item.news_headlines.join(" | ")
+                    };
+                    let user_prompt = format!(
+                        "标的: {} ({})\n现价: {} ({})\n近期新闻: {}",
+                        item.symbol,
+                        item.display_name,
+                        item.price_text,
+                        item.change_pct_text,
+                        news_block
+                    );
+
+                    match run_lightweight_completion(cfg, secret, system_prompt, &user_prompt, cancel)
+                        .await
+                    {
+                        Ok(raw) => {
+                            let (summary, sent) = parse_sentiment_and_summary(&raw);
+                            Ok(WatchlistScanNote {
+                                symbol: item.symbol,
+                                summary_text: summary,
+                                sentiment: sent.unwrap_or_else(|| "neutral".to_string()),
+                                model_id: cfg.model.clone(),
+                            })
+                        }
+                        Err(err) => Err((item, err)),
                     }
                 }
-                Err(_) => WatchlistScanNote {
+            })
+            .buffered(4)
+            .collect()
+            .await;
+
+    let mut notes = Vec::with_capacity(results.len());
+    let mut first_fatal: Option<AgentError> = None;
+    let mut success_count = 0usize;
+
+    for res in results {
+        match res {
+            Ok(note) => {
+                success_count += 1;
+                notes.push(note);
+            }
+            Err((item, err)) => {
+                if matches!(
+                    err,
+                    AgentError::Cancelled
+                        | AgentError::MissingCredential(_)
+                        | AgentError::AuthenticationFailed(_)
+                        | AgentError::ModelNotFound(_)
+                ) {
+                    return Err(err);
+                }
+                if first_fatal.is_none() {
+                    first_fatal = Some(err.clone());
+                }
+                notes.push(WatchlistScanNote {
                     symbol: item.symbol,
-                    summary_text: format!("现价 {} ({})", item.price_text, item.change_pct_text),
+                    summary_text: format!(
+                        "现价 {} ({}) [摘要暂不可用: {}]",
+                        item.price_text,
+                        item.change_pct_text,
+                        err.error_code()
+                    ),
                     sentiment: "neutral".to_string(),
                     model_id: cfg.model.clone(),
-                },
+                });
             }
-        })
-        .buffered(4)
-        .collect()
-        .await
+        }
+    }
+
+    if success_count == 0
+        && let Some(err) = first_fatal
+    {
+        return Err(err);
+    }
+    Ok(notes)
 }
 
 /// 并发提炼多条英文/中文个股新闻（适用于 Fast 模型批量清洗）。
@@ -315,38 +391,90 @@ pub async fn summarize_stock_news_batch(
     secret: Option<&SecretString>,
     symbol: &str,
     items: Vec<(String, String)>,
-) -> Vec<(String, String)> {
-    stream::iter(items)
-        .map(|(title, body)| async move {
-            if cfg.kind == LlmProviderKind::MockDemo {
-                let preview: String = body.chars().take(72).collect();
-                return (title, preview);
+    cancel: CancellationToken,
+) -> Result<Vec<(String, String)>, AgentError> {
+    if cancel.is_cancelled() {
+        return Err(AgentError::Cancelled);
+    }
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    type NewsItemResult = Result<(String, String), (String, String, AgentError)>;
+    let results: Vec<NewsItemResult> = stream::iter(items)
+        .map(|(title, body)| {
+            let cancel = cancel.clone();
+            async move {
+                if cancel.is_cancelled() {
+                    return Err((title, body, AgentError::Cancelled));
+                }
+                if cfg.kind == LlmProviderKind::MockDemo {
+                    let preview: String = body.chars().take(72).collect();
+                    return Ok((title, preview));
+                }
+                let sys = "用 1 句 50 字以内中文总结该金融新闻要点与潜在影响，不使用破折号。";
+                let user = format!(
+                    "标的: {symbol}\n标题: {title}\n摘要: {}",
+                    body.chars().take(600).collect::<String>()
+                );
+                match run_lightweight_completion(cfg, secret, sys, &user, cancel).await {
+                    Ok(out) => Ok((title, out)),
+                    Err(err) => Err((title, body, err)),
+                }
             }
-            let sys = "用 1 句 50 字以内中文总结该金融新闻要点与潜在影响，不使用破折号。";
-            let user = format!(
-                "标的: {symbol}\n标题: {title}\n摘要: {}",
-                body.chars().take(600).collect::<String>()
-            );
-            let out = run_lightweight_completion(cfg, secret, sys, &user)
-                .await
-                .unwrap_or_else(|_| body.chars().take(80).collect());
-            (title, out)
         })
         .buffered(4)
         .collect()
-        .await
+        .await;
+
+    let mut out = Vec::with_capacity(results.len());
+    let mut first_err: Option<AgentError> = None;
+    let mut ok_count = 0usize;
+    for res in results {
+        match res {
+            Ok(pair) => {
+                ok_count += 1;
+                out.push(pair);
+            }
+            Err((title, body, err)) => {
+                if matches!(
+                    err,
+                    AgentError::Cancelled
+                        | AgentError::MissingCredential(_)
+                        | AgentError::AuthenticationFailed(_)
+                        | AgentError::ModelNotFound(_)
+                ) {
+                    return Err(err);
+                }
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+                out.push((title, body.chars().take(80).collect()));
+            }
+        }
+    }
+    if ok_count == 0
+        && let Some(err) = first_err
+    {
+        return Err(err);
+    }
+    Ok(out)
 }
 
-/// 为首轮会话生成简洁的 8-18 字中文标题，失败时平滑回退到规则截断。
-pub async fn generate_session_title(
+/// 尝试调用轻量模型生成 8-18 字中文会话标题，出错时返回结构化 `AgentError`（便于上层执行降级）。
+pub async fn try_generate_session_title(
     cfg: &LlmProviderConfig,
     secret: Option<&SecretString>,
     prompt: &str,
     symbol: Option<&str>,
-) -> String {
+    cancel: CancellationToken,
+) -> Result<String, AgentError> {
+    if cancel.is_cancelled() {
+        return Err(AgentError::Cancelled);
+    }
     let fallback = build_fallback_session_title(prompt, symbol);
     if cfg.kind == LlmProviderKind::MockDemo {
-        return fallback;
+        return Ok(fallback);
     }
     let sys =
         "将用户的投研指令浓缩为一个 8 到 18 个汉字的标题，只输出标题本身，不要引号、句号或破折号。";
@@ -355,23 +483,32 @@ pub async fn generate_session_title(
         symbol.unwrap_or("未指定"),
         prompt.chars().take(300).collect::<String>()
     );
-    match run_lightweight_completion(cfg, secret, sys, &user).await {
-        Ok(raw) => {
-            let cleaned = raw
-                .lines()
-                .next()
-                .unwrap_or("")
-                .trim()
-                .trim_matches(|c| c == '"' || c == '\'' || c == '《' || c == '》')
-                .to_string();
-            if cleaned.chars().count() >= 4 && cleaned.chars().count() <= 32 {
-                cleaned
-            } else {
-                fallback
-            }
-        }
-        Err(_) => fallback,
+    let raw = run_lightweight_completion(cfg, secret, sys, &user, cancel).await?;
+    let cleaned = raw
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'' || c == '《' || c == '》')
+        .to_string();
+    if cleaned.chars().count() >= 4 && cleaned.chars().count() <= 32 {
+        Ok(cleaned)
+    } else {
+        Ok(fallback)
     }
+}
+
+/// 为首轮会话生成简洁的 8-18 字中文标题，失败时平滑回退到规则截断。
+pub async fn generate_session_title(
+    cfg: &LlmProviderConfig,
+    secret: Option<&SecretString>,
+    prompt: &str,
+    symbol: Option<&str>,
+    cancel: CancellationToken,
+) -> String {
+    try_generate_session_title(cfg, secret, prompt, symbol, cancel)
+        .await
+        .unwrap_or_else(|_| build_fallback_session_title(prompt, symbol))
 }
 
 fn build_fallback_session_title(prompt: &str, symbol: Option<&str>) -> String {

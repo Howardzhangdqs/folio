@@ -297,6 +297,12 @@ pub enum AgentError {
     #[error("missing API key for provider `{0}`")]
     MissingCredential(String),
 
+    #[error("authentication failed for provider: {0}")]
+    AuthenticationFailed(String),
+
+    #[error("model not found or unsupported by provider: {0}")]
+    ModelNotFound(String),
+
     #[error("network or upstream provider error: {0}")]
     Provider(String),
 
@@ -320,4 +326,60 @@ pub enum AgentError {
 
     #[error("storage error: {0}")]
     Storage(String),
+}
+
+impl AgentError {
+    /// 结构化错误分类码（供 UI 与日志做差异化展示与行动引导）。
+    pub fn error_code(&self) -> &'static str {
+        match self {
+            Self::MissingCredential(_) => "missing_credential",
+            Self::AuthenticationFailed(_) => "authentication_failed",
+            Self::ModelNotFound(_) => "model_not_found",
+            Self::Provider(_) => "provider_error",
+            Self::InvalidModelPayload(_) => "invalid_model_payload",
+            Self::RateLimited(_) => "rate_limited",
+            Self::BudgetOrContextExceeded(_) => "budget_or_context_exceeded",
+            Self::TimedOut(_) => "timed_out",
+            Self::Cancelled => "cancelled",
+            Self::Data(_) => "data_error",
+            Self::Storage(_) => "storage_error",
+        }
+    }
+
+    /// 是否属于瞬时故障（限流、超时或上游网络错误），适合重试或降级模型。
+    pub fn is_retryable(&self) -> bool {
+        matches!(
+            self,
+            Self::RateLimited(_) | Self::TimedOut(_) | Self::Provider(_)
+        )
+    }
+
+    /// Fast 模型失败时是否应该自动回落到 Primary 模型重试。
+    pub fn should_fallback_from_fast(&self) -> bool {
+        !matches!(self, Self::Cancelled)
+    }
+
+    /// 面向终端用户的中文修复建议。
+    pub fn suggested_action_zh(&self) -> &'static str {
+        match self {
+            Self::MissingCredential(_) | Self::AuthenticationFailed(_) => {
+                "请前往「设置 → AI 模型配置」核对 API Key 是否有效及权限是否充足"
+            }
+            Self::ModelNotFound(_) => {
+                "请在「设置 → AI 模型配置」确认当前模型 ID 是否被供应商支持或重新拉取模型列表"
+            }
+            Self::RateLimited(_) => "触发供应商速率限制，请稍后重试或切换备用模型",
+            Self::BudgetOrContextExceeded(_) => {
+                "已触及上下文或预算上限，可新开会话或在「设置 → Agent」调高预算"
+            }
+            Self::TimedOut(_) => "请求响应超时，建议重试或检查网络连通性",
+            Self::Cancelled => "任务已取消",
+            Self::InvalidModelPayload(_) => {
+                "模型返回载荷格式异常，建议重试或切换支持严格 Tool Calling 的模型"
+            }
+            Self::Provider(_) | Self::Data(_) | Self::Storage(_) => {
+                "请检查网络、数据源或本地存储状态后重试"
+            }
+        }
+    }
 }

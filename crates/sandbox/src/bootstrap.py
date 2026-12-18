@@ -143,6 +143,20 @@ def read_artifact(artifact_id):
     return _rpc("read_artifact", artifact_id=str(artifact_id))
 
 
+def list_workspace_files():
+    """List user-imported local research files registered in the workspace."""
+    return _rpc("list_workspace_files")
+
+
+def read_workspace_file(file_id_or_name, as_json=False):
+    """Read a user-imported workspace file by id or exact file name."""
+    return _rpc(
+        "read_workspace_file",
+        file_id=str(file_id_or_name),
+        as_json=bool(as_json),
+    )
+
+
 def load_artifact_tables(artifact_id):
     """Load `content_json.tables` from a prior QuantAnalysis artifact as dict[str, pd.DataFrame]."""
     pd = _ensure_pandas()
@@ -322,6 +336,8 @@ folio_mod.get_financials = get_financials
 folio_mod.get_peers = get_peers
 folio_mod.get_news = get_news
 folio_mod.read_artifact = read_artifact
+folio_mod.list_workspace_files = list_workspace_files
+folio_mod.read_workspace_file = read_workspace_file
 folio_mod.load_artifact_tables = load_artifact_tables
 folio_mod.load_artifact_series = load_artifact_series
 folio_mod.vars = vars_info

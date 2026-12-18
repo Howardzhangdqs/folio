@@ -1,4 +1,5 @@
 pub mod calc_tools;
+pub mod file_tools;
 pub mod fundamental_tools;
 pub mod market_tools;
 pub mod output_query_tools;
@@ -6,20 +7,23 @@ pub mod sandbox_tools;
 pub mod todo_tools;
 pub mod workspace_tools;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use futures_util::FutureExt;
 use rig::message::ToolName;
 use rig::tool::{DynamicTool, ToolErrorKind, ToolExecutionError, ToolOutput as RigToolOutput};
 use schemars::{JsonSchema, schema_for};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -30,14 +34,14 @@ use folio_storage::{
 };
 
 use crate::events::{
-    AgentEvent, ApprovalDecision, ApprovalRequest, ArtifactSummary, ResearchPlan, ToolCallEvent,
-    ToolResultEvent,
+    AgentEvent, ApprovalDecision, ApprovalRequest, ArtifactSummary, ResearchPlan,
+    StatusNoticeEvent, ToolCallEvent, ToolResultEvent,
 };
 use crate::models::{BudgetPolicy, LlmProviderKind, ToolOutput, WorkspaceCommand};
 use crate::output_store::{ToolOutputStore, build_fallback_truncation, build_preview};
 use crate::schema_adapter::normalize_tool_schema;
 
-pub const TOOL_NAMES: [&str; 24] = [
+pub const TOOL_NAMES: [&str; 26] = [
     "search_stock",
     "get_company_profile",
     "get_quote",
@@ -59,6 +63,8 @@ pub const TOOL_NAMES: [&str; 24] = [
     "get_watchlist",
     "list_artifacts",
     "read_artifact",
+    "list_workspace_files",
+    "query_workspace_file",
     "output_query",
     "run_python_analysis",
     "update_todo_list",
@@ -76,6 +82,91 @@ pub struct AutoApproveGate;
 impl ApprovalGate for AutoApproveGate {
     async fn request_approval(&self, _req: ApprovalRequest) -> ApprovalDecision {
         ApprovalDecision::Approve
+    }
+}
+
+#[derive(Debug, Default)]
+struct ToolCallLoopGuard {
+    consecutive_failures: HashMap<String, u32>,
+    readonly_counts: HashMap<String, u32>,
+    total_consecutive_errors: u32,
+}
+
+#[derive(Debug, Default)]
+struct SessionRuntimeGuards {
+    budget_soft_warned: AtomicBool,
+    loop_guard: Mutex<ToolCallLoopGuard>,
+}
+
+fn session_guards_registry() -> &'static Mutex<HashMap<String, Arc<SessionRuntimeGuards>>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<String, Arc<SessionRuntimeGuards>>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn get_or_create_session_guards(session_id: &str) -> Arc<SessionRuntimeGuards> {
+    let mut guard = session_guards_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard.len() > 256 {
+        guard.clear();
+    }
+    Arc::clone(
+        guard
+            .entry(session_id.to_string())
+            .or_insert_with(|| Arc::new(SessionRuntimeGuards::default())),
+    )
+}
+
+/// 标记当前会话已触及预算软阈值（85%），后续工具返回值将向模型附带收敛指令。
+pub fn mark_budget_soft_warning(session_id: &str) -> bool {
+    let guards = get_or_create_session_guards(session_id);
+    !guards.budget_soft_warned.swap(true, Ordering::SeqCst)
+}
+
+pub fn is_budget_soft_warned(session_id: &str) -> bool {
+    get_or_create_session_guards(session_id)
+        .budget_soft_warned
+        .load(Ordering::SeqCst)
+}
+
+/// 清理会话结束后的运行时护栏状态，避免内存长期驻留。
+pub fn clear_session_guards(session_id: &str) {
+    if let Ok(mut guard) = session_guards_registry().lock() {
+        guard.remove(session_id);
+    }
+}
+
+fn canonicalize_json(val: &Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let sorted: BTreeMap<String, Value> = map
+                .iter()
+                .map(|(k, v)| (k.clone(), canonicalize_json(v)))
+                .collect();
+            Value::Object(sorted.into_iter().collect())
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(canonicalize_json).collect()),
+        other => other.clone(),
+    }
+}
+
+fn tool_call_fingerprint(tool_name: &str, args: &Value) -> String {
+    let canonical = serde_json::to_string(&canonicalize_json(args)).unwrap_or_default();
+    let mut hasher = Sha256::new();
+    hasher.update(tool_name.as_bytes());
+    hasher.update(b"|");
+    hasher.update(canonical.as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    format!("{tool_name}:{}", &digest[..16])
+}
+
+fn extract_panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_string()
     }
 }
 
@@ -168,7 +259,7 @@ impl ToolRuntimeEnv {
         Ok(artifact_id)
     }
 
-    /// 统一工具执行包装：预算门禁 → 写操作审批门禁 → 发射事件 → 执行 → 审计入库。
+    /// 统一工具执行包装：取消/循环护栏检查 → 写操作审批门禁（带超时）→ 预算扣减 → 单步超时与 Panic 隔离执行 → 审计入库。
     pub async fn execute_tool_json(
         &self,
         tool_name: &str,
@@ -180,15 +271,69 @@ impl ToolRuntimeEnv {
             return Err("run cancelled".to_string());
         }
 
-        let used = self.tool_calls_used.fetch_add(1, Ordering::SeqCst) + 1;
-        if used > self.budget.max_tool_calls {
-            return Err(format!(
-                "tool call budget exceeded ({used} > {})",
-                self.budget.max_tool_calls
-            ));
+        let guards = get_or_create_session_guards(&self.session_id);
+        let fingerprint = tool_call_fingerprint(tool_name, &args);
+
+        // 1. 死循环 / 重复无效工具调用护栏（不消耗工具预算）
+        if let Ok(lg) = guards.loop_guard.lock() {
+            if lg.total_consecutive_errors >= 6 {
+                let msg = format!(
+                    "Loop guard halted `{tool_name}` after {} consecutive tool failures. Stop calling tools and synthesize final conclusions from available evidence.",
+                    lg.total_consecutive_errors
+                );
+                let _ = self
+                    .event_tx
+                    .send(AgentEvent::StatusNotice(StatusNoticeEvent {
+                        stage: "loop_guard".to_string(),
+                        message: "检测到连续多次工具失败，已触发防死循环护栏并要求模型收敛结论"
+                            .to_string(),
+                        retry_attempt: None,
+                        retry_max_attempts: None,
+                    }));
+                return Err(msg);
+            }
+            if lg
+                .consecutive_failures
+                .get(&fingerprint)
+                .copied()
+                .unwrap_or(0)
+                >= 2
+            {
+                let msg = format!(
+                    "Loop guard blocked repeated failing call `{tool_name}` with identical arguments (failed >= 2 times). Change arguments, try another tool, or synthesize your answer."
+                );
+                let _ = self
+                    .event_tx
+                    .send(AgentEvent::StatusNotice(StatusNoticeEvent {
+                        stage: "loop_guard".to_string(),
+                        message: format!(
+                            "已拦截重复失败的工具调用 `{tool_name}`，引导模型调整策略"
+                        ),
+                        retry_attempt: None,
+                        retry_max_attempts: None,
+                    }));
+                return Err(msg);
+            }
+            if !is_write_op && lg.readonly_counts.get(&fingerprint).copied().unwrap_or(0) >= 3 {
+                let msg = format!(
+                    "Loop guard blocked duplicate read-only call `{tool_name}` with identical arguments (>= 3 times). Reuse earlier results already in context instead of re-fetching."
+                );
+                let _ = self
+                    .event_tx
+                    .send(AgentEvent::StatusNotice(StatusNoticeEvent {
+                        stage: "loop_guard".to_string(),
+                        message: format!("已拦截重复只读调用 `{tool_name}`，避免无效上下文膨胀"),
+                        retry_attempt: None,
+                        retry_max_attempts: None,
+                    }));
+                return Err(msg);
+            }
         }
 
+        let step_timeout = Duration::from_secs(self.budget.step_timeout_secs.max(1));
         let redacted_args = redact_sensitive_json(&args);
+
+        // 2. 写操作审批门禁：先审批后扣减预算，确保被拒绝的调用不消耗配额
         if is_write_op && self.budget.require_approval_for_writes {
             let approval_req = ApprovalRequest {
                 approval_id: Uuid::new_v4().to_string(),
@@ -199,7 +344,31 @@ impl ToolRuntimeEnv {
             let _ = self
                 .event_tx
                 .send(AgentEvent::ApprovalRequested(approval_req.clone()));
-            if self.approval_gate.request_approval(approval_req).await == ApprovalDecision::Deny {
+            let decision = match tokio::time::timeout(
+                step_timeout,
+                self.approval_gate.request_approval(approval_req),
+            )
+            .await
+            {
+                Ok(d) => d,
+                Err(_) => {
+                    let _ = SessionDao::new(&self.storage)
+                        .record_tool_audit(
+                            &self.session_id,
+                            tool_name,
+                            &redacted_args.to_string(),
+                            "denied",
+                            Some(step_timeout.as_millis() as i64),
+                            Some("approval request timed out"),
+                        )
+                        .await;
+                    return Err(format!(
+                        "tool `{tool_name}` approval timed out after {}s",
+                        step_timeout.as_secs()
+                    ));
+                }
+            };
+            if decision == ApprovalDecision::Deny {
                 let _ = SessionDao::new(&self.storage)
                     .record_tool_audit(
                         &self.session_id,
@@ -214,6 +383,44 @@ impl ToolRuntimeEnv {
             }
         }
 
+        // 3. 原子扣减工具调用配额（不透支）
+        let used = match self.tool_calls_used.try_update(
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+            |cur| {
+                if cur < self.budget.max_tool_calls {
+                    Some(cur + 1)
+                } else {
+                    None
+                }
+            },
+        ) {
+            Ok(prev) => prev + 1,
+            Err(cur) => {
+                return Err(format!(
+                    "tool call budget exceeded ({cur} >= {}). Stop calling tools and synthesize final conclusions immediately.",
+                    self.budget.max_tool_calls
+                ));
+            }
+        };
+
+        if self.budget.max_tool_calls > 0
+            && (used * 100) >= (self.budget.max_tool_calls * 85)
+            && mark_budget_soft_warning(&self.session_id)
+        {
+            let _ = self
+                .event_tx
+                .send(AgentEvent::StatusNotice(StatusNoticeEvent {
+                    stage: "budget_warning".to_string(),
+                    message: format!(
+                        "工具调用已达 {used}/{} 次（>=85%），已提示模型停止新增取数并准备收敛结论",
+                        self.budget.max_tool_calls
+                    ),
+                    retry_attempt: None,
+                    retry_max_attempts: None,
+                }));
+        }
+
         let call_id = Uuid::new_v4().to_string();
         let _ = self
             .event_tx
@@ -224,10 +431,31 @@ impl ToolRuntimeEnv {
                 started_at: Utc::now(),
             }));
 
+        // 4. 单步超时 + 取消感知 + Panic 隔离执行
         let started = Instant::now();
-        let mut res = runner(args).await;
+        let exec_fut = AssertUnwindSafe(runner(args)).catch_unwind();
+        let mut res: Result<ToolOutput, String> = tokio::select! {
+            _ = self.cancel.cancelled() => Err("run cancelled".to_string()),
+            timed = tokio::time::timeout(step_timeout, exec_fut) => {
+                match timed {
+                    Ok(Ok(inner_res)) => inner_res,
+                    Ok(Err(panic_payload)) => {
+                        let panic_msg = extract_panic_message(panic_payload);
+                        tracing::error!(tool = tool_name, panic = %panic_msg, "tool execution panicked");
+                        Err(format!("tool `{tool_name}` panicked internally: {panic_msg}"))
+                    }
+                    Err(_) => Err(format!(
+                        "tool `{tool_name}` timed out after {}s (step_timeout_secs)",
+                        step_timeout.as_secs()
+                    )),
+                }
+            }
+        };
         let elapsed_ms = started.elapsed().as_millis() as u64;
         let session_dao = SessionDao::new(&self.storage);
+
+        // 先保留给 UI 的简洁摘要，再按需对返回模型的输出做落盘或注入软预算提示
+        let ui_summary_opt = res.as_ref().ok().map(|out| out.summary.clone());
 
         if let Ok(ref mut out) = res
             && tool_name != "output_query"
@@ -263,6 +491,35 @@ impl ToolRuntimeEnv {
             }
         }
 
+        if let Ok(ref mut out) = res
+            && guards.budget_soft_warned.load(Ordering::SeqCst)
+            && tool_name != "create_research_report"
+            && tool_name != "update_todo_list"
+        {
+            out.summary.push_str(
+                " [BUDGET NOTICE: Approaching session budget limit (>=85%). Stop fetching new data and immediately synthesize your findings via `create_research_report` or final answer.]",
+            );
+        }
+
+        // 更新死循环护栏计数器
+        if let Ok(mut lg) = guards.loop_guard.lock() {
+            match &res {
+                Ok(_) => {
+                    lg.total_consecutive_errors = 0;
+                    lg.consecutive_failures.remove(&fingerprint);
+                    if !is_write_op {
+                        *lg.readonly_counts.entry(fingerprint).or_insert(0) += 1;
+                    }
+                }
+                Err(err_msg) => {
+                    if !err_msg.contains("cancelled") {
+                        lg.total_consecutive_errors = lg.total_consecutive_errors.saturating_add(1);
+                        *lg.consecutive_failures.entry(fingerprint).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+
         match &res {
             Ok(out) => {
                 if !out.evidence.is_empty()
@@ -286,19 +543,24 @@ impl ToolRuntimeEnv {
                         call_id,
                         tool_name: tool_name.to_string(),
                         succeeded: true,
-                        summary: out.summary.clone(),
+                        summary: ui_summary_opt.unwrap_or_else(|| out.summary.clone()),
                         artifact_ids: out.artifact_ids.clone(),
                         evidence: out.evidence.clone(),
                         duration_ms: elapsed_ms,
                     }));
             }
             Err(err) => {
+                let audit_status = if err == "run cancelled" {
+                    "cancelled"
+                } else {
+                    "failed"
+                };
                 let _ = session_dao
                     .record_tool_audit(
                         &self.session_id,
                         tool_name,
                         &redacted_args.to_string(),
-                        "failed",
+                        audit_status,
                         Some(elapsed_ms as i64),
                         Some(err),
                     )
@@ -321,7 +583,7 @@ impl ToolRuntimeEnv {
     }
 }
 
-/// 生成供 `RigBackend` 使用的 18 个 `DynamicTool`（经过多厂商 Schema 裁剪适配）。
+/// 生成供 `RigBackend` 使用的 26 个 `DynamicTool`（经过多厂商 Schema 裁剪适配与 `$ref` 展开）。
 pub fn build_rig_tools(
     env: Arc<ToolRuntimeEnv>,
     provider_kind: LlmProviderKind,
@@ -495,6 +757,22 @@ pub fn build_rig_tools(
             Arc::clone(&env),
             workspace_tools::run_read_artifact,
         ),
+        make_tool::<file_tools::ListWorkspaceFilesInput, _, _>(
+            "list_workspace_files",
+            "List user-imported local research files (JSON graphs, CSVs, Markdown notes, reports) currently attached to the workspace.",
+            false,
+            provider_kind,
+            Arc::clone(&env),
+            file_tools::run_list_workspace_files,
+        ),
+        make_tool::<file_tools::WorkspaceFileQueryInput, _, _>(
+            "query_workspace_file",
+            "Safely inspect or search a user-imported workspace file by `file_id` or exact `name` (capped at 12 KiB). Supports `info`, `head`, `tail`, `lines`, `grep`, `json_path`, and `json_search` (for large graphs like industry-chain JSONs).",
+            false,
+            provider_kind,
+            Arc::clone(&env),
+            file_tools::run_query_workspace_file,
+        ),
         make_tool::<output_query_tools::OutputQueryInput, _, _>(
             "output_query",
             "Query a stored large tool output referenced by `[STORED OUTPUT ref=\"out-N\" ...]` in this conversation. Supports `head`, `tail`, `lines` (1-based inclusive), `grep` (regex), `wc`, and `json_path` (dot-path inspection).",
@@ -505,7 +783,7 @@ pub fn build_rig_tools(
         ),
         make_tool::<sandbox_tools::RunPythonAnalysisInput, _, _>(
             "run_python_analysis",
-            "Execute Python quantitative analysis code inside the conversation's persistent Wasm sandbox kernel (variables persist across calls until explicitly released via `folio.release(...)`, `folio.clear()`, `folio.close()`, or `reset_kernel=true`). Pre-installed numpy/scipy/pandas/statsmodels/sklearn. Core `folio` SDK: `folio.get_watchlist()`, `folio.get_quote(symbol)`, `folio.get_candles(symbol, range='1Y', days=None, limit=None)`, `folio.get_candles_batch(symbols, range='1Y', days=None, limit=None)`, `folio.get_financials(symbol, period='annual', limit=5)`, `folio.read_artifact(id)`, `folio.load_artifact_tables(id)`, `folio.load_artifact_series(id)`, `folio.emit_metrics(title, dict)`, `folio.emit_table(title, df)`, `folio.emit_series(title, x, dict)`, `folio.vars()`, `folio.release(...)`.",
+            "Execute Python quantitative analysis in the conversation's persistent Wasm sandbox (numpy/scipy/pandas/statsmodels/sklearn + `folio` SDK). Kernel variables persist across calls until `folio.release`/`clear`/`close` or `reset_kernel=true`.",
             false,
             provider_kind,
             Arc::clone(&env),
@@ -522,7 +800,7 @@ pub fn build_rig_tools(
     ]
 }
 
-/// 校验工具名称列表，确保包含全部 22 个强类型工具且不含通用 `call_fmp_api`。
+/// 校验工具名称列表，确保包含全部 26 个强类型工具且不含通用 `call_fmp_api`。
 pub fn validate_tool_registry(tools: &[DynamicTool]) -> Result<HashSet<String>, String> {
     let names: HashSet<String> = tools
         .iter()

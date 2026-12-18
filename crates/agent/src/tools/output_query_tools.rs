@@ -13,13 +13,25 @@ const DEFAULT_N: usize = 50;
 const MAX_N: usize = 500;
 const GREP_NOTE_RESERVE: usize = 48;
 
+/// 对已落盘工具输出的检索算子。
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputQueryOp {
+    Head,
+    Tail,
+    Lines,
+    Grep,
+    Wc,
+    JsonPath,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct OutputQueryInput {
     /// Stored-output reference ID (e.g. `"out-1"`, scoped strictly to the current conversation)
     #[serde(rename = "ref")]
     pub ref_id: String,
     /// Query operator: `"head"`, `"tail"`, `"lines"`, `"grep"`, `"wc"`, or `"json_path"`
-    pub op: String,
+    pub op: OutputQueryOp,
     /// Number of lines for `op="head"` or `op="tail"` (default 50, max 500)
     #[serde(default)]
     pub n: Option<usize>,
@@ -55,15 +67,15 @@ pub async fn run_output_query(
         ));
     }
 
-    let op = input.op.trim().to_lowercase();
-    if !matches!(
-        op.as_str(),
-        "head" | "tail" | "lines" | "grep" | "wc" | "json_path"
-    ) {
-        return Err(format!(
-            "Invalid `op` ({op:?}): expected one of head|tail|lines|grep|wc|json_path"
-        ));
+    let op = match input.op {
+        OutputQueryOp::Head => "head",
+        OutputQueryOp::Tail => "tail",
+        OutputQueryOp::Lines => "lines",
+        OutputQueryOp::Grep => "grep",
+        OutputQueryOp::Wc => "wc",
+        OutputQueryOp::JsonPath => "json_path",
     }
+    .to_string();
 
     let (record, content) = env
         .output_store

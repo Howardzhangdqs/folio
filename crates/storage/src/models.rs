@@ -241,6 +241,23 @@ pub struct MarketCacheRecord {
     pub expires_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct WorkspaceFileRecord {
+    pub id: String,
+    pub name: String,
+    pub stored_path: String,
+    pub source_path: Option<String>,
+    pub mime_type: String,
+    pub extension: String,
+    pub size_bytes: i64,
+    pub line_count: i64,
+    pub sha256: String,
+    pub schema_hint: Option<String>,
+    pub summary: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 pub fn now_iso8601() -> String {
     Utc::now().to_rfc3339()
 }

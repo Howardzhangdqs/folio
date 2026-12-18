@@ -40,5 +40,5 @@ When the user asks for statistical analysis, Monte Carlo valuation, watchlist po
    - **NEVER** attempt local file I/O (`open("/etc/...")`, etc.) or hardcoded network endpoints.
    - Guard against division by zero, `NaN` / `inf` (coerce or drop before calling `emit_*`), and empty DataFrames.
 
-4. **Synthesize Findings**:
-   - Summarize quantitative conclusions, key statistical intervals (P10/P50/P90, Sharpe, correlation, p-value), and cite retrieved data sources cleanly.
+4. **Verify & Synthesize Findings**:
+   - Sanity-check sample sizes, date overlap, NaN handling, and extreme outliers; summarize quantitative conclusions, key statistical intervals (P10/P50/P90, Sharpe, correlation, p-value), and cite retrieved data sources cleanly.

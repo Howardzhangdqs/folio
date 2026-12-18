@@ -71,14 +71,14 @@ impl TabKey {
         }
     }
 
-    pub fn format_title(&self, active_symbol: &str, artifact_title: Option<&str>) -> String {
+    pub fn format_title(&self, _active_symbol: &str, artifact_title: Option<&str>) -> String {
         match self {
-            Self::Chart => format!("{active_symbol} · 行情图表"),
-            Self::Financials => format!("{active_symbol} · 财务报表"),
-            Self::Valuation => format!("{active_symbol} · DCF 与估值"),
+            Self::Chart => "行情图表".to_string(),
+            Self::Financials => "财务报表".to_string(),
+            Self::Valuation => "DCF 与估值".to_string(),
             Self::Artifact(_) => {
                 let raw = artifact_title.unwrap_or("研究产物");
-                truncate_title(raw, 18)
+                truncate_title(raw, 16)
             }
             Self::Settings => "工作区设置".to_string(),
         }
@@ -100,7 +100,7 @@ pub enum TabPanelLocalState {
         sub_indicator: SubChartIndicator,
         show_sma10: bool,
         show_boll: bool,
-        show_side_rail: bool,
+        show_side_rail: Option<bool>,
         side_rail_tab: ChartSideRailTab,
         visible_bars: usize,
         pan_offset: usize,
@@ -158,7 +158,7 @@ impl WorkspaceTabPanel {
                 sub_indicator: SubChartIndicator::Volume,
                 show_sma10: false,
                 show_boll: false,
-                show_side_rail: true,
+                show_side_rail: None,
                 side_rail_tab: ChartSideRailTab::Tape,
                 visible_bars: 90,
                 pan_offset: 0,
@@ -294,35 +294,34 @@ impl WorkspaceTabPanel {
             let _ = tx.send(detail);
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(detail) = rx.await {
-                let _ = this.update(cx, |panel, cx| {
-                    if let TabPanelLocalState::Artifact {
-                        data,
-                        is_loading,
-                        selected_evidence_id,
-                        title_hint,
-                        explanations,
-                        ..
-                    } = &mut panel.local
-                    {
-                        *is_loading = false;
-                        if let Some((art, evs, exps)) = detail {
-                            *selected_evidence_id = evs.first().map(|e| e.id.clone());
-                            *title_hint = Some(art.title.clone());
-                            *explanations = exps;
-                            let next_title = panel.key.format_title("", Some(&art.title));
-                            *data = Some((art, evs));
-                            if panel.last_title != next_title {
-                                panel.last_title = next_title;
-                                if let Some(group) = &panel.tab_group {
-                                    let _ = group.update(cx, |_, cx| cx.notify());
-                                }
+            let detail = rx.await.ok().flatten();
+            let _ = this.update(cx, |panel, cx| {
+                if let TabPanelLocalState::Artifact {
+                    data,
+                    is_loading,
+                    selected_evidence_id,
+                    title_hint,
+                    explanations,
+                    ..
+                } = &mut panel.local
+                {
+                    *is_loading = false;
+                    if let Some((art, evs, exps)) = detail {
+                        *selected_evidence_id = evs.first().map(|e| e.id.clone());
+                        *title_hint = Some(art.title.clone());
+                        *explanations = exps;
+                        let next_title = panel.key.format_title("", Some(&art.title));
+                        *data = Some((art, evs));
+                        if panel.last_title != next_title {
+                            panel.last_title = next_title;
+                            if let Some(group) = &panel.tab_group {
+                                let _ = group.update(cx, |_, cx| cx.notify());
                             }
                         }
                     }
-                    cx.notify();
-                });
-            }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -370,28 +369,30 @@ impl WorkspaceTabPanel {
             let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(res) = rx.await {
-                let _ = this.update(cx, |panel, cx| {
-                    if let TabPanelLocalState::Artifact {
-                        explaining_evidence_id,
-                        explanations,
-                        action_notice,
-                        ..
-                    } = &mut panel.local
-                    {
-                        *explaining_evidence_id = None;
-                        match res {
-                            Ok(rec) => {
-                                explanations.insert(rec.evidence_id.clone(), rec);
-                            }
-                            Err(err) => {
-                                *action_notice = Some(format!("证据快速解读失败: {err}"));
-                            }
+            let res = match rx.await {
+                Ok(r) => r,
+                Err(_) => Err("证据解读后台任务意外中断".to_string()),
+            };
+            let _ = this.update(cx, |panel, cx| {
+                if let TabPanelLocalState::Artifact {
+                    explaining_evidence_id,
+                    explanations,
+                    action_notice,
+                    ..
+                } = &mut panel.local
+                {
+                    *explaining_evidence_id = None;
+                    match res {
+                        Ok(rec) => {
+                            explanations.insert(rec.evidence_id.clone(), rec);
+                        }
+                        Err(err) => {
+                            *action_notice = Some(format!("证据快速解读失败: {err}"));
                         }
                     }
-                    cx.notify();
-                });
-            }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -427,33 +428,35 @@ impl WorkspaceTabPanel {
             let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(res) = rx.await {
-                let _ = this.update(cx, |panel, cx| {
-                    if let TabPanelLocalState::Artifact {
-                        batch_explaining,
-                        explanations,
-                        action_notice,
-                        ..
-                    } = &mut panel.local
-                    {
-                        *batch_explaining = false;
-                        match res {
-                            Ok(recs) => {
-                                let count = recs.len();
-                                for r in recs {
-                                    explanations.insert(r.evidence_id.clone(), r);
-                                }
-                                *action_notice =
-                                    Some(format!("已完成全部 {count} 条证据链核验与 AI 解读。"));
+            let res = match rx.await {
+                Ok(r) => r,
+                Err(_) => Err("批量解读后台任务意外中断".to_string()),
+            };
+            let _ = this.update(cx, |panel, cx| {
+                if let TabPanelLocalState::Artifact {
+                    batch_explaining,
+                    explanations,
+                    action_notice,
+                    ..
+                } = &mut panel.local
+                {
+                    *batch_explaining = false;
+                    match res {
+                        Ok(recs) => {
+                            let count = recs.len();
+                            for r in recs {
+                                explanations.insert(r.evidence_id.clone(), r);
                             }
-                            Err(err) => {
-                                *action_notice = Some(format!("批量解读失败: {err}"));
-                            }
+                            *action_notice =
+                                Some(format!("已完成全部 {count} 条证据链核验与解读。"));
+                        }
+                        Err(err) => {
+                            *action_notice = Some(format!("批量解读失败: {err}"));
                         }
                     }
-                    cx.notify();
-                });
-            }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -535,34 +538,36 @@ impl WorkspaceTabPanel {
             let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(res) = rx.await {
-                let _ = this.update(cx, |panel, cx| {
-                    if let TabPanelLocalState::Financials {
-                        quick_explain_loading,
-                        quick_explain_result,
-                        ..
-                    } = &mut panel.local
-                    {
-                        *quick_explain_loading = false;
-                        match res {
-                            Ok(rec) => *quick_explain_result = Some(rec),
-                            Err(err) => {
-                                *quick_explain_result = Some(FastInsightRecord {
-                                    cache_key: String::new(),
-                                    task_kind: "financial_cell".to_string(),
-                                    symbol: Some(cell.symbol),
-                                    summary_text: format!("快速解读失败: {err}"),
-                                    sentiment: Some("caution".to_string()),
-                                    model_id: "error".to_string(),
-                                    created_at: String::new(),
-                                    expires_at: String::new(),
-                                });
-                            }
+            let res = match rx.await {
+                Ok(r) => r,
+                Err(_) => Err("单元格快解后台任务意外中断".to_string()),
+            };
+            let _ = this.update(cx, |panel, cx| {
+                if let TabPanelLocalState::Financials {
+                    quick_explain_loading,
+                    quick_explain_result,
+                    ..
+                } = &mut panel.local
+                {
+                    *quick_explain_loading = false;
+                    match res {
+                        Ok(rec) => *quick_explain_result = Some(rec),
+                        Err(err) => {
+                            *quick_explain_result = Some(FastInsightRecord {
+                                cache_key: String::new(),
+                                task_kind: "financial_cell".to_string(),
+                                symbol: Some(cell.symbol),
+                                summary_text: format!("快速解读失败: {err}"),
+                                sentiment: Some("caution".to_string()),
+                                model_id: "error".to_string(),
+                                created_at: String::new(),
+                                expires_at: String::new(),
+                            });
                         }
                     }
-                    cx.notify();
-                });
-            }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -659,12 +664,14 @@ impl BasePanel for WorkspaceTabPanel {
 }
 
 impl Render for WorkspaceTabPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(ws_entity) = self.workspace.upgrade() else {
             return div().size_full().bg(theme::bg_root()).into_any_element();
         };
         let self_entity = cx.entity().clone();
         let ws = ws_entity.read(cx);
+        let win_w: f32 = window.viewport_size().width.into();
+        let center_w = (win_w - ws.sidebar_occupied_width()).max(0.0);
 
         match &self.local {
             TabPanelLocalState::Chart {
@@ -725,7 +732,7 @@ impl Render for WorkspaceTabPanel {
                         show_sma20: ws.show_sma20,
                         show_sma50: ws.show_sma50,
                         show_boll: *show_boll,
-                        show_side_rail: *show_side_rail,
+                        show_side_rail: show_side_rail.unwrap_or(center_w >= 820.0),
                         side_rail_tab: *side_rail_tab,
                         visible_bars: *visible_bars,
                         pan_offset: *pan_offset,
@@ -814,7 +821,8 @@ impl Render for WorkspaceTabPanel {
                                 if let TabPanelLocalState::Chart { show_side_rail, .. } =
                                     &mut panel.local
                                 {
-                                    *show_side_rail = !*show_side_rail;
+                                    let current = show_side_rail.unwrap_or(center_w >= 820.0);
+                                    *show_side_rail = Some(!current);
                                     cx.notify();
                                 }
                             });
@@ -1408,20 +1416,17 @@ mod tests {
         assert!(!TabKey::Artifact("a1".to_string()).is_symbol_bound());
         assert!(!TabKey::Settings.is_symbol_bound());
 
-        assert_eq!(TabKey::Chart.format_title("NVDA", None), "NVDA · 行情图表");
-        assert_eq!(
-            TabKey::Financials.format_title("0700.HK", None),
-            "0700.HK · 财务报表"
-        );
+        assert_eq!(TabKey::Chart.format_title("NVDA", None), "行情图表");
+        assert_eq!(TabKey::Financials.format_title("0700.HK", None), "财务报表");
         assert_eq!(
             TabKey::Valuation.format_title("600519.SS", None),
-            "600519.SS · DCF 与估值"
+            "DCF 与估值"
         );
         assert_eq!(TabKey::Settings.format_title("NVDA", None), "工作区设置");
 
         let long_title = "英伟达 2026 财年第四季度业绩拆解与竞争壁垒备忘录";
         let formatted = TabKey::Artifact("a1".to_string()).format_title("NVDA", Some(long_title));
         assert!(formatted.ends_with("..."));
-        assert_eq!(formatted.chars().count(), 21);
+        assert_eq!(formatted.chars().count(), 19);
     }
 }

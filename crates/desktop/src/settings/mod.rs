@@ -244,24 +244,9 @@ pub fn render_settings_view(
             .bg(theme::bg_surface())
             .border_1()
             .border_color(theme::border_subtle())
-            .flex()
-            .flex_col()
-            .gap_1()
             .text_xs()
-            .child(
-                div()
-                    .text_color(theme::text_primary())
-                    .child(if props.is_mock_data {
-                        "行情: 离线演示数据"
-                    } else {
-                        "行情: FMP 实时接入"
-                    }),
-            )
-            .child(
-                div()
-                    .text_color(theme::text_muted())
-                    .child(format!("凭据: {key_backend_label}")),
-            ),
+            .text_color(theme::text_muted())
+            .child(format!("凭据: {key_backend_label}")),
     );
 
     let mut content = div()
@@ -316,16 +301,12 @@ pub fn render_settings_view(
             content = content
                 .child(section_header(
                     "通用工作区与本地存储",
-                    "本地存储位置、外观主题与工作区运行状态",
+                    "本地存储位置与外观主题配置",
                 ))
                 .child(theme_card)
                 .child(info_card_mono(
                     "本地 SQLite WAL 数据库路径",
                     props.db_path.to_string(),
-                ))
-                .child(info_card(
-                    "完全解耦的 BYOK 架构",
-                    "行情数据源 (FMP) 与 AI 模型提供方完全独立。即便暂未配置 LLM Key，您仍可正常浏览 K 线图表、自选股与财报数据。".to_string(),
                 ));
         }
         SettingsCategory::AiProviders => {
@@ -414,13 +395,22 @@ pub fn render_settings_view(
                     .child(field_label("本地行情缓存 (内存 + SQLite 二级持久化)"))
                     .child(
                         div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
                             .text_xs()
                             .text_color(theme::text_secondary())
-                            .child(format!(
-                                "当前有效缓存: {} 条 · 占用空间: {} | 分级策略: 实时报价 60s · K 线按日期增量同步 (30s 实时融合) · 财报 24h · 档案 7d",
-                                props.market_cache_stats.entry_count,
-                                cache_size_label
-                            )),
+                            .child(
+                                div()
+                                    .font_family(theme::mono_font())
+                                    .text_color(theme::text_primary())
+                                    .child(format!(
+                                        "{} 条 · {}",
+                                        props.market_cache_stats.entry_count, cache_size_label
+                                    )),
+                            )
+                            .child("· 实时报价 60s · K 线按日增量同步 · 财报 24h · 档案 7d"),
                     )
                     .child(
                         div().flex().items_center().gap_2().child(
@@ -433,14 +423,34 @@ pub fn render_settings_view(
                     ),
             );
 
-            content = content.child(info_card(
-                "已探测接口能力列表",
+            content = content.child(info_card_mono(
+                "已探测接口能力",
                 format!(
-                    "可用接口 ({}): {:?}\n受限接口 ({}): {:?}",
+                    "可用 ({}): {}\n受限 ({}): {}",
                     props.fmp_caps.available_endpoints.len(),
-                    props.fmp_caps.available_endpoints,
+                    if props.fmp_caps.available_endpoints.is_empty() {
+                        "-".to_string()
+                    } else {
+                        props
+                            .fmp_caps
+                            .available_endpoints
+                            .iter()
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    },
                     props.fmp_caps.unavailable_endpoints.len(),
-                    props.fmp_caps.unavailable_endpoints,
+                    if props.fmp_caps.unavailable_endpoints.is_empty() {
+                        "-".to_string()
+                    } else {
+                        props
+                            .fmp_caps
+                            .unavailable_endpoints
+                            .iter()
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    },
                 ),
             ));
         }
@@ -541,26 +551,42 @@ pub fn render_settings_view(
                         .flex_wrap()
                         .gap_2()
                         .child(
-                            Button::new("btn-sandbox-install")
-                                .compact()
-                                .primary()
-                                .label(install_label)
-                                .disabled(props.sandbox_busy)
-                                .on_click(move |_, _, cx| on_install(cx)),
+                            div()
+                                .when(props.sandbox_busy, |d| d.cursor_not_allowed())
+                                .child(
+                                    Button::new("btn-sandbox-install")
+                                        .compact()
+                                        .primary()
+                                        .label(install_label)
+                                        .disabled(props.sandbox_busy)
+                                        .on_click(move |_, _, cx| on_install(cx)),
+                                ),
                         )
                         .child(
-                            Button::new("btn-sandbox-verify")
-                                .compact()
-                                .label("完整性校验 (SHA-256)")
-                                .disabled(!status.installed || props.sandbox_busy)
-                                .on_click(move |_, _, cx| on_verify(cx)),
+                            div()
+                                .when(!status.installed || props.sandbox_busy, |d| {
+                                    d.cursor_not_allowed()
+                                })
+                                .child(
+                                    Button::new("btn-sandbox-verify")
+                                        .compact()
+                                        .label("完整性校验 (SHA-256)")
+                                        .disabled(!status.installed || props.sandbox_busy)
+                                        .on_click(move |_, _, cx| on_verify(cx)),
+                                ),
                         )
                         .child(
-                            Button::new("btn-sandbox-clear-cache")
-                                .compact()
-                                .label("清理 .cwasm 缓存")
-                                .disabled(!status.cwasm_cached || props.sandbox_busy)
-                                .on_click(move |_, _, cx| on_clear(cx)),
+                            div()
+                                .when(!status.cwasm_cached || props.sandbox_busy, |d| {
+                                    d.cursor_not_allowed()
+                                })
+                                .child(
+                                    Button::new("btn-sandbox-clear-cache")
+                                        .compact()
+                                        .label("清理 .cwasm 缓存")
+                                        .disabled(!status.cwasm_cached || props.sandbox_busy)
+                                        .on_click(move |_, _, cx| on_clear(cx)),
+                                ),
                         ),
                 );
 
@@ -722,7 +748,7 @@ pub fn render_settings_view(
             content = content
                 .child(section_header(
                     "Python 科学计算沙箱 (Wasmtime 51 · wasi-python)",
-                    "内置独立隔离 WebAssembly Python 环境，预装 numpy / scipy / pandas / statsmodels / sklearn，严禁探测系统 Python、挂载宿主目录或访问网络。",
+                    "隔离 WebAssembly Python 运行时（预装 numpy / scipy / pandas / statsmodels / sklearn，无宿主磁盘与网络访问权限）。",
                 ))
                 .child(runtime_card)
                 .child(policy_card);
@@ -730,11 +756,6 @@ pub fn render_settings_view(
             if let Some(msg) = props.sandbox_status_msg {
                 content = content.child(info_card("沙箱操作反馈", msg.to_string()));
             }
-
-            content = content.child(info_card(
-                "5 层纵深安全防线",
-                "1) 仅只读挂载 lib/python315.zip 至 /usr/local/lib；\n2) WASI zero-network 与 zero-env 阻断一切外网与环境变量泄露；\n3) ImportBlocker 锁死 socket / urllib / subprocess / ctypes / pip / matplotlib；\n4) 50ms Epoch 心跳熔断无限循环；\n5) StoreLimits 硬限线性内存，所有股票行情与自选股仅经宿主机内存 RPC 受控注入并自动生成 EvidenceRef。".to_string(),
-            ));
         }
         SettingsCategory::Agent => {
             content = content.child(render_agent_settings_section(&props, agent_cbs));
@@ -789,13 +810,9 @@ pub fn render_settings_view(
             content = content
                 .child(section_header(
                     "隐私保护与密钥脱敏机制",
-                    "严禁将明文 API Key 写入 SQLite、日志、Agent 对话记录或导出的研究报告。",
+                    "API Key 仅加密保存于系统凭据库或会话内存，不写入 SQLite、日志或研究报告。",
                 ))
-                .child(card)
-                .child(info_card(
-                    "FMP 合规使用提示",
-                    "自动化测试严格使用离线 Mock 数据源。若用于公开发行或商业分发，请确认 FMP 商业授权对 BYOK 展示与 LLM 上下文的许可范围。".to_string(),
-                ));
+                .child(card);
         }
     }
 
@@ -1012,17 +1029,29 @@ fn render_ai_providers_section(
     let mut content = div().flex().flex_col().gap_3();
     content = content.child(section_header(
         "AI 模型配置与双角色路由 (BYOK)",
-        "自由添加多组 API 端点与模型列表，支持为「主力投研」与「轻量高速（如 Qwen 等低延迟模型）」分别指定供应方与模型。所有 API Key 仅保存于系统凭据库。",
+        "分别指定「主力投研」与「轻量高速」模型角色；所有 API Key 仅保存于系统凭据库。",
     ));
 
-    // 1. 双角色路由摘要卡
+    // 1. 紧凑双角色路由摘要条
     let primary_label = props
         .active_primary_llm
-        .map(|c| format!("{} · {}", c.display_name, c.model))
-        .unwrap_or_else(|| "Mock Research Demo · folio-mock-analyst-v1".to_string());
+        .map(|c| {
+            let short = c
+                .display_name
+                .trim_end_matches(" (No Key)")
+                .replace("Mock Research Demo", "Mock Demo");
+            format!("{short} · {}", c.model)
+        })
+        .unwrap_or_else(|| "Mock Demo · folio-mock-analyst-v1".to_string());
     let fast_label = props
         .active_fast_llm
-        .map(|c| format!("{} · {}", c.display_name, c.model))
+        .map(|c| {
+            let short = c
+                .display_name
+                .trim_end_matches(" (No Key)")
+                .replace("Mock Research Demo", "Mock Demo");
+            format!("{short} · {}", c.model)
+        })
         .unwrap_or_else(|| primary_label.clone());
 
     content = content.child(
@@ -1032,21 +1061,30 @@ fn render_ai_providers_section(
             .gap_3()
             .child(role_summary_card(
                 IconName::Cpu,
-                "主力投研模型 (Primary)",
+                "主力模型 (Primary)",
                 &primary_label,
-                "负责多轮 Tool Calling、财报深挖、DCF 建模与完整研报撰写",
+                "多轮推理与工具调用",
             ))
             .child(role_summary_card(
                 IconName::Activity,
-                "轻量高速模型 (Fast / Qwen 等)",
+                "轻量高速 (Fast)",
                 &fast_label,
-                "负责证据链解读、财报单元格快解、自选股巡检与会话自动命名",
+                "证据解读与自选股快扫",
             )),
     );
 
-    // 2. 已配置的 API 供应方卡片列表 + 新建按钮
+    // 2. 左栏：已配置供应方列表
     let on_new_profile = cbs.on_new_profile;
-    let mut profiles_grid = div().flex().flex_wrap().gap_2();
+    let mut profiles_list = div()
+        .rounded_lg()
+        .bg(theme::bg_surface())
+        .border_1()
+        .border_color(theme::border_subtle())
+        .overflow_hidden()
+        .flex()
+        .flex_col();
+
+    let prof_count = props.llm_profiles.len();
     for (idx, prof) in props.llm_profiles.iter().enumerate() {
         let is_editing = props.editing_profile_id == Some(prof.id.as_str());
         let sel_cb = cbs.on_select_profile.clone();
@@ -1060,7 +1098,7 @@ fn render_ai_providers_section(
             "免密钥".to_string()
         };
 
-        let mut badges = div().flex().items_center().gap_1();
+        let mut badges = div().flex_shrink_0().flex().items_center().gap_1();
         if prof.is_primary {
             badges = badges.child(role_badge("主力", true));
         }
@@ -1068,12 +1106,12 @@ fn render_ai_providers_section(
             badges = badges.child(role_badge("高速", false));
         }
 
-        profiles_grid = profiles_grid.child(
+        profiles_list = profiles_list.child(
             div()
                 .id(("llm-profile-card", idx))
-                .w(px(236.0))
-                .p_2p5()
-                .rounded_md()
+                .w_full()
+                .px_3()
+                .py_2p5()
                 .cursor_pointer()
                 .bg(if is_editing {
                     theme::accent_bg()
@@ -1084,9 +1122,18 @@ fn render_ai_providers_section(
                 .border_color(if is_editing {
                     theme::border_focus()
                 } else {
-                    theme::border_subtle()
+                    theme::bg_surface()
                 })
-                .hover(|s| s.bg(theme::bg_hover()).border_color(theme::border_strong()))
+                .when(!is_editing && idx + 1 < prof_count, |el| {
+                    el.border_b_1().border_color(theme::border_subtle())
+                })
+                .hover(|s| {
+                    s.bg(if is_editing {
+                        theme::accent_bg()
+                    } else {
+                        theme::bg_hover()
+                    })
+                })
                 .active(|s| s.bg(theme::bg_active_tab()))
                 .on_click(move |_, window, cx| sel_cb(prof_id.clone(), window, cx))
                 .flex()
@@ -1120,48 +1167,51 @@ fn render_ai_providers_section(
                 )
                 .child(
                     div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
                         .text_xs()
                         .text_color(theme::text_muted())
-                        .truncate()
-                        .child(format!(
-                            "{} · {} · {} 个模型",
-                            prof.kind.protocol_label(),
-                            key_desc,
-                            prof.models.len()
-                        )),
+                        .child(
+                            div()
+                                .truncate()
+                                .child(format!("{} · {key_desc}", prof.kind.protocol_label())),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(theme::mono_font())
+                                .child(format!("{} 模型", prof.models.len())),
+                        ),
                 ),
         );
     }
 
-    content = content.child(
-        div()
-            .p_3p5()
-            .rounded_lg()
-            .bg(theme::bg_surface())
-            .border_1()
-            .border_color(theme::border_subtle())
-            .flex()
-            .flex_col()
-            .gap_2p5()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(field_label("已保存的 API 供应方与端点配置"))
-                    .child(
-                        Button::new("btn-new-llm-profile")
-                            .compact()
-                            .secondary()
-                            .label("+ 新建 API 配置")
-                            .on_click(move |_, window, cx| on_new_profile(window, cx)),
-                    ),
-            )
-            .child(profiles_grid),
-    );
+    let left_master = div()
+        .w(px(268.0))
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(field_label("已保存供应方"))
+                .child(
+                    Button::new("btn-new-llm-profile")
+                        .compact()
+                        .secondary()
+                        .label("+ 新建")
+                        .on_click(move |_, window, cx| on_new_profile(window, cx)),
+                ),
+        )
+        .child(profiles_list);
 
-    // 3. 协议选择与编辑表单
+    // 3. 右栏：协议选择、紧凑表单与模型挂载
     let mut proto_row = div().flex().flex_wrap().gap_1p5();
     for (idx, kind) in LlmProviderKind::ALL_PROTOCOLS.into_iter().enumerate() {
         let is_sel = kind == props.selected_llm_kind;
@@ -1225,15 +1275,25 @@ fn render_ai_providers_section(
         .active_fast_llm
         .map(|c| (c.id.as_str(), c.model.as_str()));
 
-    let mut mounted_models_list = div().flex().flex_col().gap_1();
+    let mut mounted_models_list = div()
+        .rounded_md()
+        .bg(theme::bg_root())
+        .border_1()
+        .border_color(theme::border_subtle())
+        .overflow_hidden()
+        .flex()
+        .flex_col();
     if props.editing_profile_models.is_empty() {
         mounted_models_list = mounted_models_list.child(
             div()
+                .px_2p5()
+                .py_2()
                 .text_xs()
                 .text_color(theme::text_muted())
-                .child("尚未挂载额外模型，可通过下方输入或「拉取模型列表」添加。"),
+                .child("尚未挂载模型，可手动添加或点击「拉取模型」。"),
         );
     } else {
+        let model_total = props.editing_profile_models.len();
         for (m_idx, model_id) in props.editing_profile_models.iter().enumerate() {
             let is_primary_model = props.editing_profile_id.is_some()
                 && active_primary_pair
@@ -1261,13 +1321,13 @@ fn render_ai_providers_section(
                 .id(("mounted-model-row", m_idx))
                 .px_2p5()
                 .py_1p5()
-                .rounded_md()
-                .bg(theme::bg_root())
-                .border_1()
-                .border_color(if is_primary_model || is_fast_model {
-                    theme::border_focus()
+                .bg(if is_primary_model || is_fast_model {
+                    theme::accent_bg()
                 } else {
-                    theme::border_subtle()
+                    theme::bg_root()
+                })
+                .when(m_idx + 1 < model_total, |el| {
+                    el.border_b_1().border_color(theme::border_subtle())
                 })
                 .flex()
                 .items_center()
@@ -1294,7 +1354,7 @@ fn render_ai_providers_section(
                         .when(is_fast_model, |el| el.child(role_badge("当前高速", false))),
                 );
 
-            let mut actions = div().flex().items_center().gap_1p5();
+            let mut actions = div().flex_shrink_0().flex().items_center().gap_1();
             if is_editing_existing {
                 actions = actions
                     .child(
@@ -1308,6 +1368,7 @@ fn render_ai_providers_section(
                             .border_1()
                             .border_color(theme::border_subtle())
                             .hover(|s| s.bg(theme::button_surface_hover()))
+                            .active(|s| s.bg(theme::bg_active_tab()))
                             .text_xs()
                             .text_color(theme::text_primary())
                             .on_click(move |_, _, cx| {
@@ -1331,6 +1392,7 @@ fn render_ai_providers_section(
                             .border_1()
                             .border_color(theme::border_subtle())
                             .hover(|s| s.bg(theme::button_surface_hover()))
+                            .active(|s| s.bg(theme::bg_active_tab()))
                             .text_xs()
                             .text_color(theme::accent_text())
                             .on_click(move |_, _, cx| {
@@ -1353,6 +1415,7 @@ fn render_ai_providers_section(
                         .rounded_sm()
                         .cursor_pointer()
                         .hover(|s| s.bg(theme::bg_hover()))
+                        .active(|s| s.bg(theme::bg_active_tab()))
                         .text_xs()
                         .text_color(theme::text_muted())
                         .on_click(move |_, _, cx| cb_remove(m_remove.clone(), cx))
@@ -1378,6 +1441,9 @@ fn render_ai_providers_section(
                 .flex()
                 .items_center()
                 .justify_between()
+                .pb_1p5()
+                .border_b_1()
+                .border_color(theme::border_subtle())
                 .child(
                     div()
                         .text_sm()
@@ -1392,23 +1458,63 @@ fn render_ai_providers_section(
                         .child(props.selected_llm_kind.protocol_label()),
                 ),
         )
-        .child(field_label("接入协议类型"))
+        .child(field_label("接入协议"))
         .child(proto_row)
-        .child(field_label(
-            "配置名称（例如: DeepSeek 官方 / 中转网关 / 本地 Ollama）",
-        ))
-        .child(Input::new(props.llm_name_input))
-        .child(field_label("API Base URL（留空使用协议默认端点）"))
-        .child(Input::new(props.llm_base_url_input))
-        .child(field_label(
-            "API Key（保存至系统凭据库；编辑已有配置时留空表示沿用已存密钥）",
-        ))
-        .child(Input::new(props.llm_key_input).mask_toggle())
-        .child(field_label("默认模型 ID（用于主力对话或测试连接）"))
-        .child(Input::new(props.llm_model_input))
         .child(
             div()
-                .pt_1()
+                .flex()
+                .flex_wrap()
+                .gap_2p5()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(180.0))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(field_label("配置名称"))
+                        .child(Input::new(props.llm_name_input)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(180.0))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(field_label("默认模型 ID"))
+                        .child(Input::new(props.llm_model_input)),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2p5()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(180.0))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(field_label("Base URL（留空用默认）"))
+                        .child(Input::new(props.llm_base_url_input)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(180.0))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(field_label("API Key（留空沿用已存密钥）"))
+                        .child(Input::new(props.llm_key_input).mask_toggle()),
+                ),
+        )
+        .child(
+            div()
+                .pt_2()
                 .border_t_1()
                 .border_color(theme::border_subtle())
                 .flex()
@@ -1421,25 +1527,23 @@ fn render_ai_providers_section(
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .child(field_label("该 API 下的可用模型列表"))
+                        .child(field_label("已挂载模型与角色指定"))
                         .child(
-                            Button::new("btn-fetch-remote-models")
-                                .compact()
-                                .secondary()
-                                .disabled(props.llm_fetching_models)
-                                .label(if props.llm_fetching_models {
-                                    "正在拉取模型..."
-                                } else {
-                                    "拉取可用模型 (/models)"
-                                })
-                                .on_click(move |_, _, cx| on_fetch_models(cx)),
+                            div()
+                                .when(props.llm_fetching_models, |d| d.cursor_not_allowed())
+                                .child(
+                                    Button::new("btn-fetch-remote-models")
+                                        .compact()
+                                        .secondary()
+                                        .disabled(props.llm_fetching_models)
+                                        .label(if props.llm_fetching_models {
+                                            "拉取中..."
+                                        } else {
+                                            "拉取远端模型 (/models)"
+                                        })
+                                        .on_click(move |_, _, cx| on_fetch_models(cx)),
+                                ),
                         ),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::text_muted())
-                        .child("可同时挂接 deepseek-chat / qwen 等模型，按角色分别指定主力与高速"),
                 )
                 .when(props.llm_fetching_models, |el| {
                     el.child(
@@ -1478,6 +1582,7 @@ fn render_ai_providers_section(
                                     theme::border_subtle()
                                 })
                                 .hover(|s| s.bg(theme::bg_hover()))
+                                .active(|s| s.bg(theme::bg_active_tab()))
                                 .text_xs()
                                 .font_family(theme::mono_font())
                                 .text_color(if already {
@@ -1507,11 +1612,12 @@ fn render_ai_providers_section(
                                 div()
                                     .text_xs()
                                     .text_color(theme::text_muted())
-                                    .child("点击下列远端模型即可添加到本配置:"),
+                                    .child("点击远端模型添加到本配置:"),
                             )
                             .child(chips),
                     )
                 })
+                .child(mounted_models_list)
                 .child(
                     div()
                         .flex()
@@ -1526,11 +1632,10 @@ fn render_ai_providers_section(
                             Button::new("btn-add-custom-model")
                                 .compact()
                                 .secondary()
-                                .label("+ 添加模型 ID")
+                                .label("+ 添加模型")
                                 .on_click(move |_, window, cx| on_add_custom_model(window, cx)),
                         ),
-                )
-                .child(mounted_models_list),
+                ),
         )
         .child(
             div()
@@ -1539,50 +1644,62 @@ fn render_ai_providers_section(
                 .items_center()
                 .gap_2()
                 .pt_2()
+                .border_t_1()
+                .border_color(theme::border_subtle())
                 .child(
-                    Button::new("btn-test-llm")
-                        .compact()
-                        .secondary()
-                        .disabled(props.llm_testing)
-                        .label(if props.llm_testing {
-                            "检测中..."
-                        } else {
-                            "测试连接（3 项校验）"
-                        })
-                        .on_click(move |_, _, cx| on_test_connection(cx)),
+                    div()
+                        .when(props.llm_testing, |d| d.cursor_not_allowed())
+                        .child(
+                            Button::new("btn-test-llm")
+                                .compact()
+                                .secondary()
+                                .disabled(props.llm_testing)
+                                .label(if props.llm_testing {
+                                    "检测中..."
+                                } else {
+                                    "测试连接 (3 项)"
+                                })
+                                .on_click(move |_, _, cx| on_test_connection(cx)),
+                        ),
                 )
                 .child(
                     Button::new("btn-save-llm-only")
                         .compact()
                         .secondary()
-                        .label("仅保存配置")
+                        .label("仅保存")
                         .on_click(move |_, window, cx| on_save_only(false, false, window, cx)),
                 )
                 .child(
                     Button::new("btn-save-llm-primary")
                         .compact()
                         .primary()
-                        .label("保存并设为主力模型")
+                        .label("保存并设为主力")
                         .on_click(move |_, window, cx| on_save_primary(true, false, window, cx)),
                 )
                 .when(is_editing_existing && !is_mock_profile, |el| {
                     el.child(
                         Button::new("btn-delete-llm-profile")
                             .compact()
-                            .label("删除该配置")
+                            .label("删除配置")
                             .on_click(move |_, window, cx| on_delete_profile(window, cx)),
                     )
                 }),
         );
 
-    content = content.child(form_card);
+    let mut right_detail = div()
+        .flex_1()
+        .min_w(px(360.0))
+        .flex()
+        .flex_col()
+        .gap_2p5()
+        .child(form_card);
 
     if let Some(msg) = props.llm_status_msg {
-        content = content.child(info_card("模型配置状态", msg.to_string()));
+        right_detail = right_detail.child(info_card("模型配置状态", msg.to_string()));
     }
 
     if let Some(rep) = props.llm_test_report {
-        content = content.child(
+        right_detail = right_detail.child(
             div()
                 .p_3()
                 .rounded_lg()
@@ -1619,6 +1736,16 @@ fn render_ai_providers_section(
                 )),
         );
     }
+
+    content = content.child(
+        div()
+            .flex()
+            .flex_wrap()
+            .items_start()
+            .gap_3()
+            .child(left_master)
+            .child(right_detail),
+    );
 
     content
 }
@@ -1806,6 +1933,7 @@ fn render_agent_settings_section(
                     theme::border_subtle()
                 })
                 .hover(|s| s.bg(theme::bg_hover()))
+                .active(|s| s.bg(theme::bg_active_tab()))
                 .flex()
                 .items_center()
                 .justify_between()
@@ -1833,54 +1961,79 @@ fn render_agent_settings_section(
                 ),
         );
 
-    let mut skills_card = div()
-        .p_4()
+    let mut skills_rows = div()
         .rounded_lg()
         .bg(theme::bg_surface())
         .border_1()
         .border_color(theme::border_subtle())
+        .overflow_hidden()
         .flex()
         .flex_col()
-        .gap_2()
-        .child(field_label(&format!(
-            "已加载的内置投研方法论 (Skills · 共 {} 套)",
-            props.skills.len()
-        )));
-
-    for sk in props.skills {
-        skills_card = skills_card.child(
+        .child(
             div()
-                .p_2()
-                .rounded_md()
-                .bg(theme::bg_root())
-                .border_1()
-                .border_color(theme::border_subtle())
+                .px_3()
+                .py_2()
+                .bg(theme::bg_elevated())
+                .border_b_1()
+                .border_color(theme::border_strong())
                 .flex()
-                .flex_col()
-                .gap_0p5()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::text_secondary())
+                .child("内置投研方法论 (Skills)")
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .text_xs()
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme::text_primary())
-                                .child(sk.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .font_family(theme::mono_font())
-                                .text_color(theme::text_muted())
-                                .child(sk.id.clone()),
-                        ),
+                        .font_family(theme::mono_font())
+                        .text_color(theme::text_muted())
+                        .child(format!("{} 套", props.skills.len())),
+                ),
+        );
+
+    let skill_total = props.skills.len();
+    for (sk_idx, sk) in props.skills.iter().enumerate() {
+        skills_rows = skills_rows.child(
+            div()
+                .px_3()
+                .py_2()
+                .bg(if sk_idx % 2 == 0 {
+                    theme::bg_surface()
+                } else {
+                    theme::bg_root()
+                })
+                .when(sk_idx + 1 < skill_total, |el| {
+                    el.border_b_1().border_color(theme::border_subtle())
+                })
+                .flex()
+                .items_center()
+                .gap_3()
+                .text_xs()
+                .child(
+                    div()
+                        .w(px(140.0))
+                        .flex_shrink_0()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::text_primary())
+                        .truncate()
+                        .child(sk.name.clone()),
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .w(px(156.0))
+                        .flex_shrink_0()
+                        .font_family(theme::mono_font())
+                        .text_color(theme::text_muted())
+                        .truncate()
+                        .child(sk.id.clone()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
                         .text_color(theme::text_secondary())
+                        .truncate()
                         .child(sk.description.clone()),
                 ),
         );
@@ -1889,14 +2042,10 @@ fn render_agent_settings_section(
     content = content
         .child(section_header(
             "智能体运行策略与预算边界",
-            "基于 Rig 0.47.2 运行时，内置 24 个强类型投研工具。下方预算参数支持热更新并持久化至本地配置。",
+            "BudgetPolicy 与写操作审批策略支持热更新并持久化。",
         ))
         .child(budget_card)
-        .child(skills_card)
-        .child(info_card(
-            "长输出自动落盘与按需查询",
-            "超过 12 KiB 的工具返回（如 180 日 K 线、多期财报）自动落盘为会话内 `out-N` 文件引用，仅向模型注入头尾 1 KiB 预览，并通过 `output_query`（head/tail/lines/grep/wc/json_path）按需检索。".to_string(),
-        ));
+        .child(skills_rows);
 
     content
 }

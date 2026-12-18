@@ -61,6 +61,30 @@ pub fn calculate_dcf(input: &DcfInput) -> Result<DcfResult, String> {
     if input.diluted_shares <= 0 {
         return Err("diluted_shares must be positive".to_string());
     }
+    if !input.wacc.is_finite()
+        || !input.growth_rate_yr1_to_5.is_finite()
+        || !input.terminal_growth_rate.is_finite()
+    {
+        return Err("DCF rate inputs must be finite numbers".to_string());
+    }
+    if input.wacc <= 0.0 || input.wacc > 0.50 {
+        return Err(format!(
+            "wacc must be a decimal rate in (0, 0.50] (e.g. 0.095 for 9.5%), got {}",
+            input.wacc
+        ));
+    }
+    if input.growth_rate_yr1_to_5 < -0.95 || input.growth_rate_yr1_to_5 > 2.0 {
+        return Err(format!(
+            "growth_rate_yr1_to_5 must be a decimal rate in [-0.95, 2.0] (e.g. 0.14 for 14%), got {}",
+            input.growth_rate_yr1_to_5
+        ));
+    }
+    if input.terminal_growth_rate < -0.05 || input.terminal_growth_rate > 0.15 {
+        return Err(format!(
+            "terminal_growth_rate must be a decimal rate in [-0.05, 0.15] (e.g. 0.03 for 3%), got {}",
+            input.terminal_growth_rate
+        ));
+    }
     if input.wacc <= input.terminal_growth_rate {
         return Err(format!(
             "WACC ({:.2}%) must exceed terminal growth rate ({:.2}%)",
@@ -465,4 +489,44 @@ fn dec_from_f64(value: f64, scale: u32) -> Decimal {
     Decimal::from_f64_retain(value)
         .unwrap_or(Decimal::ZERO)
         .round_dp(scale)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calculate_dcf_rejects_percentage_mistakes_and_invalid_bounds() {
+        let base = DcfInput {
+            symbol: "NVDA".to_string(),
+            base_fcf: Decimal::from(10_000_000_000i64),
+            growth_rate_yr1_to_5: 0.15,
+            wacc: 9.5, // 误传百分比 9.5 而非 0.095
+            terminal_growth_rate: 0.03,
+            projection_years: 5,
+            total_cash: Decimal::ZERO,
+            total_debt: Decimal::ZERO,
+            diluted_shares: 1_000_000_000,
+            current_price: Some(Decimal::from(100)),
+            currency: "USD".to_string(),
+        };
+        let err_wacc = calculate_dcf(&base).unwrap_err();
+        assert!(err_wacc.contains("decimal rate"), "got: {err_wacc}");
+
+        let bad_growth = DcfInput {
+            wacc: 0.095,
+            growth_rate_yr1_to_5: 15.0,
+            ..base.clone()
+        };
+        let err_g = calculate_dcf(&bad_growth).unwrap_err();
+        assert!(err_g.contains("decimal rate"), "got: {err_g}");
+
+        let bad_tg = DcfInput {
+            wacc: 0.095,
+            terminal_growth_rate: 3.0,
+            ..base
+        };
+        let err_tg = calculate_dcf(&bad_tg).unwrap_err();
+        assert!(err_tg.contains("decimal rate"), "got: {err_tg}");
+    }
 }

@@ -20,6 +20,7 @@ use gpui_kit::{
 };
 
 pub const SCROLLBAR_GUTTER_PX: f32 = 16.0;
+pub const EMPTY_VALUE: &str = "-";
 
 #[derive(Debug, Clone, Copy)]
 pub struct AccentPalette {
@@ -101,8 +102,8 @@ pub const LIGHT_BASE: BasePalette = BasePalette {
     button_surface: 0xE8E8E4,
     button_surface_hover: 0xDCDCD6,
     button_surface_active: 0xD0D0C8,
-    green_text: 0x0E6B40,
-    red_text: 0xB81D33,
+    green_text: 0x0B5D37,
+    red_text: 0xA30F33,
     green_fill: 0x0E6B40,
     green_on_fill: 0xFFFFFF,
     red_fill: 0xBE123C,
@@ -1307,7 +1308,7 @@ struct ParsedMarkdownTable {
     total_min_w: f32,
 }
 
-fn looks_like_numeric_cell(text: &str) -> bool {
+pub(crate) fn looks_like_numeric_cell(text: &str) -> bool {
     let t = text.trim();
     if t.is_empty() || t == "-" || t == "--" || t == "N/A" {
         return true;
@@ -1835,10 +1836,37 @@ mod tests {
             );
         }
 
+        for (btn_name, btn_bg) in [
+            ("button_surface", base.button_surface),
+            ("button_surface_hover", base.button_surface_hover),
+        ] {
+            for (fg_name, fg) in text_roles {
+                let ratio = contrast_ratio(fg, btn_bg);
+                assert!(
+                    ratio >= 4.5,
+                    "[{name}] {fg_name} (#{fg:06X}) on {btn_name} (#{btn_bg:06X}) ratio {ratio:.2} < 4.5"
+                );
+            }
+        }
+        for (fg_name, fg) in [
+            ("text_primary", base.text_primary),
+            ("text_secondary", base.text_secondary),
+            ("accent_text", accent.text),
+            ("green_text", base.green_text),
+            ("red_text", base.red_text),
+        ] {
+            let ratio = contrast_ratio(fg, base.button_surface_active);
+            assert!(
+                ratio >= 4.5,
+                "[{name}] {fg_name} (#{fg:06X}) on button_surface_active ratio {ratio:.2} < 4.5"
+            );
+        }
+
         for (ma_name, ma_hex) in [
             ("ma_sma5", base.ma_sma5),
             ("ma_sma10", base.ma_sma10),
             ("ma_sma20", base.ma_sma20),
+            ("ma_sma50", base.text_muted),
         ] {
             let ratio = contrast_ratio(ma_hex, base.bg_root);
             assert!(

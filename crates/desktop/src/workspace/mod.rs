@@ -6,14 +6,16 @@ pub mod panels;
 pub mod valuation_view;
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::{
-    AppContext, Context, Decorations, Entity, Focusable as _, FontWeight, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Render,
-    ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Window,
+    AppContext, Context, Decorations, Entity, ExternalPaths, Focusable as _, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    ParentElement, PathPromptOptions, Render, ScrollHandle, StatefulInteractiveElement, Styled,
+    Subscription, Window,
     assets::IconName,
     component::dock::{DockArea, DockLayout, DockPlacement, PanelId},
     component::input::{InputEvent, InputState},
@@ -64,11 +66,14 @@ use folio_finance::{
     default_dcf_input_from_fundamentals, localized_display_name, synthesize_intraday_from_daily,
 };
 use folio_sandbox::{KernelStateSnapshot, RuntimeStatus, SandboxConfig};
-use folio_storage::{ArtifactRecord, MarketCacheStats, SessionRecord, WatchlistItemRecord};
+use folio_storage::{
+    ArtifactRecord, MarketCacheStats, SessionRecord, WatchlistItemRecord, WorkspaceFileRecord,
+};
 
 use crate::agent_panel::{
     AgentPanelActions, AgentPanelViewProps, AssistantTurnState, ChatAutoScroll, ChatEntry,
-    TimelineSegment, ToolCardItem, render_agent_panel, replay_session_events_to_entries,
+    TimelineSegment, ToolCardItem, format_compact_bytes, render_agent_panel,
+    replay_session_events_to_entries,
 };
 use crate::charts::candlestick::ChartPeriod;
 use crate::services::{AppServices, UpsertLlmProfileInput, WatchlistFastNote};
@@ -163,6 +168,7 @@ pub struct FolioWorkspace {
 
     // Artifacts & Watchlist fast insights
     recent_artifacts: Vec<ArtifactRecord>,
+    workspace_files: Vec<WorkspaceFileRecord>,
     watchlist_notes: HashMap<String, WatchlistFastNote>,
     watchlist_scanning: bool,
 
@@ -226,8 +232,8 @@ pub struct FolioWorkspace {
 
 impl FolioWorkspace {
     pub fn new(services: Arc<AppServices>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let watchlist_add_input = cx
-            .new(|cx| InputState::new(window, cx).placeholder("代码: AAPL / 0700.HK / 600519.SS"));
+        let watchlist_add_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("代码: AAPL / 0700.HK"));
         let agent_prompt_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("输入研究指令，例如分析财报、运行 DCF 或撰写投资备忘录...")
@@ -415,6 +421,7 @@ impl FolioWorkspace {
             agent_scroll_handle: ScrollHandle::new(),
             agent_auto_scroll: ChatAutoScroll::new(),
             pending_approvals: Vec::new(),
+            workspace_files: Vec::new(),
             settings_category: SettingsCategory::General,
             fmp_caps,
             fmp_masked_preview,
@@ -455,6 +462,7 @@ impl FolioWorkspace {
         let active_sym = self.active_symbol.clone();
         self.load_symbol_data(active_sym, cx);
         self.load_recent_artifacts(cx);
+        self.load_workspace_files(cx);
         self.load_recent_sessions(cx);
         self.load_cached_watchlist_notes(cx);
         self.load_llm_config(window, cx);
@@ -921,6 +929,113 @@ impl FolioWorkspace {
         .detach();
     }
 
+    fn load_workspace_files(&self, cx: &mut Context<Self>) {
+        let services = Arc::clone(&self.services);
+        let (tx, rx) = oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let list = services.list_workspace_files().await;
+            let _ = tx.send(list);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(list) = rx.await {
+                let _ = this.update(cx, |ws, cx| {
+                    ws.workspace_files = list;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn prompt_import_workspace_files(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("选择要导入的研究资料文件".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && !paths.is_empty()
+            {
+                let _ = this.update(cx, |ws, cx| {
+                    ws.import_local_paths(paths, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn import_local_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        let services = Arc::clone(&self.services);
+        let (tx, rx) = oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let res = services.import_workspace_files(paths).await;
+            let files = services.list_workspace_files().await;
+            let _ = tx.send((res, files));
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok((res, files)) = rx.await {
+                let _ = this.update(cx, |ws, cx| {
+                    ws.workspace_files = files;
+                    let mut lines = Vec::new();
+                    if !res.imported.is_empty() {
+                        lines.push(format!(
+                            "已导入 {} 份本地研究资料，智能体与 Python 沙箱现已可读取:",
+                            res.imported.len()
+                        ));
+                        for f in &res.imported {
+                            lines.push(format!(
+                                "- [{}] {} ({}): {}",
+                                f.id,
+                                f.name,
+                                format_compact_bytes(f.size_bytes),
+                                f.summary
+                            ));
+                        }
+                    }
+                    if !res.skipped.is_empty() {
+                        lines.push(format!("已跳过 {} 项不可导入文件:", res.skipped.len()));
+                        for (name, reason) in &res.skipped {
+                            lines.push(format!("- {name}: {reason}"));
+                        }
+                    }
+                    if !lines.is_empty() {
+                        ws.agent_entries.push(ChatEntry::System {
+                            text: lines.join("\n"),
+                        });
+                        ws.show_agent_panel = true;
+                        ws.pin_agent_scroll_if_following();
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn remove_workspace_file(&mut self, file_id: String, cx: &mut Context<Self>) {
+        let services = Arc::clone(&self.services);
+        let (tx, rx) = oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let res = services.remove_workspace_file(&file_id).await;
+            let files = services.list_workspace_files().await;
+            let _ = tx.send((res, files));
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok((_res, files)) = rx.await {
+                let _ = this.update(cx, |ws, cx| {
+                    ws.workspace_files = files;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     pub(crate) fn mark_market_dirty(&mut self) {
         self.market_rev = self.market_rev.wrapping_add(1);
     }
@@ -1286,6 +1401,20 @@ impl FolioWorkspace {
         self.active_market_region().default_currency_symbol()
     }
 
+    pub(crate) fn sidebar_occupied_width(&self) -> f32 {
+        let left = if self.show_left_sidebar {
+            self.left_sidebar_width + 5.0
+        } else {
+            0.0
+        };
+        let right = if self.show_agent_panel {
+            self.right_sidebar_width + 5.0
+        } else {
+            0.0
+        };
+        left + right
+    }
+
     fn sync_theme_for_active_symbol(&self, cx: &mut Context<Self>) {
         theme::apply_market_region(self.active_market_region(), cx);
     }
@@ -1484,49 +1613,51 @@ impl FolioWorkspace {
                     break;
                 }
             }
-            if let Ok(outcome_res) = done_rx.await {
-                let _ = this.update(cx, |ws, cx| {
-                    ws.agent_running = false;
-                    ws.agent_cancel = None;
-                    if let Some(turn) = ws.active_assistant_turn_mut() {
-                        turn.is_running = false;
-                        Self::finalize_turn_segments(turn);
-                    }
-                    match outcome_res {
-                        Ok(outcome) => {
-                            ws.active_session_id = Some(outcome.session_id.clone());
-                            if is_first_turn {
-                                ws.spawn_auto_title_session(
-                                    outcome.session_id,
-                                    prompt_for_title,
-                                    sym_for_title,
-                                    cx,
-                                );
-                            }
+            let outcome_res = match done_rx.await {
+                Ok(res) => res,
+                Err(_) => Err("后台研究任务异常中断或提前终止".to_string()),
+            };
+            let _ = this.update(cx, |ws, cx| {
+                ws.agent_running = false;
+                ws.agent_cancel = None;
+                if let Some(turn) = ws.active_assistant_turn_mut() {
+                    turn.is_running = false;
+                    Self::finalize_turn_segments(turn);
+                }
+                match outcome_res {
+                    Ok(outcome) => {
+                        ws.active_session_id = Some(outcome.session_id.clone());
+                        if is_first_turn {
+                            ws.spawn_auto_title_session(
+                                outcome.session_id,
+                                prompt_for_title,
+                                sym_for_title,
+                                cx,
+                            );
                         }
-                        Err(err) => {
-                            if let Some(plan) = &mut ws.agent_plan {
-                                for step in &mut plan.steps {
-                                    if matches!(step.status, PlanStepStatus::InProgress) {
-                                        step.status = PlanStepStatus::Failed;
-                                    }
+                    }
+                    Err(err) => {
+                        if let Some(plan) = &mut ws.agent_plan {
+                            for step in &mut plan.steps {
+                                if matches!(step.status, PlanStepStatus::InProgress) {
+                                    step.status = PlanStepStatus::Failed;
                                 }
                             }
-                            if let Some(turn) = ws.active_assistant_turn_mut()
-                                && turn.error.is_none()
-                                && !turn.cancelled
-                            {
-                                turn.error = Some(err.to_string());
-                            }
+                        }
+                        if let Some(turn) = ws.active_assistant_turn_mut()
+                            && turn.error.is_none()
+                            && !turn.cancelled
+                        {
+                            turn.error = Some(err.to_string());
                         }
                     }
-                    ws.load_recent_artifacts(cx);
-                    ws.load_recent_sessions(cx);
-                    ws.kernel_snapshot = ws.services.kernel_snapshot(&ws.active_conversation_id);
-                    ws.pin_agent_scroll_if_following();
-                    cx.notify();
-                });
-            }
+                }
+                ws.load_recent_artifacts(cx);
+                ws.load_recent_sessions(cx);
+                ws.kernel_snapshot = ws.services.kernel_snapshot(&ws.active_conversation_id);
+                ws.pin_agent_scroll_if_following();
+                cx.notify();
+            });
         })
         .detach();
         cx.notify();
@@ -1871,7 +2002,35 @@ impl FolioWorkspace {
                     }
                 }
             }
-            AgentEvent::RunFailed { error, .. } => {
+            AgentEvent::StatusNotice(notice) => {
+                let line = match (notice.retry_attempt, notice.retry_max_attempts) {
+                    (Some(a), Some(m)) => {
+                        format!("> [{}] {} ({}/{})\n", notice.stage, notice.message, a, m)
+                    }
+                    _ => format!("> [{}] {}\n", notice.stage, notice.message),
+                };
+                let seg_id = self.alloc_seg_id();
+                if let Some(turn) = self.active_assistant_turn_mut() {
+                    if let Some(TimelineSegment::Text { text, .. }) = turn.segments.last_mut() {
+                        if !text.ends_with('\n') && !text.is_empty() {
+                            text.push('\n');
+                        }
+                        text.push_str(&line);
+                    } else {
+                        turn.segments.push(TimelineSegment::Text {
+                            id: seg_id,
+                            text: line,
+                            streaming: false,
+                        });
+                    }
+                }
+            }
+            AgentEvent::RunFailed {
+                error,
+                error_code,
+                retryable,
+                ..
+            } => {
                 self.pending_approvals.clear();
                 self.kernel_snapshot = self.services.kernel_snapshot(&self.active_conversation_id);
                 if let Some(plan) = &mut self.agent_plan {
@@ -1881,10 +2040,16 @@ impl FolioWorkspace {
                         }
                     }
                 }
+                let formatted_error = match error_code {
+                    Some(code) if retryable => format!("[{code}] {error}（可重试）"),
+                    Some(code) => format!("[{code}] {error}"),
+                    None if retryable => format!("{error}（可重试）"),
+                    None => error,
+                };
                 if let Some(turn) = self.active_assistant_turn_mut() {
                     turn.is_running = false;
                     Self::finalize_turn_segments(turn);
-                    turn.error = Some(error);
+                    turn.error = Some(formatted_error);
                 }
             }
             AgentEvent::Cancelled { .. } => {
@@ -2951,6 +3116,8 @@ impl Render for FolioWorkspace {
             .unwrap_or_else(|| provider_label.clone());
 
         let e_ctx = entity.clone();
+        let e_import = entity.clone();
+        let e_remove_file = entity.clone();
         let e_quick = entity.clone();
         let e_plan = entity.clone();
         let e_seg = entity.clone();
@@ -2989,6 +3156,7 @@ impl Render for FolioWorkspace {
                 usage: &self.agent_usage,
                 prompt_input: &self.agent_prompt_input,
                 include_active_context: self.include_active_context,
+                workspace_files: &self.workspace_files,
                 pending_approvals: &self.pending_approvals,
                 scroll_handle: &self.agent_scroll_handle,
                 show_jump_to_bottom,
@@ -3000,6 +3168,12 @@ impl Render for FolioWorkspace {
                         cx.notify();
                     });
                 }),
+                on_import_files: std::rc::Rc::new(Box::new(move |_, cx| {
+                    e_import.update(cx, |ws, cx| ws.prompt_import_workspace_files(cx));
+                })),
+                on_remove_file: std::rc::Rc::new(Box::new(move |fid, cx| {
+                    e_remove_file.update(cx, |ws, cx| ws.remove_workspace_file(fid, cx));
+                })),
                 on_quick_prompt: Box::new(move |prompt, skill, cx| {
                     e_quick.update(cx, |ws, cx| {
                         ws.trigger_agent_prompt(prompt, skill, cx);
@@ -3251,6 +3425,22 @@ impl Render for FolioWorkspace {
             .min_h_0()
             .overflow_hidden()
             .child(workspace_row);
+        if self.show_layout_popover || self.show_kernel_popover {
+            let e_dismiss = entity.clone();
+            workspace_shell = workspace_shell.child(
+                div()
+                    .id("workspace-popover-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        e_dismiss.update(cx, |ws, cx| {
+                            ws.show_layout_popover = false;
+                            ws.show_kernel_popover = false;
+                            cx.notify();
+                        });
+                    }),
+            );
+        }
         if self.show_layout_popover {
             workspace_shell = workspace_shell.child(self.render_layout_popover(&entity));
         }
@@ -3264,6 +3454,12 @@ impl Render for FolioWorkspace {
             .bg(theme::bg_root())
             .flex()
             .flex_col()
+            .drag_over::<ExternalPaths>(|style, _, _, _| {
+                style.border_2().border_color(theme::border_focus())
+            })
+            .on_drop(cx.listener(|ws, paths: &ExternalPaths, _window, cx| {
+                ws.import_local_paths(paths.paths().to_vec(), cx);
+            }))
             .when(self.sidebar_resize_drag.is_some(), |el| {
                 el.cursor_col_resize()
             })
@@ -3331,6 +3527,12 @@ impl Render for FolioWorkspace {
                         } else if ws.show_kernel_popover {
                             ws.show_kernel_popover = false;
                             cx.notify();
+                        } else if ws.show_model_picker {
+                            ws.show_model_picker = false;
+                            cx.notify();
+                        } else if ws.show_history_drawer {
+                            ws.show_history_drawer = false;
+                            cx.notify();
                         } else if let Some(fin_panel) =
                             ws.open_panels.get(&TabKey::Financials).cloned()
                         {
@@ -3378,16 +3580,6 @@ impl Render for FolioWorkspace {
 impl FolioWorkspace {
     fn render_top_command_bar(&self, entity: &Entity<Self>) -> impl IntoElement {
         let region = self.active_market_region();
-        let cur_sym = self.active_currency_symbol();
-        let quote = self.quotes.get(&self.active_symbol);
-        let latest_c = self.candles.last();
-        let price_str = quote
-            .map(|q| format!("{cur_sym}{:.2}", q.price))
-            .or_else(|| latest_c.map(|c| format!("{cur_sym}{:.2}", c.close)))
-            .unwrap_or_else(|| "--".to_string());
-        let chg_pct = quote.and_then(|q| q.change_percent).unwrap_or(0.0);
-        let is_up = chg_pct >= 0.0;
-        let chg_prefix = if is_up { "▲" } else { "▼" };
         let market_badge = format!(
             "{} · {}",
             region.label_zh(),
@@ -3450,13 +3642,13 @@ impl FolioWorkspace {
                             .rounded_md()
                             .cursor_pointer()
                             .bg(if self.show_left_sidebar {
-                                theme::bg_active_tab()
+                                theme::accent_bg()
                             } else {
                                 theme::bg_surface()
                             })
                             .border_1()
                             .border_color(if self.show_left_sidebar {
-                                theme::border_strong()
+                                theme::border_focus()
                             } else {
                                 theme::border_subtle()
                             })
@@ -3479,7 +3671,7 @@ impl FolioWorkspace {
                             .child(theme::icon_sm(
                                 IconName::PanelLeft,
                                 if self.show_left_sidebar {
-                                    theme::text_primary()
+                                    theme::accent_text()
                                 } else {
                                     theme::text_secondary()
                                 },
@@ -3515,47 +3707,22 @@ impl FolioWorkspace {
                             .border_color(theme::border_subtle())
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap_1p5()
                             .text_xs()
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
+                                    .font_family(theme::mono_font())
                                     .text_color(theme::text_primary())
                                     .child(self.active_symbol.clone()),
                             )
                             .child(
                                 div()
-                                    .font_family(theme::mono_font())
-                                    .text_color(theme::text_secondary())
-                                    .child(price_str),
-                            )
-                            .child(
-                                div()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .font_family(theme::mono_font())
-                                    .bg(if is_up {
-                                        theme::gain_bg()
-                                    } else {
-                                        theme::loss_bg()
-                                    })
-                                    .text_color(if is_up {
-                                        theme::gain_color()
-                                    } else {
-                                        theme::loss_color()
-                                    })
-                                    .child(format!("{chg_prefix} {chg_pct:+.2}%")),
-                            )
-                            .child(
-                                div()
                                     .whitespace_nowrap()
                                     .px_1p5()
-                                    .py_0p5()
+                                    .py(px(1.0))
                                     .rounded_sm()
                                     .bg(theme::accent_bg())
-                                    .border_1()
-                                    .border_color(theme::border_subtle())
                                     .text_color(theme::accent_text())
                                     .child(market_badge),
                             )
@@ -3564,7 +3731,7 @@ impl FolioWorkspace {
                                     div()
                                         .whitespace_nowrap()
                                         .px_1p5()
-                                        .py_0p5()
+                                        .py(px(1.0))
                                         .rounded_sm()
                                         .bg(theme::bg_elevated())
                                         .text_color(theme::text_muted())
@@ -3621,7 +3788,7 @@ impl FolioWorkspace {
                             .rounded_md()
                             .cursor_pointer()
                             .bg(if self.show_layout_popover {
-                                theme::bg_active_tab()
+                                theme::accent_bg()
                             } else {
                                 theme::bg_surface()
                             })
@@ -3638,7 +3805,7 @@ impl FolioWorkspace {
                             .gap_1()
                             .text_xs()
                             .text_color(if self.show_layout_popover {
-                                theme::text_primary()
+                                theme::accent_text()
                             } else {
                                 theme::text_secondary()
                             })
@@ -3740,7 +3907,7 @@ impl FolioWorkspace {
                             .rounded_md()
                             .cursor_pointer()
                             .bg(if settings_open {
-                                theme::bg_active_tab()
+                                theme::accent_bg()
                             } else {
                                 theme::bg_surface()
                             })
@@ -3757,7 +3924,7 @@ impl FolioWorkspace {
                             .gap_1()
                             .text_xs()
                             .text_color(if settings_open {
-                                theme::text_primary()
+                                theme::accent_text()
                             } else {
                                 theme::text_secondary()
                             })
@@ -3789,7 +3956,7 @@ impl FolioWorkspace {
                             .rounded_md()
                             .cursor_pointer()
                             .bg(if self.show_agent_panel {
-                                theme::bg_active_tab()
+                                theme::accent_bg()
                             } else {
                                 theme::bg_surface()
                             })
@@ -3806,7 +3973,7 @@ impl FolioWorkspace {
                             .gap_1p5()
                             .text_xs()
                             .text_color(if self.show_agent_panel {
-                                theme::text_primary()
+                                theme::accent_text()
                             } else {
                                 theme::text_secondary()
                             })
@@ -3884,13 +4051,13 @@ impl FolioWorkspace {
                                     FontWeight::NORMAL
                                 })
                                 .bg(if is_wl {
-                                    theme::bg_active_tab()
+                                    theme::accent_bg()
                                 } else {
                                     theme::bg_root()
                                 })
-                                .border_b_2()
+                                .border_1()
                                 .border_color(if is_wl {
-                                    theme::accent_primary()
+                                    theme::border_focus()
                                 } else {
                                     theme::bg_root()
                                 })
@@ -3902,7 +4069,7 @@ impl FolioWorkspace {
                                 .gap_1()
                                 .text_xs()
                                 .text_color(if is_wl {
-                                    theme::text_primary()
+                                    theme::accent_text()
                                 } else {
                                     theme::text_muted()
                                 })
@@ -3935,13 +4102,13 @@ impl FolioWorkspace {
                                     FontWeight::NORMAL
                                 })
                                 .bg(if !is_wl {
-                                    theme::bg_active_tab()
+                                    theme::accent_bg()
                                 } else {
                                     theme::bg_root()
                                 })
-                                .border_b_2()
+                                .border_1()
                                 .border_color(if !is_wl {
-                                    theme::accent_primary()
+                                    theme::border_focus()
                                 } else {
                                     theme::bg_root()
                                 })
@@ -3953,7 +4120,7 @@ impl FolioWorkspace {
                                 .gap_1()
                                 .text_xs()
                                 .text_color(if !is_wl {
-                                    theme::text_primary()
+                                    theme::accent_text()
                                 } else {
                                     theme::text_muted()
                                 })
@@ -4074,6 +4241,7 @@ impl FolioWorkspace {
                                         theme::text_secondary()
                                     })
                                     .hover(|s| s.bg(theme::bg_hover()))
+                                    .active(|s| s.bg(theme::bg_active_tab()))
                                     .on_click(move |_, window, cx| {
                                         e_f.update(cx, |ws, cx| {
                                             ws.market_filter = filter;
@@ -4197,15 +4365,17 @@ impl FolioWorkspace {
                         .child(div().flex_1().min_w_0().child("名称/代码"))
                         .child(
                             div()
-                                .w(px(68.0))
+                                .w(px(74.0))
                                 .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .text_right()
                                 .child("最新价"),
                         )
                         .child(
                             div()
-                                .w(px(66.0))
+                                .w(px(60.0))
                                 .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .text_right()
                                 .child("涨跌幅"),
                         )
@@ -4315,7 +4485,7 @@ impl FolioWorkspace {
                         .to_string();
                     let price_str = quote
                         .map(|q| format!("{row_cur}{:.2}", q.price))
-                        .unwrap_or_else(|| "--".to_string());
+                        .unwrap_or_else(|| theme::EMPTY_VALUE.to_string());
                     let chg_pct = quote.and_then(|q| q.change_percent).unwrap_or(0.0);
                     let is_up = chg_pct >= 0.0;
                     let chg_prefix = if is_up { "▲" } else { "▼" };
@@ -4337,7 +4507,7 @@ impl FolioWorkspace {
                             } else {
                                 theme::bg_sidebar()
                             })
-                            .border_b_1()
+                            .border_1()
                             .border_color(if is_active {
                                 theme::border_focus()
                             } else {
@@ -4412,8 +4582,9 @@ impl FolioWorkspace {
                                     )
                                     .child(
                                         div()
-                                            .w(px(68.0))
+                                            .w(px(74.0))
                                             .flex_shrink_0()
+                                            .whitespace_nowrap()
                                             .text_xs()
                                             .font_family(theme::mono_font())
                                             .text_right()
@@ -4422,8 +4593,9 @@ impl FolioWorkspace {
                                     )
                                     .child(
                                         div()
-                                            .w(px(66.0))
+                                            .w(px(60.0))
                                             .flex_shrink_0()
+                                            .whitespace_nowrap()
                                             .text_xs()
                                             .font_family(theme::mono_font())
                                             .font_weight(FontWeight::MEDIUM)
@@ -4447,6 +4619,7 @@ impl FolioWorkspace {
                                             .items_center()
                                             .justify_center()
                                             .hover(|s| s.bg(theme::loss_bg()))
+                                            .active(|s| s.bg(theme::bg_active_tab()))
                                             .on_click(move |_, _, cx| {
                                                 cx.stop_propagation();
                                                 e_del.update(cx, |ws, cx| {
@@ -4531,107 +4704,238 @@ impl FolioWorkspace {
                     }
                 }
             }
-        } else if self.recent_artifacts.is_empty() {
-            sidebar_scroll = sidebar_scroll.child(
-                div()
-                    .p_3()
-                    .rounded_md()
-                    .bg(theme::bg_surface())
-                    .border_1()
-                    .border_color(theme::border_subtle())
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::text_primary())
-                            .child("暂无研究产物"),
-                    )
-                    .child(div().text_xs().text_color(theme::text_muted()).child(
-                        "在右侧智能体发起深度研究或量化模拟后，生成的可追溯报告会展示在此处。",
-                    )),
-            );
         } else {
-            for (idx, art) in self.recent_artifacts.iter().take(20).enumerate() {
-                let aid = art.id.clone();
-                let art_key = TabKey::Artifact(aid.clone());
-                let is_open = self.visible_panel_keys.contains_key(&art_key)
-                    || self.open_panels.contains_key(&art_key);
-                let e = entity.clone();
-                sidebar_scroll = sidebar_scroll.child(
+            let e_import_sb = entity.clone();
+            let mut files_card = div()
+                .w_full()
+                .rounded_md()
+                .bg(theme::bg_surface())
+                .border_1()
+                .border_color(theme::border_subtle())
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(
                     div()
-                        .id(("res-art", idx))
-                        .w_full()
-                        .min_w_0()
-                        .overflow_hidden()
                         .px_2p5()
-                        .py_2()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .bg(if is_open {
-                            theme::accent_bg()
-                        } else {
-                            theme::bg_surface()
-                        })
-                        .border_1()
-                        .border_color(if is_open {
-                            theme::border_focus()
-                        } else {
-                            theme::border_subtle()
-                        })
-                        .hover(|s| {
-                            s.bg(if is_open {
-                                theme::accent_bg()
-                            } else {
-                                theme::bg_hover()
-                            })
-                        })
-                        .active(|s| s.bg(theme::bg_active_tab()))
-                        .on_click(move |_, window, cx| {
-                            e.update(cx, |ws, cx| ws.open_artifact(aid.clone(), window, cx));
-                        })
+                        .py_1p5()
+                        .border_b_1()
+                        .border_color(theme::border_subtle())
                         .flex()
                         .items_center()
-                        .gap_2()
+                        .justify_between()
+                        .gap_1()
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_secondary())
+                                .child(format!("本地资料 ({})", self.workspace_files.len())),
+                        )
+                        .child(
+                            div()
+                                .id("sidebar-import-files")
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .bg(theme::bg_elevated())
+                                .border_1()
+                                .border_color(theme::border_subtle())
+                                .hover(|s| {
+                                    s.bg(theme::bg_hover()).border_color(theme::border_strong())
+                                })
+                                .active(|s| s.bg(theme::bg_active_tab()))
                                 .flex()
-                                .flex_col()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .text_xs()
-                                        .font_weight(if is_open {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .text_color(theme::text_primary())
-                                        .truncate()
-                                        .child(art.title.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .text_xs()
-                                        .text_color(theme::text_muted())
-                                        .truncate()
-                                        .child(format!(
-                                            "{} · {}",
-                                            art.symbol.as_deref().unwrap_or("-"),
-                                            artifact_kind_label(&art.kind)
-                                        )),
-                                ),
+                                .items_center()
+                                .gap_1()
+                                .text_xs()
+                                .text_color(theme::accent_text())
+                                .on_click(move |_, _, cx| {
+                                    e_import_sb
+                                        .update(cx, |ws, cx| ws.prompt_import_workspace_files(cx));
+                                })
+                                .child(theme::icon_xs(IconName::Plus, theme::accent_text()))
+                                .child("导入"),
                         ),
                 );
+            if self.workspace_files.is_empty() {
+                let e_imp_empty = entity.clone();
+                files_card = files_card.child(
+                    div()
+                        .id("sidebar-import-files-empty")
+                        .px_2p5()
+                        .py_2()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::bg_hover()))
+                        .active(|s| s.bg(theme::bg_active_tab()))
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .on_click(move |_, _, cx| {
+                            e_imp_empty.update(cx, |ws, cx| ws.prompt_import_workspace_files(cx));
+                        })
+                        .child("拖入窗口或点击选择本地资料 (JSON/CSV/MD)"),
+                );
+            } else {
+                for (f_idx, f) in self.workspace_files.iter().take(12).enumerate() {
+                    let fid = f.id.clone();
+                    let e_rm = entity.clone();
+                    let tip = format!("{} · {}", f.id, f.summary);
+                    files_card = files_card.child(
+                        div()
+                            .id(("sb-file-row", f_idx))
+                            .w_full()
+                            .min_w_0()
+                            .px_2p5()
+                            .py_1p5()
+                            .when(f_idx + 1 < self.workspace_files.len().min(12), |el| {
+                                el.border_b_1().border_color(theme::border_subtle())
+                            })
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                            .child(theme::icon_xs(IconName::FileText, theme::accent_text()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(theme::text_primary())
+                                    .truncate()
+                                    .child(f.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(theme::mono_font())
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child(format_compact_bytes(f.size_bytes)),
+                            )
+                            .child(
+                                div()
+                                    .id(("sb-file-rm", f_idx))
+                                    .flex_shrink_0()
+                                    .p_0p5()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme::bg_hover()))
+                                    .active(|s| s.bg(theme::bg_active_tab()))
+                                    .on_click(move |_, _, cx| {
+                                        e_rm.update(cx, |ws, cx| {
+                                            ws.remove_workspace_file(fid.clone(), cx);
+                                        });
+                                    })
+                                    .child(theme::icon_xs(IconName::X, theme::text_muted())),
+                            ),
+                    );
+                }
+            }
+            sidebar_scroll = sidebar_scroll.child(files_card);
+
+            if self.recent_artifacts.is_empty() {
+                sidebar_scroll = sidebar_scroll.child(
+                    div()
+                        .p_3()
+                        .rounded_md()
+                        .bg(theme::bg_surface())
+                        .border_1()
+                        .border_color(theme::border_subtle())
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_primary())
+                                .child("暂无研究产物"),
+                        )
+                        .child(div().text_xs().text_color(theme::text_muted()).child(
+                            "在右侧智能体发起深度研究或量化模拟后，生成的可追溯报告会展示在此处。",
+                        )),
+                );
+            } else {
+                for (idx, art) in self.recent_artifacts.iter().take(20).enumerate() {
+                    let aid = art.id.clone();
+                    let art_key = TabKey::Artifact(aid.clone());
+                    let is_open = self.visible_panel_keys.contains_key(&art_key)
+                        || self.open_panels.contains_key(&art_key);
+                    let e = entity.clone();
+                    sidebar_scroll = sidebar_scroll.child(
+                        div()
+                            .id(("res-art", idx))
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .px_2p5()
+                            .py_2()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .bg(if is_open {
+                                theme::accent_bg()
+                            } else {
+                                theme::bg_surface()
+                            })
+                            .border_1()
+                            .border_color(if is_open {
+                                theme::border_focus()
+                            } else {
+                                theme::border_subtle()
+                            })
+                            .hover(|s| {
+                                s.bg(if is_open {
+                                    theme::accent_bg()
+                                } else {
+                                    theme::bg_hover()
+                                })
+                            })
+                            .active(|s| s.bg(theme::bg_active_tab()))
+                            .on_click(move |_, window, cx| {
+                                e.update(cx, |ws, cx| ws.open_artifact(aid.clone(), window, cx));
+                            })
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .font_weight(if is_open {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(theme::text_primary())
+                                            .truncate()
+                                            .child(art.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .text_color(theme::text_muted())
+                                            .truncate()
+                                            .child(format!(
+                                                "{} · {}",
+                                                art.symbol.as_deref().unwrap_or(theme::EMPTY_VALUE),
+                                                artifact_kind_label(&art.kind)
+                                            )),
+                                    ),
+                            ),
+                    );
+                }
             }
         }
 
@@ -4641,9 +4945,9 @@ impl FolioWorkspace {
     fn render_status_bar(&self, entity: &Entity<Self>) -> impl IntoElement {
         let is_mock = self.services.finance.is_mock_mode();
         let data_mode = if is_mock {
-            "数据源: 离线演示数据"
+            "数据源: 离线演示"
         } else {
-            "数据源: FMP 实时接入"
+            "数据源: FMP 实时"
         };
 
         let ks = &self.kernel_snapshot;
@@ -4656,14 +4960,15 @@ impl FolioWorkspace {
                 ks.memory_limit_mb
             )
         } else if ks.last_release.is_some() {
-            format!("Python 内核 · 已释放 · 上限 {} MB", ks.memory_limit_mb)
+            format!("Python 内核 · 已释放 · {} MB", ks.memory_limit_mb)
         } else {
-            format!("Python 内核 · 未启动 · 上限 {} MB", ks.memory_limit_mb)
+            format!("Python 内核 · 待机 · {} MB", ks.memory_limit_mb)
         };
         let e_kernel = entity.clone();
+        let e_data_settings = entity.clone();
 
         div()
-            .h(px(28.0))
+            .h(px(26.0))
             .px_3()
             .bg(theme::bg_sidebar())
             .border_t_1()
@@ -4676,12 +4981,28 @@ impl FolioWorkspace {
                 div()
                     .flex()
                     .items_center()
-                    .gap_4()
+                    .gap_3()
                     .child(
                         div()
+                            .id("sb-data-source")
+                            .px_1p5()
+                            .py(px(1.0))
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::bg_hover()))
+                            .active(|s| s.bg(theme::bg_active_tab()))
                             .flex()
                             .items_center()
                             .gap_1p5()
+                            .on_click(move |_, window, cx| {
+                                e_data_settings.update(cx, |ws, cx| {
+                                    ws.open_settings(
+                                        Some(SettingsCategory::MarketData),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            })
                             .child(theme::icon_xs(
                                 IconName::Database,
                                 if is_mock {
@@ -4703,23 +5024,39 @@ impl FolioWorkspace {
                     .child(
                         div()
                             .text_color(theme::text_muted())
-                            .child("本地工作区 · SQLite WAL"),
+                            .child("Esc 关闭浮层 · 拖拽标签分屏"),
                     ),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_3()
+                    .gap_2p5()
+                    .when(!self.show_agent_panel && self.agent_running, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    Spinner::new()
+                                        .with_size(Size::XSmall)
+                                        .color(theme::accent_text()),
+                                )
+                                .child(
+                                    div().text_color(theme::accent_text()).child("智能体运行中"),
+                                ),
+                        )
+                    })
                     .child(
                         div()
                             .id("sb-kernel-status")
                             .px_2()
-                            .py(px(2.0))
-                            .rounded_md()
+                            .py(px(1.0))
+                            .rounded_sm()
                             .cursor_pointer()
                             .bg(if self.show_kernel_popover {
-                                theme::button_surface()
+                                theme::accent_bg()
                             } else {
                                 theme::bg_surface()
                             })
@@ -4758,45 +5095,15 @@ impl FolioWorkspace {
                             .child(
                                 div()
                                     .font_family(theme::mono_font())
-                                    .text_color(if ks.alive {
+                                    .text_color(if self.show_kernel_popover {
+                                        theme::accent_text()
+                                    } else if ks.alive {
                                         theme::text_primary()
                                     } else {
                                         theme::text_secondary()
                                     })
                                     .child(kernel_label),
                             ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .when(self.agent_running, |el| {
-                                el.child(
-                                    Spinner::new()
-                                        .with_size(Size::XSmall)
-                                        .color(theme::accent_text()),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .text_color(if self.agent_running {
-                                        theme::accent_text()
-                                    } else {
-                                        theme::text_secondary()
-                                    })
-                                    .child(if self.agent_running {
-                                        "智能体: 推演中"
-                                    } else {
-                                        "智能体: 就绪"
-                                    }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .font_family(theme::mono_font())
-                            .text_color(theme::text_muted())
-                            .child(format!("{} tokens", self.agent_usage.total_tokens)),
                     ),
             )
     }
@@ -4820,114 +5127,12 @@ impl FolioWorkspace {
         } else if ks.last_release.is_some() {
             "已释放".to_string()
         } else {
-            "未启动（首次调用自动初始化）".to_string()
+            "待机（首次运行自动启动）".to_string()
         };
-
-        let mut mem_row = div().flex().flex_wrap().items_center().gap_1p5();
-        for mb in [512usize, 1024, 2048] {
-            let active = cfg.max_memory_mb == mb;
-            let next_cfg = SandboxConfig {
-                max_memory_mb: mb,
-                ..cfg.clone()
-            };
-            let e = entity.clone();
-            mem_row = mem_row.child(
-                div()
-                    .id(("pop-k-mem", mb))
-                    .px_2p5()
-                    .py_1()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .bg(if active {
-                        theme::accent_bg()
-                    } else {
-                        theme::bg_surface()
-                    })
-                    .border_1()
-                    .border_color(if active {
-                        theme::border_focus()
-                    } else {
-                        theme::border_subtle()
-                    })
-                    .hover(|s| s.bg(theme::bg_hover()))
-                    .active(|s| s.bg(theme::bg_active_tab()))
-                    .text_xs()
-                    .font_family(theme::mono_font())
-                    .font_weight(if active {
-                        FontWeight::MEDIUM
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(if active {
-                        theme::accent_text()
-                    } else {
-                        theme::text_secondary()
-                    })
-                    .on_click(move |_, _, cx| {
-                        let c = next_cfg.clone();
-                        e.update(cx, |ws, cx| ws.update_sandbox_config(c, cx));
-                    })
-                    .child(format!("{mb} MB")),
-            );
-        }
-
-        let mut timeout_row = div().flex().flex_wrap().items_center().gap_1p5();
-        for secs in [15u64, 30, 60] {
-            let active = cfg.timeout_secs == secs;
-            let next_cfg = SandboxConfig {
-                timeout_secs: secs,
-                ..cfg.clone()
-            };
-            let e = entity.clone();
-            timeout_row = timeout_row.child(
-                div()
-                    .id(("pop-k-timeout", secs as usize))
-                    .px_2p5()
-                    .py_1()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .bg(if active {
-                        theme::accent_bg()
-                    } else {
-                        theme::bg_surface()
-                    })
-                    .border_1()
-                    .border_color(if active {
-                        theme::border_focus()
-                    } else {
-                        theme::border_subtle()
-                    })
-                    .hover(|s| s.bg(theme::bg_hover()))
-                    .active(|s| s.bg(theme::bg_active_tab()))
-                    .text_xs()
-                    .font_family(theme::mono_font())
-                    .font_weight(if active {
-                        FontWeight::MEDIUM
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(if active {
-                        theme::accent_text()
-                    } else {
-                        theme::text_secondary()
-                    })
-                    .on_click(move |_, _, cx| {
-                        let c = next_cfg.clone();
-                        e.update(cx, |ws, cx| ws.update_sandbox_config(c, cx));
-                    })
-                    .child(format!("{secs}s")),
-            );
-        }
-
-        let toggled_cfg = SandboxConfig {
-            require_approval: !cfg.require_approval,
-            ..cfg.clone()
-        };
-        let e_app = entity.clone();
 
         let mut vars_box = div()
             .id("pop-k-vars-scroll")
-            .max_h(px(148.0))
+            .max_h(px(156.0))
             .overflow_y_scrollbar()
             .p_2()
             .pr(px(theme::SCROLLBAR_GUTTER_PX))
@@ -4945,7 +5150,7 @@ impl FolioWorkspace {
                     div()
                         .text_xs()
                         .text_color(theme::text_muted())
-                        .child("当前命名空间暂无持久化用户变量。"),
+                        .child("当前命名空间暂无持久化变量。"),
                 );
             } else {
                 for (i, v) in ks.variables.iter().enumerate() {
@@ -4965,6 +5170,7 @@ impl FolioWorkspace {
                             .justify_between()
                             .gap_2()
                             .text_xs()
+                            .font_family(theme::mono_font())
                             .child(
                                 div()
                                     .text_color(theme::text_primary())
@@ -5004,7 +5210,7 @@ impl FolioWorkspace {
                 div()
                     .text_xs()
                     .text_color(theme::text_muted())
-                    .child("会话内核尚未启动；Agent 运行 Python 后将常驻保留变量供后续复用。"),
+                    .child("会话内核尚未启动；运行 Python 分析后将保留变量供后续复用。"),
             );
         }
 
@@ -5017,10 +5223,10 @@ impl FolioWorkspace {
             .id("kernel-status-popover")
             .occlude()
             .absolute()
-            .bottom(px(32.0))
+            .bottom(px(30.0))
             .right(px(12.0))
-            .w(px(380.0))
-            .p_3p5()
+            .w(px(360.0))
+            .p_3()
             .rounded_lg()
             .bg(theme::bg_elevated())
             .border_1()
@@ -5028,7 +5234,7 @@ impl FolioWorkspace {
             .shadow_lg()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_2p5()
             .child(
                 div()
                     .flex()
@@ -5051,7 +5257,7 @@ impl FolioWorkspace {
                                 div()
                                     .px_1p5()
                                     .py(px(1.0))
-                                    .rounded_md()
+                                    .rounded_sm()
                                     .bg(theme::bg_surface())
                                     .border_1()
                                     .border_color(theme::border_subtle())
@@ -5065,7 +5271,7 @@ impl FolioWorkspace {
                             .id("btn-close-kernel-popover")
                             .px_1p5()
                             .py_0p5()
-                            .rounded_md()
+                            .rounded_sm()
                             .cursor_pointer()
                             .hover(|s| s.bg(theme::bg_hover()))
                             .active(|s| s.bg(theme::bg_active_tab()))
@@ -5091,11 +5297,7 @@ impl FolioWorkspace {
                             .items_center()
                             .justify_between()
                             .text_xs()
-                            .child(
-                                div()
-                                    .text_color(theme::text_secondary())
-                                    .child("内存占用与上限"),
-                            )
+                            .child(div().text_color(theme::text_secondary()).child("内存占用"))
                             .child(
                                 div()
                                     .font_family(theme::mono_font())
@@ -5113,67 +5315,25 @@ impl FolioWorkspace {
                             .child(
                                 div()
                                     .h_full()
-                                    .w(px(((pct / 100.0) * 350.0) as f32))
+                                    .w(px(((pct / 100.0) * 336.0) as f32))
                                     .bg(theme::accent_primary()),
                             ),
                     )
-                    .child(mem_row),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
                     .child(
                         div()
                             .text_xs()
-                            .text_color(theme::text_secondary())
-                            .child("单 Cell 熔断超时"),
-                    )
-                    .child(timeout_row),
-            )
-            .child(
-                div()
-                    .id("pop-k-toggle-approval")
-                    .px_2p5()
-                    .py_1p5()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .bg(theme::bg_surface())
-                    .border_1()
-                    .border_color(if cfg.require_approval {
-                        theme::border_focus()
-                    } else {
-                        theme::border_subtle()
-                    })
-                    .hover(|s| s.bg(theme::bg_hover()))
-                    .active(|s| s.bg(theme::bg_active_tab()))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_xs()
-                    .on_click(move |_, _, cx| {
-                        let c = toggled_cfg.clone();
-                        e_app.update(cx, |ws, cx| ws.update_sandbox_config(c, cx));
-                    })
-                    .child(
-                        div()
-                            .text_color(theme::text_secondary())
-                            .child("执行前人工审批确认"),
-                    )
-                    .child(
-                        div()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if cfg.require_approval {
-                                theme::accent_text()
-                            } else {
-                                theme::text_primary()
-                            })
-                            .child(if cfg.require_approval {
-                                "已开启"
-                            } else {
-                                "自动放行"
-                            }),
+                            .font_family(theme::mono_font())
+                            .text_color(theme::text_muted())
+                            .child(format!(
+                                "策略: {} MB · 超时 {}s · {}",
+                                cfg.max_memory_mb,
+                                cfg.timeout_secs,
+                                if cfg.require_approval {
+                                    "需人工审批"
+                                } else {
+                                    "自动放行"
+                                }
+                            )),
                     ),
             )
             .child(
@@ -5188,7 +5348,7 @@ impl FolioWorkspace {
                             .child(if ks.alive {
                                 format!("内存持久化变量 ({})", ks.variables.len())
                             } else {
-                                "内核生命周期说明".to_string()
+                                "内核运行状态".to_string()
                             }),
                     )
                     .child(vars_box),
@@ -5203,8 +5363,8 @@ impl FolioWorkspace {
                         div()
                             .id("btn-pop-release-kernel")
                             .px_2p5()
-                            .py_1p5()
-                            .rounded_md()
+                            .py_1()
+                            .rounded_sm()
                             .when(can_release, |s| {
                                 s.cursor_pointer()
                                     .hover(|h| h.bg(theme::bg_hover()))
@@ -5239,8 +5399,8 @@ impl FolioWorkspace {
                         div()
                             .id("btn-pop-open-sandbox-settings")
                             .px_2p5()
-                            .py_1p5()
-                            .rounded_md()
+                            .py_1()
+                            .rounded_sm()
                             .cursor_pointer()
                             .bg(theme::bg_surface())
                             .border_1()
@@ -5255,7 +5415,7 @@ impl FolioWorkspace {
                                     ws.open_settings(Some(SettingsCategory::Sandbox), window, cx);
                                 });
                             })
-                            .child("详细沙箱设置"),
+                            .child("配置沙箱策略 →"),
                     ),
             )
     }
@@ -5403,6 +5563,7 @@ impl FolioWorkspace {
                             .items_center()
                             .justify_center()
                             .hover(|s| s.bg(theme::bg_hover()))
+                            .active(|s| s.bg(theme::bg_active_tab()))
                             .on_click(move |_, _, cx| {
                                 e_close.update(cx, |ws, cx| {
                                     ws.show_layout_popover = false;
@@ -5501,17 +5662,6 @@ impl FolioWorkspace {
                                     .child(theme::icon_xs(IconName::Columns2, theme::accent_text()))
                                     .child("左右双栏对比"),
                             ),
-                    ),
-            )
-            .child(
-                div()
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(theme::border_subtle())
-                    .text_xs()
-                    .text_color(theme::text_muted())
-                    .child(
-                        "提示: 拖动标签可排序，拖至画布边缘可自由分屏，中键或点击 × 可关闭标签。",
                     ),
             )
     }

@@ -1,4 +1,5 @@
 use folio_sandbox::{KernelReleaseNotice, KernelStateSnapshot};
+use folio_storage::WorkspaceFileRecord;
 
 use crate::skills::ResearchSkill;
 
@@ -18,28 +19,56 @@ pub fn build_system_preamble(
     build_system_preamble_with_kernel(active_symbol, watchlist_symbols, skill, None)
 }
 
-/// 构建带会话级持久化 Python 内核状态与释放通告的系统提示词。
+/// 构建带会话级持久化 Python 内核状态与释放通告的系统提示词（单 Skill 兼容包装）。
 pub fn build_system_preamble_with_kernel(
     active_symbol: Option<&str>,
     watchlist_symbols: &[String],
     skill: Option<&ResearchSkill>,
     kernel_ctx: Option<&KernelPromptContext>,
 ) -> String {
+    let matched: Vec<&ResearchSkill> = skill.into_iter().collect();
+    build_system_preamble_with_skills(active_symbol, watchlist_symbols, &matched, &[], kernel_ctx)
+}
+
+/// 构建多 Skill 协同注入、渐进目录披露与完整研究闭环指引的系统提示词（无导入文件兼容包装）。
+pub fn build_system_preamble_with_skills(
+    active_symbol: Option<&str>,
+    watchlist_symbols: &[String],
+    matched_skills: &[&ResearchSkill],
+    all_skills: &[ResearchSkill],
+    kernel_ctx: Option<&KernelPromptContext>,
+) -> String {
+    build_system_preamble_with_context(
+        active_symbol,
+        watchlist_symbols,
+        matched_skills,
+        all_skills,
+        kernel_ctx,
+        &[],
+    )
+}
+
+/// 构建多 Skill 协同注入、渐进目录披露、Python 内核状态与用户导入研究文件清单的系统提示词。
+pub fn build_system_preamble_with_context(
+    active_symbol: Option<&str>,
+    watchlist_symbols: &[String],
+    matched_skills: &[&ResearchSkill],
+    all_skills: &[ResearchSkill],
+    kernel_ctx: Option<&KernelPromptContext>,
+    workspace_files: &[WorkspaceFileRecord],
+) -> String {
     let mut sections = vec![
         "You are Folio Research Agent, an institutional-grade equity research analyst running inside a Local-first native Rust desktop workstation."
             .to_string(),
-        "Core rules:\n\
-         1. Always call the strongly-typed financial tools (`get_quote`, `get_income_statement`, `calculate_dcf`, `create_research_report`, etc.) for data and deterministic calculations. Never fabricate numbers.\n\
-         2. Use `get_watchlist`, `list_artifacts`, and `read_artifact` to inspect the user's saved tickers and prior workspace artifacts instead of guessing.\n\
-         3. For custom quantitative modeling, Monte Carlo simulation, statistical regression, or multi-stock portfolio math, use `run_python_analysis` (pre-installed numpy, scipy, pandas, statsmodels, sklearn inside a persistent session-scoped Wasm sandbox kernel).\n\
-         4. Built-in `folio` SDK quick reference: `folio.get_watchlist()`, `folio.get_quote(symbol)`, `folio.get_candles(symbol, range=\"1Y\", days=None, limit=None)`, `folio.get_candles_batch(symbols, range=\"1Y\", days=None, limit=None)`, `folio.get_financials(symbol, period=\"annual\", limit=5)`, `folio.read_artifact(id)`, `folio.load_artifact_tables(id)`, `folio.emit_metrics/emit_table/emit_series`, `folio.vars()`, `folio.release(...)`, `folio.clear()`, `folio.close()`.\n\
-         5. The Python sandbox persists variables across calls in the current conversation until explicitly released. Prefer reusing existing kernel variables instead of re-fetching data or recomputing from scratch.\n\
-         6. Large tool outputs (>12 KiB) are stored to disk automatically and replaced with `[STORED OUTPUT ref=\"out-N\" ...]` previews. Use `output_query` (`wc`, `head`, `tail`, `lines`, `grep`, `json_path`) to inspect only the slice you need, or read `dataset_ref` artifacts directly inside `run_python_analysis` via `folio.read_artifact(id)`.\n\
-         7. If an endpoint returns unauthorized or empty data, state clearly that the data is unavailable.\n\
-         8. Distinguish live spot quotes, historical filings, deterministic model estimates, and user assumptions.\n\
-         9. Keep `get_historical_prices` datasets referenced by `dataset_id` rather than dumping raw OHLCV arrays.\n\
-         10. Persist formal conclusions with `create_research_report` including verifiable evidence citations.\n\
-         11. A task-type-specific Todo List is pre-populated in the workspace. Actively maintain it via `update_todo_list` (mark steps `in_progress`/`done`/`skipped`, or add/revise steps when new findings require) and briefly tell the user your immediate intent in 1-2 sentences before invoking tools so the execution timeline stays clear."
+        "Core workflow (Plan -> Gather -> Compute -> Verify -> Synthesize) & strict rules:\n\
+         1. Always call strongly-typed financial tools (`get_quote`, `get_income_statement`, `calculate_dcf`, `create_research_report`, etc.) for data and deterministic calculations. Never fabricate numbers.\n\
+         2. Use `get_watchlist`, `list_artifacts`, and `read_artifact` to inspect saved tickers and prior workspace artifacts instead of guessing.\n\
+         3. For custom quantitative modeling, Monte Carlo simulation, regression, or portfolio math, use `run_python_analysis` (persistent Wasm sandbox with numpy/scipy/pandas/statsmodels/sklearn and built-in `folio` SDK). Reuse live kernel variables instead of re-fetching.\n\
+         4. Large tool outputs (>12 KiB) are offloaded to disk and replaced with `[STORED OUTPUT ref=\"out-N\" ...]` previews; use `output_query` (`wc`, `head`, `tail`, `lines`, `grep`, `json_path`) to inspect slices, or keep `get_historical_prices` referenced by `dataset_id`.\n\
+         5. When user-imported local files exist in the workspace, inspect them via `list_workspace_files` and `query_workspace_file` (`info`, `json_path`, `json_search`, `grep`, `lines`) or `folio.read_workspace_file(file_id, as_json=True)` inside Python; strictly respect each file's coverage window and quality notices (e.g. `reference_only` mentions are not confirmed supply contracts).\n\
+         6. VERIFY before synthesizing: cross-check units (DCF rates must be decimals like `0.095`, never `9.5`), reporting periods, signs, and cash-flow conversion (`FCF / Net Income`). If an endpoint is empty or unauthorized, explicitly mark it unavailable.\n\
+         7. Distinguish `LiveQuote`, `HistoricalFiling`, `ModelEstimate`, and `UserAssumption`. Persist formal conclusions with `create_research_report` citing exact values matching tool outputs so evidence reconciliation passes cleanly.\n\
+         8. Maintain the preset Todo List via `update_todo_list` (`pending`, `in_progress`, `done`, `skipped`, `failed`) and briefly state your immediate intent in 1-2 sentences before tool calls."
             .to_string(),
     ];
 
@@ -52,6 +81,20 @@ pub fn build_system_preamble_with_kernel(
             "- Watchlist tickers: {}\n",
             watchlist_symbols.join(", ")
         ));
+    }
+    if !workspace_files.is_empty() {
+        ws_ctx.push_str("- Imported local research files (readable via `query_workspace_file` or `folio.read_workspace_file`):\n");
+        for file in workspace_files.iter().take(12) {
+            let schema_tag = file
+                .schema_hint
+                .as_deref()
+                .map(|s| format!(" schema={s}"))
+                .unwrap_or_default();
+            ws_ctx.push_str(&format!(
+                "  * [{}] {} ({} bytes, {} lines{}): {}\n",
+                file.id, file.name, file.size_bytes, file.line_count, schema_tag, file.summary
+            ));
+        }
     }
     sections.push(ws_ctx);
 
@@ -115,11 +158,20 @@ pub fn build_system_preamble_with_kernel(
         }
     }
 
-    if let Some(sk) = skill {
-        sections.push(format!(
-            "Active Research Skill (`{}` — {}):\n{}",
-            sk.id, sk.description, sk.instructions
-        ));
+    if !matched_skills.is_empty() {
+        for sk in matched_skills {
+            sections.push(format!(
+                "Active Research Skill (`{}` — {}):\n{}",
+                sk.id, sk.description, sk.instructions
+            ));
+        }
+    } else if !all_skills.is_empty() {
+        // 渐进目录披露：通用请求不注入全量方法论，仅提供紧凑技能索引供参考
+        let mut catalog = String::from("Available Research Methodologies (summary index):\n");
+        for sk in all_skills {
+            catalog.push_str(&format!("- `{}`: {}\n", sk.id, sk.description));
+        }
+        sections.push(catalog);
     }
 
     sections.join("\n\n")

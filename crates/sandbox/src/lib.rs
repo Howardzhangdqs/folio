@@ -586,4 +586,120 @@ folio.emit_metrics("复用内存计算", {"均值和": round(float(base_arr.sum(
         assert!(!sandbox.kernel_snapshot(sid).alive);
         assert!(sandbox.peek_pending_release_notice(sid).is_some());
     }
+
+    #[tokio::test]
+    async fn persistent_kernel_cancel_during_wait_prevents_stale_dispatch() {
+        let cfg = SandboxConfig {
+            timeout_secs: 5,
+            ..SandboxConfig::default()
+        };
+        let (sandbox, bridge) = ensure_test_sandbox(cfg).await;
+        let sandbox = Arc::new(sandbox);
+        let sid = "conv-cancel-race";
+
+        let cancel_1 = CancellationToken::new();
+        let sb_1 = Arc::clone(&sandbox);
+        let br_1 = Arc::clone(&bridge);
+        let tok_1 = cancel_1.clone();
+        let h1 = tokio::spawn(async move {
+            sb_1.run_in_session(sid, "while True:\n    pass\n", br_1, tok_1)
+                .await
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        cancel_1.cancel();
+        let res_1 = h1.await.unwrap();
+        assert!(matches!(res_1, Err(SandboxError::Cancelled)));
+
+        // 紧接着同一会话发起新请求，必须能干净拉起新内核而不被旧内核竞态吞掉
+        let res_2 = sandbox
+            .run_in_session(
+                sid,
+                "folio.emit_metrics('Recovered', {'ok': 1})\n",
+                bridge,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("fresh kernel after cancellation must succeed");
+        assert_eq!(
+            res_2.metrics[0].data.get("ok").and_then(|v| v.as_i64()),
+            Some(1)
+        );
+    }
+
+    #[tokio::test]
+    async fn sandbox_reads_imported_workspace_files_and_blocks_unknown() {
+        let runtime_dir = RuntimeManager::default_runtime_dir();
+        let (sandbox, _) = ensure_test_sandbox(SandboxConfig::default()).await;
+        let finance: Arc<dyn FinancialDataProvider> = Arc::new(MockFinancialProvider::new());
+        let storage = StoragePool::connect_in_memory().await.unwrap();
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("folio-sb-files-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let file_path = temp_dir.join("graph_sample.json");
+        std::fs::write(
+            &file_path,
+            r#"{"schema_version":"nb_alpha.industry_chain.graph.v2","title":"AIDC 图谱","nodes":[{"node_id":"n1","display_name":"GPU"}],"edges":[]}"#,
+        )
+        .unwrap();
+
+        let dao = folio_storage::WorkspaceFileDao::new(&storage);
+        dao.upsert_by_sha256(&folio_storage::WorkspaceFileRecord {
+            id: "file-sb-1".to_string(),
+            name: "graph_sample.json".to_string(),
+            stored_path: file_path.display().to_string(),
+            source_path: None,
+            mime_type: "application/json".to_string(),
+            extension: "json".to_string(),
+            size_bytes: 120,
+            line_count: 1,
+            sha256: "sb-sha-1".to_string(),
+            schema_hint: Some("nb_alpha.industry_chain.graph.v2".to_string()),
+            summary: "AIDC 图谱".to_string(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        })
+        .await
+        .unwrap();
+
+        let bridge = Arc::new(WorkspaceSandboxBridge::new(finance, storage));
+        let sb = PythonSandbox::new(runtime_dir, SandboxConfig::default()).unwrap();
+        let script = r#"
+files = folio.list_workspace_files()
+assert len(files) == 1
+assert files[0]["id"] == "file-sb-1"
+assert "stored_path" not in files[0]
+
+doc = folio.read_workspace_file("graph_sample.json", as_json=True)
+assert doc["json"]["title"] == "AIDC 图谱"
+assert len(doc["json"]["nodes"]) == 1
+
+raw = folio.read_workspace_file("file-sb-1", as_json=False)
+assert "nb_alpha.industry_chain.graph.v2" in raw["content"]
+
+blocked = False
+try:
+    folio.read_workspace_file("nonexistent.json")
+except Exception as exc:
+    blocked = "未找到工作区导入文件" in str(exc)
+assert blocked
+folio.emit_metrics("WorkspaceFileCheck", {"nodes": len(doc["json"]["nodes"])})
+"#;
+        let res = sb
+            .run(script, bridge, CancellationToken::new())
+            .await
+            .expect("sandbox workspace file access");
+        assert_eq!(
+            res.metrics[0].data.get("nodes").and_then(|v| v.as_i64()),
+            Some(1)
+        );
+        assert!(
+            res.evidence
+                .iter()
+                .any(|e| e.endpoint == "sandbox:file:file-sb-1")
+        );
+        let _ = sandbox;
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
 }
