@@ -33,8 +33,8 @@ use crate::charts::scale::{
 use crate::charts::sub_chart::SubChartIndicator;
 use crate::services::AppServices;
 use crate::settings::{
-    AgentSettingsCallbacks, AiSettingsCallbacks, MarketSettingsCallbacks, SandboxSettingsCallbacks,
-    SettingsCategory, SettingsViewProps, render_settings_view,
+    AgentSettingsCallbacks, AiSettingsCallbacks, MarketSettingsCallbacks, ModelWorkbenchCallbacks,
+    SandboxSettingsCallbacks, SettingsCategory, SettingsViewProps, render_settings_view,
 };
 use crate::theme;
 
@@ -1508,7 +1508,13 @@ impl Render for WorkspaceTabPanel {
                 let w_add_custom = ws_entity.downgrade();
                 let w_add_fetched = ws_entity.downgrade();
                 let w_rm_model = ws_entity.downgrade();
-                let w_assign_role = ws_entity.downgrade();
+                let w_toggle_cap = ws_entity.downgrade();
+                let w_open_wb = ws_entity.downgrade();
+                let w_wb_sel = ws_entity.downgrade();
+                let w_wb_assign = ws_entity.downgrade();
+                let w_wb_clear = ws_entity.downgrade();
+                let w_wb_all_light = ws_entity.downgrade();
+                let w_wb_goto_ai = ws_entity.downgrade();
                 let w_save = ws_entity.downgrade();
                 let w_test = ws_entity.downgrade();
                 let w_delete = ws_entity.downgrade();
@@ -1547,6 +1553,9 @@ impl Render for WorkspaceTabPanel {
                         llm_testing: ws.llm_testing,
                         llm_test_report: ws.llm_test_report.as_ref(),
                         llm_status_msg: ws.llm_status_msg.as_deref(),
+                        model_task_assignments: &ws.model_task_assignments,
+                        selected_workbench_task: ws.selected_workbench_task,
+                        workbench_status_msg: ws.workbench_status_msg.as_deref(),
                         credential_status: &cred_status,
                         db_path: &db_path,
                         sandbox_status: &ws.sandbox_status,
@@ -1611,11 +1620,20 @@ impl Render for WorkspaceTabPanel {
                                 ws.remove_model_from_editing(m, cx);
                             });
                         })),
-                        on_assign_role: Rc::new(Box::new(move |pid, model, role, cx| {
-                            let _ = w_assign_role.update(cx, |ws, cx| {
-                                ws.assign_profile_model_role(pid, model, role, cx);
+                        on_toggle_model_capability: Rc::new(Box::new(
+                            move |pid, model, caps, cx| {
+                                let _ = w_toggle_cap.update(cx, |ws, cx| {
+                                    ws.toggle_model_capability(pid, model, caps, cx);
+                                });
+                            },
+                        )),
+                        on_open_workbench: Box::new(move |cx| {
+                            let _ = w_open_wb.update(cx, |ws, cx| {
+                                ws.settings_category = SettingsCategory::ModelWorkbench;
+                                ws.mark_settings_dirty();
+                                cx.notify();
                             });
-                        })),
+                        }),
                         on_save_profile: Box::new(move |set_primary, set_fast, window, cx| {
                             let _ = w_save.update(cx, |ws, cx| {
                                 ws.save_llm_profile(set_primary, set_fast, window, cx);
@@ -1629,6 +1647,35 @@ impl Render for WorkspaceTabPanel {
                         on_delete_profile: Box::new(move |window, cx| {
                             let _ = w_delete.update(cx, |ws, cx| {
                                 ws.delete_editing_llm_profile(window, cx);
+                            });
+                        }),
+                    },
+                    ModelWorkbenchCallbacks {
+                        on_select_task: Rc::new(Box::new(move |task, cx| {
+                            let _ = w_wb_sel.update(cx, |ws, cx| {
+                                ws.select_workbench_task(task, cx);
+                            });
+                        })),
+                        on_assign_task_model: Rc::new(Box::new(move |task, pid, model, cx| {
+                            let _ = w_wb_assign.update(cx, |ws, cx| {
+                                ws.assign_workbench_task_model(task, pid, model, cx);
+                            });
+                        })),
+                        on_clear_task_model: Rc::new(Box::new(move |task, cx| {
+                            let _ = w_wb_clear.update(cx, |ws, cx| {
+                                ws.clear_workbench_task_model(task, cx);
+                            });
+                        })),
+                        on_apply_all_lightweight: Rc::new(Box::new(move |pid, model, cx| {
+                            let _ = w_wb_all_light.update(cx, |ws, cx| {
+                                ws.apply_workbench_model_to_all_lightweight(pid, model, cx);
+                            });
+                        })),
+                        on_open_model_settings: Box::new(move |cx| {
+                            let _ = w_wb_goto_ai.update(cx, |ws, cx| {
+                                ws.settings_category = SettingsCategory::AiProviders;
+                                ws.mark_settings_dirty();
+                                cx.notify();
                             });
                         }),
                     },

@@ -134,6 +134,120 @@ pub enum ModelRole {
     Fast,
 }
 
+/// 单模型功能能力配置与自检结果（持久化于 `capabilities_json.model_capabilities`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelCapabilityConfig {
+    #[serde(default)]
+    pub text_generation: bool,
+    #[serde(default)]
+    pub streaming: bool,
+    #[serde(default)]
+    pub tool_calling: bool,
+    #[serde(default)]
+    pub fast_tasks: bool,
+    #[serde(default)]
+    pub note: String,
+}
+
+impl ModelCapabilityConfig {
+    pub fn from_test_report(report: &ConnectionTestReport, prev: Option<&Self>) -> Self {
+        Self {
+            text_generation: report.text_generation_ok,
+            streaming: report.streaming_ok,
+            tool_calling: report.tool_calling_ok,
+            fast_tasks: prev.map(|p| p.fast_tasks).unwrap_or(false),
+            note: prev.map(|p| p.note.clone()).unwrap_or_default(),
+        }
+    }
+}
+
+/// 面向工作面板的具体 AI 工作分工枚举。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelTaskKind {
+    ResearchChat,
+    SessionTitle,
+    EvidenceExplain,
+    EvidenceAudit,
+    FinancialCellExplain,
+    WatchlistScan,
+}
+
+impl ModelTaskKind {
+    pub const ALL: [Self; 6] = [
+        Self::ResearchChat,
+        Self::SessionTitle,
+        Self::EvidenceExplain,
+        Self::EvidenceAudit,
+        Self::FinancialCellExplain,
+        Self::WatchlistScan,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::ResearchChat => "主力投研对话",
+            Self::SessionTitle => "会话标题生成",
+            Self::EvidenceExplain => "证据逐条解读",
+            Self::EvidenceAudit => "产物证据批量审计",
+            Self::FinancialCellExplain => "财报指标解读",
+            Self::WatchlistScan => "自选股异动快扫",
+        }
+    }
+
+    pub fn description(&self) -> &'static str {
+        match self {
+            Self::ResearchChat => {
+                "多轮推理、规划研究步骤并调用行情/财报/Python 沙箱等工具完成深度研报。"
+            }
+            Self::SessionTitle => "根据首轮提问自动提炼简洁中文会话标题，用于历史列表快速检索。",
+            Self::EvidenceExplain => "对单条研究证据进行口径解释、来源核验与可信度说明。",
+            Self::EvidenceAudit => "在产物面板中批量审计多条数据证据的一致性与风险点。",
+            Self::FinancialCellExplain => {
+                "解释财报表格中单个财务指标的计算口径、同环比变化与业务含义。"
+            }
+            Self::WatchlistScan => "批量扫描自选股近期行情变化与新闻异动，生成简明摘要与情绪标签。",
+        }
+    }
+
+    pub fn recommended_hint(&self) -> &'static str {
+        match self {
+            Self::ResearchChat => {
+                "推荐：支持严格工具调用 (Tool Calling) 与流式输出的主力推理模型。"
+            }
+            Self::SessionTitle => "推荐：低延迟轻量高速模型，仅需基础文本生成能力。",
+            Self::EvidenceExplain => "推荐：响应快的轻量模型，具备基础文本与 JSON 抽取稳定性。",
+            Self::EvidenceAudit => "推荐：结构化输出稳定的轻量模型，便于批量并发核验。",
+            Self::FinancialCellExplain => "推荐：低延迟轻量模型，能准确解释财务指标口径。",
+            Self::WatchlistScan => "推荐：低延迟轻量模型，适合多标的并发摘要扫描。",
+        }
+    }
+
+    pub fn is_lightweight(&self) -> bool {
+        !matches!(self, Self::ResearchChat)
+    }
+
+    pub fn default_role(&self) -> ModelRole {
+        match self {
+            Self::ResearchChat => ModelRole::Primary,
+            _ => ModelRole::Fast,
+        }
+    }
+}
+
+/// 单个工作分工所绑定的 `(profile_id, model)`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelTaskBinding {
+    pub profile_id: String,
+    pub model: String,
+}
+
+/// 持久化于 `<data_dir>/model_task_assignments.json` 的工作分工路由表。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelTaskAssignments {
+    #[serde(default)]
+    pub bindings: std::collections::BTreeMap<ModelTaskKind, ModelTaskBinding>,
+}
+
 /// 持久化于 `provider_configs.capabilities_json` 的多模型扩展元数据（绝不含明文 API Key）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LlmProviderProfileMeta {
@@ -145,6 +259,8 @@ pub struct LlmProviderProfileMeta {
     pub fast_model: Option<String>,
     #[serde(default)]
     pub anthropic_version: Option<String>,
+    #[serde(default)]
+    pub model_capabilities: std::collections::BTreeMap<String, ModelCapabilityConfig>,
 }
 
 /// 用户在设置页中管理的单个 API 供应方 Profile（可挂载多个自定义/拉取的模型 ID）。
@@ -162,6 +278,8 @@ pub struct LlmProviderProfile {
     pub is_fast: bool,
     pub fast_model: Option<String>,
     pub anthropic_version: Option<String>,
+    #[serde(default)]
+    pub model_capabilities: std::collections::BTreeMap<String, ModelCapabilityConfig>,
 }
 
 impl LlmProviderProfile {

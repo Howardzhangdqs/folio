@@ -126,9 +126,7 @@ pub async fn run_python_analysis(
         Err(err) => return Err(err.to_string()),
     };
 
-    let should_save = input
-        .save_artifact
-        .unwrap_or(!res.metrics.is_empty() || !res.tables.is_empty() || !res.series.is_empty());
+    let should_save = should_save_python_artifact(input.save_artifact);
 
     let mut artifact_ids = Vec::new();
     if should_save {
@@ -304,6 +302,10 @@ fn build_quant_markdown(
     md
 }
 
+fn should_save_python_artifact(save_artifact: Option<bool>) -> bool {
+    save_artifact.unwrap_or(true)
+}
+
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         return s.to_string();
@@ -311,4 +313,16 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     let mut out: String = s.chars().take(max_chars).collect();
     out.push_str("\n...[truncated]");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_save_python_artifact;
+
+    #[test]
+    fn python_artifact_saves_by_default_unless_opted_out() {
+        assert!(should_save_python_artifact(None));
+        assert!(should_save_python_artifact(Some(true)));
+        assert!(!should_save_python_artifact(Some(false)));
+    }
 }

@@ -595,6 +595,11 @@ fn sync_gpui_theme(cx: &mut App) {
         colors.drag_border = border_focus();
         colors.drop_target = accent_bg();
 
+        theme.radius = px(8.0);
+        theme.radius_lg = px(14.0);
+        theme.window_radius = px(12.0);
+        theme.shadow = true;
+
         theme.tokens = ThemeTokens::from(&theme.colors);
     }
 
@@ -1639,7 +1644,7 @@ impl MarkdownPlugin for ScrollableMarkdownTablePlugin {
 
         let mut table_box = div()
             .w_full()
-            .rounded_md()
+            .rounded_xl()
             .bg(bg_surface())
             .border_1()
             .border_color(border_subtle())

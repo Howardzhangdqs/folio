@@ -27,8 +27,8 @@ pub use fast_tasks::{
 pub use mock_backend::{MockAgentBackend, MockFaultMode};
 pub use models::{
     AgentError, AgentOutcome, AgentRequest, BudgetPolicy, ConnectionTestReport, LlmProviderConfig,
-    LlmProviderKind, LlmProviderProfile, LlmProviderProfileMeta, ModelRole, ToolOutput,
-    WorkspaceCommand,
+    LlmProviderKind, LlmProviderProfile, LlmProviderProfileMeta, ModelCapabilityConfig, ModelRole,
+    ModelTaskAssignments, ModelTaskBinding, ModelTaskKind, ToolOutput, WorkspaceCommand,
 };
 pub use output_store::{ToolOutputStore, sha256_hex};
 pub use rig_backend::{

@@ -819,17 +819,7 @@ impl AgentBackend for RigBackend {
 
         if let Ok(mut guard) = current_plan.lock() {
             for step in &mut guard.steps {
-                if stream_outcome.graceful_truncated {
-                    if matches!(
-                        step.status,
-                        PlanStepStatus::InProgress | PlanStepStatus::Pending
-                    ) {
-                        step.status = PlanStepStatus::Skipped;
-                        if step.detail.is_none() {
-                            step.detail = Some("受预算/上限约束提前收敛".to_string());
-                        }
-                    }
-                } else if edited {
+                if edited {
                     if matches!(step.status, PlanStepStatus::InProgress) {
                         step.status = PlanStepStatus::Done;
                     }
@@ -865,41 +855,6 @@ impl AgentBackend for RigBackend {
 pub(crate) struct StreamRunOutcome {
     pub(crate) final_text: String,
     pub(crate) usage: TokenUsage,
-    pub(crate) graceful_truncated: bool,
-}
-
-fn has_recoverable_research_state(
-    attempt_text: &str,
-    attempt_fallback: &str,
-    env: &ToolRuntimeEnv,
-) -> bool {
-    if !attempt_text.trim().is_empty() || !attempt_fallback.trim().is_empty() {
-        return true;
-    }
-    let has_arts = env
-        .created_artifact_ids
-        .lock()
-        .map(|g| !g.is_empty())
-        .unwrap_or(false);
-    let has_evs = env
-        .session_evidences
-        .lock()
-        .map(|g| !g.is_empty())
-        .unwrap_or(false);
-    has_arts || has_evs || env.tool_calls_used.load(Ordering::SeqCst) > 0
-}
-
-fn build_graceful_recovery_suffix(env: &ToolRuntimeEnv, reason: &str) -> String {
-    let art_count = env
-        .created_artifact_ids
-        .lock()
-        .map(|g| g.len())
-        .unwrap_or(0);
-    let ev_count = env.session_evidences.lock().map(|g| g.len()).unwrap_or(0);
-    let tools_used = env.tool_calls_used.load(Ordering::SeqCst);
-    format!(
-        "\n\n---\n**[优雅收敛说明]** {reason}。系统已保留本轮已完成的 {tools_used} 次工具调用、{ev_count} 条可核验数据证据与 {art_count} 份工作区产物，可在右侧 Artifacts 面板继续查看或基于现有进度追问。"
-    )
 }
 
 pub(crate) async fn drive_multi_turn_stream<F, S>(
@@ -992,35 +947,11 @@ where
                     }
 
                     if max_tok > 0 && attempt_usage.total_tokens > max_tok {
-                        if has_recoverable_research_state(&attempt_text, &attempt_fallback, env) {
-                            for (is_think, chunk) in think_splitter.finish() {
-                                if !chunk.is_empty() && !is_think {
-                                    attempt_text.push_str(&chunk);
-                                    let _ = events.send(AgentEvent::TextDelta(chunk));
-                                }
+                        for (is_think, chunk) in think_splitter.finish() {
+                            if !chunk.is_empty() && !is_think {
+                                attempt_text.push_str(&chunk);
+                                let _ = events.send(AgentEvent::TextDelta(chunk));
                             }
-                            let reason = format!(
-                                "已触及单轮 Token 预算上限 ({} / {})",
-                                attempt_usage.total_tokens, max_tok
-                            );
-                            let suffix = build_graceful_recovery_suffix(env, &reason);
-                            let _ = events.send(AgentEvent::StatusNotice(StatusNoticeEvent {
-                                stage: "graceful_recovery".to_string(),
-                                message: format!("{reason}，已保留已有产物与证据并收敛总结"),
-                                retry_attempt: None,
-                                retry_max_attempts: None,
-                            }));
-                            let _ = events.send(AgentEvent::TextDelta(suffix.clone()));
-                            let base = if !attempt_text.is_empty() {
-                                attempt_text
-                            } else {
-                                attempt_fallback
-                            };
-                            return Ok(StreamRunOutcome {
-                                final_text: format!("{base}{suffix}"),
-                                usage: attempt_usage,
-                                graceful_truncated: true,
-                            });
                         }
                         return Err(AgentError::BudgetOrContextExceeded(format!(
                             "token usage {} exceeded budget {}",
@@ -1068,42 +999,12 @@ where
                         continue 'run;
                     }
 
-                    // 多轮中途已有实质产出时遭遇可重试瞬断或 MaxTurns，保留前序研究结果并优雅收尾。
-                    let is_recoverable_midrun = attempt_had_output
-                        && (decision.retryable || matches!(err, PromptError::MaxTurns { .. }))
-                        && has_recoverable_research_state(&attempt_text, &attempt_fallback, env);
-
-                    if is_recoverable_midrun {
-                        for (is_think, chunk) in think_splitter.finish() {
-                            if !chunk.is_empty() && !is_think {
-                                attempt_text.push_str(&chunk);
-                                let _ = events.send(AgentEvent::TextDelta(chunk));
-                            }
+                    // 已产生部分输出/已调工具或不可重试错误时，不整轮重试也不伪装成功；刷出缓冲文本后直接返回错误。
+                    for (is_think, chunk) in think_splitter.finish() {
+                        if !chunk.is_empty() && !is_think {
+                            attempt_text.push_str(&chunk);
+                            let _ = events.send(AgentEvent::TextDelta(chunk));
                         }
-                        let reason = match &err {
-                            PromptError::MaxTurns { max_turns, .. } => {
-                                format!("已达最大轮次预算 ({max_turns} 轮)")
-                            }
-                            _ => format!("多轮推演中途遭遇上游限制或断流 ({err})"),
-                        };
-                        let suffix = build_graceful_recovery_suffix(env, &reason);
-                        let _ = events.send(AgentEvent::StatusNotice(StatusNoticeEvent {
-                            stage: "graceful_recovery".to_string(),
-                            message: format!("{reason}，已自动保留前序研究成果"),
-                            retry_attempt: None,
-                            retry_max_attempts: None,
-                        }));
-                        let _ = events.send(AgentEvent::TextDelta(suffix.clone()));
-                        let base = if !attempt_text.is_empty() {
-                            attempt_text
-                        } else {
-                            attempt_fallback
-                        };
-                        return Ok(StreamRunOutcome {
-                            final_text: format!("{base}{suffix}"),
-                            usage: attempt_usage,
-                            graceful_truncated: true,
-                        });
                     }
 
                     return Err(map_prompt_error(&err));
@@ -1132,7 +1033,6 @@ where
         return Ok(StreamRunOutcome {
             final_text,
             usage: attempt_usage,
-            graceful_truncated: false,
         });
     }
 }
@@ -1345,7 +1245,6 @@ mod tests {
         .unwrap();
 
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
-        assert!(!outcome.graceful_truncated);
         assert_eq!(outcome.final_text, "最终结论：NVDA 营收稳健。");
         assert_eq!(outcome.usage.total_tokens, 150);
 
@@ -1360,7 +1259,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stream_does_not_retry_after_partial_output_and_recovers_gracefully() {
+    async fn stream_does_not_retry_after_partial_output_and_returns_error() {
         let (env, req) = make_test_env_and_req("sess-partial-1", BudgetPolicy::default()).await;
         env.session_evidences.lock().unwrap().push(make_evidence(
             "NVDA",
@@ -1384,7 +1283,7 @@ mod tests {
         };
 
         let attempts_c = Arc::clone(&attempts);
-        let outcome = drive_multi_turn_stream(
+        let err = drive_multi_turn_stream(
             move || {
                 attempts_c.fetch_add(1, Ordering::SeqCst);
                 stream::iter(vec![
@@ -1401,23 +1300,34 @@ mod tests {
             policy,
         )
         .await
-        .unwrap();
+        .unwrap_err();
 
-        // 已输出部分文本后绝不重试，避免重复输出；且自动收敛保留已产出内容。
+        // 已输出部分文本后绝不重试，避免重复输出；且直接返回真实错误交由 UI 展示错误提示。
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
-        assert!(outcome.graceful_truncated);
-        assert!(outcome.final_text.contains("已获取 NVDA 现价。"));
-        assert!(outcome.final_text.contains("[优雅收敛说明]"));
+        assert!(matches!(err, AgentError::TimedOut(10)));
 
+        let mut saw_partial_text = false;
         let mut has_recovery_notice = false;
+        let mut saw_graceful_text = false;
         while let Ok(ev) = rx.try_recv() {
-            if let AgentEvent::StatusNotice(n) = ev
-                && n.stage == "graceful_recovery"
-            {
-                has_recovery_notice = true;
+            match ev {
+                AgentEvent::TextDelta(t) => {
+                    if t.contains("已获取 NVDA 现价。") {
+                        saw_partial_text = true;
+                    }
+                    if t.contains("[优雅收敛说明]") {
+                        saw_graceful_text = true;
+                    }
+                }
+                AgentEvent::StatusNotice(n) if n.stage == "graceful_recovery" => {
+                    has_recovery_notice = true;
+                }
+                _ => {}
             }
         }
-        assert!(has_recovery_notice);
+        assert!(saw_partial_text);
+        assert!(!has_recovery_notice);
+        assert!(!saw_graceful_text);
     }
 
     #[tokio::test]
@@ -1428,7 +1338,7 @@ mod tests {
         let attempts = Arc::new(AtomicU32::new(0));
 
         let attempts_c = Arc::clone(&attempts);
-        let res = drive_multi_turn_stream(
+        let err = drive_multi_turn_stream(
             move || {
                 attempts_c.fetch_add(1, Ordering::SeqCst);
                 let resp = PromptResponse::new("final summary", Default::default());
@@ -1444,15 +1354,14 @@ mod tests {
             RetryPolicy::default(),
         )
         .await
-        .unwrap();
+        .unwrap_err();
 
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
-        assert!(res.graceful_truncated);
-        assert!(res.final_text.contains("final summary"));
+        assert!(matches!(err, AgentError::Provider(_)));
     }
 
     #[tokio::test]
-    async fn token_budget_soft_warning_and_graceful_hard_limit() {
+    async fn token_budget_soft_warning_and_hard_limit_error() {
         let budget = BudgetPolicy {
             max_total_tokens: 100,
             ..BudgetPolicy::default()
@@ -1461,12 +1370,12 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
 
-        let outcome = drive_multi_turn_stream(
+        let err = drive_multi_turn_stream(
             || {
                 stream::iter(vec![
                     Ok(text_item("初步估值结论")),
                     Ok(completion_call_item(70, 20)), // 90 >= 85% 触发软告警
-                    Ok(completion_call_item(20, 10)), // 累计 120 > 100 触发硬阈值收敛
+                    Ok(completion_call_item(20, 10)), // 累计 120 > 100 触发硬阈值报错
                 ])
             },
             &req,
@@ -1476,20 +1385,31 @@ mod tests {
             RetryPolicy::default(),
         )
         .await
-        .unwrap();
+        .unwrap_err();
 
-        assert!(outcome.graceful_truncated);
-        assert!(outcome.final_text.contains("初步估值结论"));
-        assert!(outcome.final_text.contains("Token 预算上限"));
+        assert!(matches!(err, AgentError::BudgetOrContextExceeded(_)));
 
         let mut stages = Vec::new();
+        let mut saw_partial_text = false;
+        let mut saw_graceful_text = false;
         while let Ok(ev) = rx.try_recv() {
-            if let AgentEvent::StatusNotice(n) = ev {
-                stages.push(n.stage);
+            match ev {
+                AgentEvent::StatusNotice(n) => stages.push(n.stage),
+                AgentEvent::TextDelta(t) => {
+                    if t.contains("初步估值结论") {
+                        saw_partial_text = true;
+                    }
+                    if t.contains("[优雅收敛说明]") {
+                        saw_graceful_text = true;
+                    }
+                }
+                _ => {}
             }
         }
+        assert!(saw_partial_text);
+        assert!(!saw_graceful_text);
         assert!(stages.contains(&"budget_warning".to_string()));
-        assert!(stages.contains(&"graceful_recovery".to_string()));
+        assert!(!stages.contains(&"graceful_recovery".to_string()));
     }
 
     #[test]

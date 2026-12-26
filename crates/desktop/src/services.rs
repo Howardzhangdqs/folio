@@ -13,7 +13,8 @@ use tokio_util::sync::CancellationToken;
 use folio_agent::{
     AgentBackend, AgentError, AgentEvent, AgentOutcome, AgentRuntime, ApprovalDecision,
     ApprovalRequest, BudgetPolicy, ConnectionTestReport, KernelPromptContext, LlmProviderConfig,
-    LlmProviderKind, LlmProviderProfile, LlmProviderProfileMeta, MockAgentBackend, ModelRole,
+    LlmProviderKind, LlmProviderProfile, LlmProviderProfileMeta, MockAgentBackend,
+    ModelCapabilityConfig, ModelRole, ModelTaskAssignments, ModelTaskBinding, ModelTaskKind,
     RigBackend, SkillsRegistry, ToolOutputStore, WatchlistScanInputItem, WorkspaceCommand,
     audit_artifact_evidences_batch, audit_evidence_record, explain_evidence_item,
     explain_financial_cell, fetch_remote_models, generate_session_title, scan_watchlist_movers,
@@ -406,7 +407,9 @@ pub struct AppServices {
     pub db_path: PathBuf,
     sandbox_config_path: PathBuf,
     budget_config_path: PathBuf,
+    model_tasks_config_path: PathBuf,
     agent_budget: Mutex<BudgetPolicy>,
+    model_task_assignments: Mutex<ModelTaskAssignments>,
     pending_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>>,
     shutdown_cancel: CancellationToken,
 }
@@ -541,6 +544,11 @@ impl AppServices {
             .ok()
             .and_then(|raw| serde_json::from_str::<BudgetPolicy>(&raw).ok())
             .unwrap_or_default();
+        let model_tasks_config_path = data_dir.join("model_task_assignments.json");
+        let model_task_assignments = std::fs::read_to_string(&model_tasks_config_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<ModelTaskAssignments>(&raw).ok())
+            .unwrap_or_default();
         let sandbox = Arc::new(PythonSandbox::from_data_dir(&data_dir, sandbox_cfg)?);
         let output_store = Arc::new(ToolOutputStore::new(data_dir.join("tool_outputs")));
 
@@ -562,7 +570,9 @@ impl AppServices {
             db_path,
             sandbox_config_path,
             budget_config_path,
+            model_tasks_config_path,
             agent_budget: Mutex::new(agent_budget),
+            model_task_assignments: Mutex::new(model_task_assignments),
             pending_approvals: Arc::new(Mutex::new(HashMap::new())),
             shutdown_cancel: CancellationToken::new(),
         }))
@@ -770,6 +780,7 @@ impl AppServices {
             is_fast: meta.is_fast_default,
             fast_model: meta.fast_model,
             anthropic_version: meta.anthropic_version,
+            model_capabilities: meta.model_capabilities,
         }
     }
 
@@ -784,6 +795,27 @@ impl AppServices {
             .collect();
         if !out.iter().any(|p| p.kind == LlmProviderKind::MockDemo) {
             let has_primary = out.iter().any(|p| p.is_primary);
+            let mut mock_caps = std::collections::BTreeMap::new();
+            mock_caps.insert(
+                "folio-mock-analyst-v1".to_string(),
+                ModelCapabilityConfig {
+                    text_generation: true,
+                    streaming: true,
+                    tool_calling: true,
+                    fast_tasks: false,
+                    note: "离线演示主力".to_string(),
+                },
+            );
+            mock_caps.insert(
+                "folio-mock-fast-v1".to_string(),
+                ModelCapabilityConfig {
+                    text_generation: true,
+                    streaming: true,
+                    tool_calling: true,
+                    fast_tasks: true,
+                    note: "离线演示轻量".to_string(),
+                },
+            );
             out.push(LlmProviderProfile {
                 id: "mock-demo".to_string(),
                 kind: LlmProviderKind::MockDemo,
@@ -800,9 +832,165 @@ impl AppServices {
                 is_fast: !has_primary && !out.iter().any(|p| p.is_fast),
                 fast_model: Some("folio-mock-fast-v1".to_string()),
                 anthropic_version: None,
+                model_capabilities: mock_caps,
             });
         }
         out
+    }
+
+    pub fn model_task_assignments(&self) -> ModelTaskAssignments {
+        self.model_task_assignments
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    fn persist_model_task_assignments(
+        &self,
+        assignments: &ModelTaskAssignments,
+    ) -> Result<(), String> {
+        if let Some(parent) = self.model_tasks_config_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let body = serde_json::to_string_pretty(assignments).map_err(|e| e.to_string())?;
+        std::fs::write(&self.model_tasks_config_path, body).map_err(|e| e.to_string())
+    }
+
+    pub async fn load_llm_config_for_task(&self, task: ModelTaskKind) -> LlmProviderConfig {
+        let binding = self.model_task_assignments().bindings.get(&task).cloned();
+        if let Some(binding) = binding {
+            let profiles = self.list_llm_profiles().await;
+            if let Some(prof) = profiles.iter().find(|p| p.id == binding.profile_id) {
+                return prof.to_config(Some(&binding.model));
+            }
+        }
+        self.load_llm_config_for_role(task.default_role()).await
+    }
+
+    pub async fn assign_task_model(
+        &self,
+        task: ModelTaskKind,
+        profile_id: &str,
+        model: &str,
+    ) -> Result<ModelTaskAssignments, String> {
+        let model = model.trim();
+        if model.is_empty() {
+            return Err("模型 ID 不能为空".to_string());
+        }
+        let profiles = self.list_llm_profiles().await;
+        if !profiles.iter().any(|p| p.id == profile_id) {
+            return Err(format!("未找到供应方配置 `{profile_id}`"));
+        }
+        if task == ModelTaskKind::ResearchChat {
+            self.set_primary_llm_model(profile_id, model).await?;
+        }
+        let updated = {
+            let mut guard = self
+                .model_task_assignments
+                .lock()
+                .map_err(|_| "model_task_assignments lock poisoned".to_string())?;
+            guard.bindings.insert(
+                task,
+                ModelTaskBinding {
+                    profile_id: profile_id.to_string(),
+                    model: model.to_string(),
+                },
+            );
+            guard.clone()
+        };
+        self.persist_model_task_assignments(&updated)?;
+        Ok(updated)
+    }
+
+    pub async fn clear_task_model(
+        &self,
+        task: ModelTaskKind,
+    ) -> Result<ModelTaskAssignments, String> {
+        let updated = {
+            let mut guard = self
+                .model_task_assignments
+                .lock()
+                .map_err(|_| "model_task_assignments lock poisoned".to_string())?;
+            guard.bindings.remove(&task);
+            guard.clone()
+        };
+        self.persist_model_task_assignments(&updated)?;
+        Ok(updated)
+    }
+
+    pub async fn apply_model_to_all_lightweight_tasks(
+        &self,
+        profile_id: &str,
+        model: &str,
+    ) -> Result<ModelTaskAssignments, String> {
+        let model = model.trim();
+        if model.is_empty() {
+            return Err("模型 ID 不能为空".to_string());
+        }
+        self.set_fast_llm_model(profile_id, model).await?;
+        let updated = {
+            let mut guard = self
+                .model_task_assignments
+                .lock()
+                .map_err(|_| "model_task_assignments lock poisoned".to_string())?;
+            for task in ModelTaskKind::ALL {
+                if task.is_lightweight() {
+                    guard.bindings.insert(
+                        task,
+                        ModelTaskBinding {
+                            profile_id: profile_id.to_string(),
+                            model: model.to_string(),
+                        },
+                    );
+                }
+            }
+            guard.clone()
+        };
+        self.persist_model_task_assignments(&updated)?;
+        Ok(updated)
+    }
+
+    pub async fn update_model_capabilities(
+        &self,
+        profile_id: &str,
+        model: &str,
+        caps: ModelCapabilityConfig,
+    ) -> Result<LlmProviderProfile, String> {
+        let model = model.trim();
+        if model.is_empty() {
+            return Err("模型 ID 不能为空".to_string());
+        }
+        if profile_id == "mock-demo" {
+            return Err("内置离线演示模型能力为固定配置".to_string());
+        }
+        let dao = ProviderDao::new(&self.storage);
+        let rec = dao
+            .get(profile_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("未找到配置 `{profile_id}`"))?;
+        let mut prof = self.parse_profile_record(rec);
+        if !prof.models.iter().any(|m| m == model) {
+            prof.models.push(model.to_string());
+        }
+        prof.model_capabilities.insert(model.to_string(), caps);
+        let meta = LlmProviderProfileMeta {
+            models: prof.models,
+            is_fast_default: prof.is_fast,
+            fast_model: prof.fast_model,
+            anthropic_version: prof.anthropic_version,
+            model_capabilities: prof.model_capabilities,
+        };
+        let json_str = serde_json::to_string(&meta).map_err(|e| e.to_string())?;
+        dao.update_capabilities(profile_id, &json_str)
+            .await
+            .map_err(|e| e.to_string())?;
+        let updated_rec = dao
+            .get(profile_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("未找到配置 `{profile_id}`"))?;
+        Ok(self.parse_profile_record(updated_rec))
     }
 
     pub async fn load_llm_config_for_role(&self, role: ModelRole) -> LlmProviderConfig {
@@ -937,6 +1125,7 @@ impl AppServices {
                 clean_fast_model
             },
             anthropic_version: existing_meta.anthropic_version,
+            model_capabilities: existing_meta.model_capabilities,
         };
         let meta_json = serde_json::to_string(&meta).map_err(|e| e.to_string())?;
         let now = now_iso8601();
@@ -1021,6 +1210,7 @@ impl AppServices {
             is_fast_default: prof.is_fast,
             fast_model: prof.fast_model,
             anthropic_version: prof.anthropic_version,
+            model_capabilities: prof.model_capabilities,
         };
         if let Ok(json_str) = serde_json::to_string(&meta) {
             dao.update_capabilities(profile_id, &json_str)
@@ -1033,6 +1223,29 @@ impl AppServices {
         dao.set_default(ProviderCategory::Llm, profile_id)
             .await
             .map_err(|e| e.to_string())?;
+        // 若已为「主力投研对话」单独绑定模型，则同步更新，防止顶部快捷栏切换后被旧绑定覆盖。
+        let synced = {
+            let mut guard = self.model_task_assignments.lock().ok();
+            if let Some(ref mut assignments) = guard
+                && assignments
+                    .bindings
+                    .contains_key(&ModelTaskKind::ResearchChat)
+            {
+                assignments.bindings.insert(
+                    ModelTaskKind::ResearchChat,
+                    ModelTaskBinding {
+                        profile_id: profile_id.to_string(),
+                        model: model.to_string(),
+                    },
+                );
+                Some(assignments.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(updated) = synced {
+            let _ = self.persist_model_task_assignments(&updated);
+        }
         Ok(self.load_llm_config_for_role(ModelRole::Primary).await)
     }
 
@@ -1109,6 +1322,7 @@ impl AppServices {
             is_fast_default: true,
             fast_model: Some(model.to_string()),
             anthropic_version: prof.anthropic_version,
+            model_capabilities: prof.model_capabilities,
         };
         let json_str = serde_json::to_string(&meta).map_err(|e| e.to_string())?;
         dao.update_capabilities(profile_id, &json_str)
@@ -1234,8 +1448,9 @@ impl AppServices {
         test_provider_connection(&cfg, secret.as_ref()).await
     }
 
-    async fn run_fast_with_fallback<T, F, Fut>(
+    async fn run_task_with_fallback<T, F, Fut>(
         &self,
+        task: ModelTaskKind,
         cancel: &CancellationToken,
         mut op: F,
     ) -> Result<FastRoleRunResult<T>, AgentError>
@@ -1246,38 +1461,41 @@ impl AppServices {
         if cancel.is_cancelled() {
             return Err(AgentError::Cancelled);
         }
-        let fast_cfg = self.load_fast_llm_config().await;
-        let fast_secret = self.resolve_secret_for_config(&fast_cfg);
-        match op(fast_cfg.clone(), fast_secret, cancel.clone()).await {
+        let task_cfg = self.load_llm_config_for_task(task).await;
+        let task_secret = self.resolve_secret_for_config(&task_cfg);
+        match op(task_cfg.clone(), task_secret, cancel.clone()).await {
             Ok(value) => Ok(FastRoleRunResult {
                 value,
-                used_cfg: fast_cfg,
+                used_cfg: task_cfg,
                 fell_back_from: None,
             }),
             Err(err) => {
                 if !err.should_fallback_from_fast() || cancel.is_cancelled() {
                     return Err(err);
                 }
-                let primary_cfg = self.load_active_llm_config().await;
-                let same_target = primary_cfg.id == fast_cfg.id
-                    && primary_cfg.model == fast_cfg.model
-                    && primary_cfg.kind == fast_cfg.kind;
+                let primary_cfg = self
+                    .load_llm_config_for_task(ModelTaskKind::ResearchChat)
+                    .await;
+                let same_target = primary_cfg.id == task_cfg.id
+                    && primary_cfg.model == task_cfg.model
+                    && primary_cfg.kind == task_cfg.kind;
                 if same_target {
                     return Err(err);
                 }
                 tracing::warn!(
-                    fast_model = %fast_cfg.model,
+                    task = ?task,
+                    task_model = %task_cfg.model,
                     primary_model = %primary_cfg.model,
                     error_code = err.error_code(),
                     error = %err,
-                    "Fast model failed; falling back to Primary model"
+                    "Assigned task model failed; falling back to Primary research model"
                 );
                 let primary_secret = self.resolve_secret_for_config(&primary_cfg);
                 let value = op(primary_cfg.clone(), primary_secret, cancel.clone()).await?;
                 Ok(FastRoleRunResult {
                     value,
                     used_cfg: primary_cfg,
-                    fell_back_from: Some((fast_cfg.model, err.error_code().to_string())),
+                    fell_back_from: Some((task_cfg.model, err.error_code().to_string())),
                 })
             }
         }
@@ -1330,7 +1548,7 @@ impl AppServices {
 
         let art_title = art.title.clone();
         let res = self
-            .run_fast_with_fallback(&cancel, |cfg, secret, c| {
+            .run_task_with_fallback(ModelTaskKind::EvidenceExplain, &cancel, |cfg, secret, c| {
                 let ev_cloned = ev.clone();
                 let title_cloned = art_title.clone();
                 async move {
@@ -1421,7 +1639,9 @@ impl AppServices {
             return Ok((Vec::new(), Vec::new()));
         }
 
-        let fast_cfg = self.load_fast_llm_config().await;
+        let fast_cfg = self
+            .load_llm_config_for_task(ModelTaskKind::EvidenceAudit)
+            .await;
         let fast_secret = self.resolve_secret_for_config(&fast_cfg);
         let drafts = audit_artifact_evidences_batch(
             &fast_cfg,
@@ -1458,7 +1678,9 @@ impl AppServices {
 
         let mut failure_msgs = Vec::new();
         if !failed_items.is_empty() {
-            let primary_cfg = self.load_active_llm_config().await;
+            let primary_cfg = self
+                .load_llm_config_for_task(ModelTaskKind::ResearchChat)
+                .await;
             let can_fallback = !cancel.is_cancelled()
                 && (primary_cfg.id != fast_cfg.id
                     || primary_cfg.model != fast_cfg.model
@@ -1579,26 +1801,30 @@ impl AppServices {
         let hist_s = history_summary.to_string();
 
         let res = self
-            .run_fast_with_fallback(&cancel, |cfg, secret, c| {
-                let sym_c = sym_s.clone();
-                let metric_c = metric_s.clone();
-                let period_c = period_s.clone();
-                let value_c = value_s.clone();
-                let hist_c = hist_s.clone();
-                async move {
-                    explain_financial_cell(
-                        &cfg,
-                        secret.as_ref(),
-                        &sym_c,
-                        &metric_c,
-                        &period_c,
-                        &value_c,
-                        &hist_c,
-                        c,
-                    )
-                    .await
-                }
-            })
+            .run_task_with_fallback(
+                ModelTaskKind::FinancialCellExplain,
+                &cancel,
+                |cfg, secret, c| {
+                    let sym_c = sym_s.clone();
+                    let metric_c = metric_s.clone();
+                    let period_c = period_s.clone();
+                    let value_c = value_s.clone();
+                    let hist_c = hist_s.clone();
+                    async move {
+                        explain_financial_cell(
+                            &cfg,
+                            secret.as_ref(),
+                            &sym_c,
+                            &metric_c,
+                            &period_c,
+                            &value_c,
+                            &hist_c,
+                            c,
+                        )
+                        .await
+                    }
+                },
+            )
             .await
             .map_err(|e| format_agent_error_zh(&e))?;
 
@@ -1754,7 +1980,7 @@ impl AppServices {
             .map(|item| (item.symbol.clone(), item))
             .collect();
         let scan_res = self
-            .run_fast_with_fallback(&cancel, |cfg, secret, c| {
+            .run_task_with_fallback(ModelTaskKind::WatchlistScan, &cancel, |cfg, secret, c| {
                 let inputs = scan_inputs.clone();
                 async move { scan_watchlist_movers(&cfg, secret.as_ref(), inputs, c).await }
             })
@@ -1966,7 +2192,7 @@ impl AppServices {
         let prompt_owned = first_prompt.to_string();
         let symbol_owned = symbol.map(ToString::to_string);
         let title = match self
-            .run_fast_with_fallback(&cancel, |cfg, secret, c| {
+            .run_task_with_fallback(ModelTaskKind::SessionTitle, &cancel, |cfg, secret, c| {
                 let p = prompt_owned.clone();
                 let s = symbol_owned.clone();
                 async move {
@@ -2095,7 +2321,9 @@ impl AppServices {
         event_tx: mpsc::UnboundedSender<AgentEvent>,
         cancel: CancellationToken,
     ) -> Result<AgentOutcome, String> {
-        let provider = self.load_active_llm_config().await;
+        let provider = self
+            .load_llm_config_for_task(ModelTaskKind::ResearchChat)
+            .await;
         let watchlist = self
             .load_watchlist()
             .await
@@ -2617,9 +2845,11 @@ impl AppServices {
             workspace_rx: Arc::new(tokio::sync::Mutex::new(workspace_rx)),
             sandbox_config_path: temp_dir.join("sandbox_config.json"),
             budget_config_path: temp_dir.join("agent_budget.json"),
+            model_tasks_config_path: temp_dir.join("model_task_assignments.json"),
             data_dir: temp_dir,
             db_path,
             agent_budget: Mutex::new(BudgetPolicy::default()),
+            model_task_assignments: Mutex::new(ModelTaskAssignments::default()),
             pending_approvals: Arc::new(Mutex::new(HashMap::new())),
             shutdown_cancel: CancellationToken::new(),
         }))
@@ -3276,6 +3506,132 @@ mod tests {
             );
             assert!(!stored_copy.exists());
             assert!(svc.list_workspace_files().await.is_empty());
+        });
+
+        drop(rt);
+        drop(svc);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn model_task_assignments_and_capabilities_persist_and_route_accurately() {
+        let tmp = test_temp_dir("task-routing");
+        let svc = AppServices::for_test(tmp.clone()).unwrap();
+        let rt = Arc::clone(&svc.runtime);
+
+        rt.block_on(async {
+            svc.upsert_llm_profile(UpsertLlmProfileInput {
+                id: Some("gw".to_string()),
+                kind: LlmProviderKind::CustomOpenAi,
+                display_name: "Test GW".to_string(),
+                base_url: Some("https://example.com/v1".to_string()),
+                default_model: "deepseek-flash".to_string(),
+                models: vec!["deepseek-flash".to_string(), "qwen4".to_string()],
+                api_key: Some("sk-test-routing-0000".to_string()),
+                set_as_primary: true,
+                set_as_fast: false,
+                fast_model: None,
+            })
+            .await
+            .unwrap();
+
+            // 1. 更新单模型能力标签并确认写入 SQLite 后可回读
+            let caps = ModelCapabilityConfig {
+                text_generation: true,
+                streaming: true,
+                tool_calling: false,
+                fast_tasks: true,
+                note: "高速轻量".to_string(),
+            };
+            let updated_prof = svc
+                .update_model_capabilities("gw", "qwen4", caps.clone())
+                .await
+                .unwrap();
+            assert_eq!(updated_prof.model_capabilities.get("qwen4"), Some(&caps));
+
+            // 2. 分别给主力对话与标题生成指定不同模型，验证路由独立生效
+            svc.assign_task_model(ModelTaskKind::ResearchChat, "gw", "deepseek-flash")
+                .await
+                .unwrap();
+            svc.assign_task_model(ModelTaskKind::SessionTitle, "gw", "qwen4")
+                .await
+                .unwrap();
+            assert_eq!(
+                svc.load_llm_config_for_task(ModelTaskKind::ResearchChat)
+                    .await
+                    .model,
+                "deepseek-flash"
+            );
+            assert_eq!(
+                svc.load_llm_config_for_task(ModelTaskKind::SessionTitle)
+                    .await
+                    .model,
+                "qwen4"
+            );
+
+            // 3. 确认持久化 JSON 文件存在且可反序列化
+            let saved_raw = std::fs::read_to_string(&svc.model_tasks_config_path).unwrap();
+            let parsed: ModelTaskAssignments = serde_json::from_str(&saved_raw).unwrap();
+            assert_eq!(
+                parsed
+                    .bindings
+                    .get(&ModelTaskKind::SessionTitle)
+                    .map(|b| b.model.as_str()),
+                Some("qwen4")
+            );
+
+            // 4. 清除单任务绑定后回退到默认角色
+            svc.clear_task_model(ModelTaskKind::SessionTitle)
+                .await
+                .unwrap();
+            assert_eq!(
+                svc.load_llm_config_for_task(ModelTaskKind::SessionTitle)
+                    .await
+                    .model,
+                "deepseek-flash"
+            );
+
+            // 5. 一键应用到全部 5 个轻量分工
+            let all_light = svc
+                .apply_model_to_all_lightweight_tasks("gw", "qwen4")
+                .await
+                .unwrap();
+            for task in ModelTaskKind::ALL {
+                if task.is_lightweight() {
+                    assert_eq!(
+                        all_light.bindings.get(&task).map(|b| b.model.as_str()),
+                        Some("qwen4")
+                    );
+                    assert_eq!(svc.load_llm_config_for_task(task).await.model, "qwen4");
+                }
+            }
+
+            // 6. set_primary_llm_model 应同步更新已存在的 ResearchChat 绑定
+            svc.set_primary_llm_model("gw", "qwen4").await.unwrap();
+            assert_eq!(
+                svc.load_llm_config_for_task(ModelTaskKind::ResearchChat)
+                    .await
+                    .model,
+                "qwen4"
+            );
+
+            // 7. 重新保存 profile 时不得冲掉已有 model_capabilities
+            let after_save = svc
+                .upsert_llm_profile(UpsertLlmProfileInput {
+                    id: Some("gw".to_string()),
+                    kind: LlmProviderKind::CustomOpenAi,
+                    display_name: "Test GW Updated".to_string(),
+                    base_url: Some("https://example.com/v1".to_string()),
+                    default_model: "deepseek-flash".to_string(),
+                    models: vec!["deepseek-flash".to_string(), "qwen4".to_string()],
+                    api_key: None,
+                    set_as_primary: true,
+                    set_as_fast: true,
+                    fast_model: Some("qwen4".to_string()),
+                })
+                .await
+                .unwrap();
+            assert_eq!(after_save.model_capabilities.get("qwen4"), Some(&caps));
         });
 
         drop(rt);

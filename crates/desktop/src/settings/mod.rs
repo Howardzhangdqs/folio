@@ -16,7 +16,7 @@ use gpui_kit::{
 
 use folio_agent::{
     BudgetPolicy, ConnectionTestReport, LlmProviderConfig, LlmProviderKind, LlmProviderProfile,
-    ModelRole, ResearchSkill,
+    ModelCapabilityConfig, ModelRole, ModelTaskAssignments, ModelTaskKind, ResearchSkill,
 };
 use folio_credentials::{CredentialBackendMode, CredentialStatus};
 use folio_finance::ProviderCapabilities;
@@ -29,6 +29,7 @@ use crate::theme;
 pub enum SettingsCategory {
     General,
     AiProviders,
+    ModelWorkbench,
     MarketData,
     Sandbox,
     Agent,
@@ -39,7 +40,8 @@ impl SettingsCategory {
     pub fn label(&self) -> &'static str {
         match self {
             Self::General => "通用与工作区",
-            Self::AiProviders => "AI 模型配置",
+            Self::AiProviders => "模型设置",
+            Self::ModelWorkbench => "工作分工",
             Self::MarketData => "行情数据源",
             Self::Sandbox => "计算沙箱",
             Self::Agent => "智能体策略",
@@ -51,6 +53,7 @@ impl SettingsCategory {
         match self {
             Self::General => IconName::Settings,
             Self::AiProviders => IconName::SlidersHorizontal,
+            Self::ModelWorkbench => IconName::Activity,
             Self::MarketData => IconName::Database,
             Self::Sandbox => IconName::Layers,
             Self::Agent => IconName::Cpu,
@@ -58,9 +61,10 @@ impl SettingsCategory {
         }
     }
 
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::General,
         Self::AiProviders,
+        Self::ModelWorkbench,
         Self::MarketData,
         Self::Sandbox,
         Self::Agent,
@@ -92,6 +96,9 @@ pub struct SettingsViewProps<'a> {
     pub llm_testing: bool,
     pub llm_test_report: Option<&'a ConnectionTestReport>,
     pub llm_status_msg: Option<&'a str>,
+    pub model_task_assignments: &'a ModelTaskAssignments,
+    pub selected_workbench_task: ModelTaskKind,
+    pub workbench_status_msg: Option<&'a str>,
     pub credential_status: &'a CredentialStatus,
     pub db_path: &'a str,
     pub sandbox_status: &'a RuntimeStatus,
@@ -105,7 +112,12 @@ pub struct SettingsViewProps<'a> {
 
 pub type UpdateSandboxCfgCb = std::rc::Rc<Box<dyn Fn(SandboxConfig, &mut App)>>;
 pub type UpdateBudgetCfgCb = std::rc::Rc<Box<dyn Fn(BudgetPolicy, &mut App)>>;
-pub type AssignRoleCb = std::rc::Rc<Box<dyn Fn(String, String, ModelRole, &mut App)>>;
+pub type ToggleCapabilityCb =
+    std::rc::Rc<Box<dyn Fn(String, String, ModelCapabilityConfig, &mut App)>>;
+pub type SelectTaskCb = std::rc::Rc<Box<dyn Fn(ModelTaskKind, &mut App)>>;
+pub type AssignTaskModelCb = std::rc::Rc<Box<dyn Fn(ModelTaskKind, String, String, &mut App)>>;
+pub type ClearTaskModelCb = std::rc::Rc<Box<dyn Fn(ModelTaskKind, &mut App)>>;
+pub type ApplyAllLightCb = std::rc::Rc<Box<dyn Fn(String, String, &mut App)>>;
 pub type WinAppCb = Box<dyn Fn(&mut Window, &mut App)>;
 pub type StrWinAppRcCb = std::rc::Rc<Box<dyn Fn(String, &mut Window, &mut App)>>;
 pub type KindWinAppRcCb = std::rc::Rc<Box<dyn Fn(LlmProviderKind, &mut Window, &mut App)>>;
@@ -120,10 +132,19 @@ pub struct AiSettingsCallbacks {
     pub on_add_custom_model: WinAppCb,
     pub on_add_fetched_model: StrWinAppRcCb,
     pub on_remove_model: StrAppRcCb,
-    pub on_assign_role: AssignRoleCb,
+    pub on_toggle_model_capability: ToggleCapabilityCb,
+    pub on_open_workbench: Box<dyn Fn(&mut App)>,
     pub on_save_profile: SaveProfileCb,
     pub on_test_connection: Box<dyn Fn(&mut App)>,
     pub on_delete_profile: WinAppCb,
+}
+
+pub struct ModelWorkbenchCallbacks {
+    pub on_select_task: SelectTaskCb,
+    pub on_assign_task_model: AssignTaskModelCb,
+    pub on_clear_task_model: ClearTaskModelCb,
+    pub on_apply_all_lightweight: ApplyAllLightCb,
+    pub on_open_model_settings: Box<dyn Fn(&mut App)>,
 }
 
 pub struct MarketSettingsCallbacks {
@@ -149,6 +170,7 @@ pub fn render_settings_view(
     on_select_category: impl Fn(SettingsCategory, &mut App) + Clone + 'static,
     on_set_theme_mode: impl Fn(ThemeMode, &mut App) + Clone + 'static,
     ai_cbs: AiSettingsCallbacks,
+    workbench_cbs: ModelWorkbenchCallbacks,
     market_cbs: MarketSettingsCallbacks,
     sandbox_cbs: SandboxSettingsCallbacks,
     agent_cbs: AgentSettingsCallbacks,
@@ -182,7 +204,7 @@ pub fn render_settings_view(
                 .id(("set-cat", idx))
                 .px_3()
                 .py_2()
-                .rounded_md()
+                .rounded_lg()
                 .cursor_pointer()
                 .bg(if is_sel {
                     theme::accent_bg()
@@ -240,7 +262,7 @@ pub fn render_settings_view(
         div()
             .mt_auto()
             .p_2p5()
-            .rounded_md()
+            .rounded_lg()
             .bg(theme::bg_surface())
             .border_1()
             .border_color(theme::border_subtle())
@@ -267,7 +289,7 @@ pub fn render_settings_view(
             let cb_light = on_set_theme_mode;
             let theme_card = div()
                 .p_4()
-                .rounded_lg()
+                .rounded_xl()
                 .bg(theme::bg_surface())
                 .border_1()
                 .border_color(theme::border_subtle())
@@ -312,6 +334,9 @@ pub fn render_settings_view(
         SettingsCategory::AiProviders => {
             content = content.child(render_ai_providers_section(&props, ai_cbs));
         }
+        SettingsCategory::ModelWorkbench => {
+            content = content.child(render_model_workbench_section(&props, workbench_cbs));
+        }
         SettingsCategory::MarketData => {
             let on_verify_fmp = market_cbs.on_verify_fmp;
             let on_switch_mock_data = market_cbs.on_switch_mock_data;
@@ -324,7 +349,7 @@ pub fn render_settings_view(
                 .child(
                     div()
                         .p_4()
-                        .rounded_lg()
+                        .rounded_xl()
                         .bg(theme::bg_surface())
                         .border_1()
                         .border_color(theme::border_subtle())
@@ -385,7 +410,7 @@ pub fn render_settings_view(
             content = content.child(
                 div()
                     .p_4()
-                    .rounded_lg()
+                    .rounded_xl()
                     .bg(theme::bg_surface())
                     .border_1()
                     .border_color(theme::border_subtle())
@@ -481,7 +506,7 @@ pub fn render_settings_view(
 
             let runtime_card = div()
                 .p_4()
-                .rounded_lg()
+                .rounded_xl()
                 .bg(theme::bg_surface())
                 .border_1()
                 .border_color(theme::border_subtle())
@@ -503,7 +528,7 @@ pub fn render_settings_view(
                             div()
                                 .px_2()
                                 .py_0p5()
-                                .rounded_sm()
+                                .rounded_full()
                                 .bg(theme::bg_elevated())
                                 .border_1()
                                 .border_color(theme::border_subtle())
@@ -603,7 +628,7 @@ pub fn render_settings_view(
                         .id(("sbx-mem", mb))
                         .px_2p5()
                         .py_1()
-                        .rounded_md()
+                        .rounded_lg()
                         .cursor_pointer()
                         .bg(if active {
                             theme::accent_bg()
@@ -648,7 +673,7 @@ pub fn render_settings_view(
                         .id(("sbx-timeout", secs as usize))
                         .px_2p5()
                         .py_1()
-                        .rounded_md()
+                        .rounded_lg()
                         .cursor_pointer()
                         .bg(if active {
                             theme::accent_bg()
@@ -688,7 +713,7 @@ pub fn render_settings_view(
 
             let policy_card = div()
                 .p_4()
-                .rounded_lg()
+                .rounded_xl()
                 .bg(theme::bg_surface())
                 .border_1()
                 .border_color(theme::border_subtle())
@@ -707,7 +732,7 @@ pub fn render_settings_view(
                         .id("btn-sbx-toggle-approval")
                         .px_3()
                         .py_2()
-                        .rounded_md()
+                        .rounded_lg()
                         .cursor_pointer()
                         .bg(theme::bg_root())
                         .border_1()
@@ -774,7 +799,7 @@ pub fn render_settings_view(
 
             let mut card = div()
                 .p_4()
-                .rounded_lg()
+                .rounded_xl()
                 .bg(theme::bg_surface())
                 .border_1()
                 .border_color(theme::border_subtle())
@@ -845,7 +870,7 @@ fn theme_option_card(
         .flex_1()
         .min_w(px(220.0))
         .p_3()
-        .rounded_lg()
+        .rounded_xl()
         .cursor_pointer()
         .bg(if selected {
             theme::accent_bg()
@@ -944,7 +969,7 @@ fn section_header(title: &str, subtitle: &str) -> impl IntoElement {
 fn info_card(title: &str, body: String) -> impl IntoElement {
     div()
         .p_3p5()
-        .rounded_lg()
+        .rounded_xl()
         .bg(theme::bg_surface())
         .border_1()
         .border_color(theme::border_subtle())
@@ -969,7 +994,7 @@ fn info_card(title: &str, body: String) -> impl IntoElement {
 fn info_card_mono(title: &str, body: String) -> impl IntoElement {
     div()
         .p_3p5()
-        .rounded_lg()
+        .rounded_xl()
         .bg(theme::bg_surface())
         .border_1()
         .border_color(theme::border_subtle())
@@ -1022,15 +1047,543 @@ fn check_row(label: &str, ok: bool, detail: &str) -> impl IntoElement {
         )
 }
 
+fn capability_badge(label: &'static str, active: bool) -> gpui_kit::Div {
+    div()
+        .flex_shrink_0()
+        .px_2()
+        .py_0p5()
+        .rounded_full()
+        .border_1()
+        .border_color(if active {
+            theme::border_focus()
+        } else {
+            theme::border_subtle()
+        })
+        .bg(if active {
+            theme::accent_bg()
+        } else {
+            theme::bg_root()
+        })
+        .text_xs()
+        .text_color(if active {
+            theme::accent_text()
+        } else {
+            theme::text_muted()
+        })
+        .child(label)
+}
+
+fn short_profile_name(raw: &str) -> String {
+    raw.trim_end_matches(" (No Key)")
+        .replace("Mock Research Demo", "Mock Demo")
+}
+
+fn resolve_task_effective_model(
+    props: &SettingsViewProps<'_>,
+    task: ModelTaskKind,
+) -> (String, String, String, bool) {
+    if let Some(binding) = props.model_task_assignments.bindings.get(&task)
+        && let Some(prof) = props
+            .llm_profiles
+            .iter()
+            .find(|p| p.id == binding.profile_id)
+    {
+        return (
+            prof.id.clone(),
+            short_profile_name(&prof.display_name),
+            binding.model.clone(),
+            true,
+        );
+    }
+    let fallback_cfg = match task.default_role() {
+        ModelRole::Primary => props.active_primary_llm,
+        ModelRole::Fast => props.active_fast_llm.or(props.active_primary_llm),
+    };
+    if let Some(c) = fallback_cfg {
+        return (
+            c.id.clone(),
+            short_profile_name(&c.display_name),
+            c.model.clone(),
+            false,
+        );
+    }
+    (
+        "mock-demo".to_string(),
+        "Mock Demo".to_string(),
+        "folio-mock-analyst-v1".to_string(),
+        false,
+    )
+}
+
+fn render_model_workbench_section(
+    props: &SettingsViewProps<'_>,
+    cbs: ModelWorkbenchCallbacks,
+) -> gpui_kit::Div {
+    let selected_task = props.selected_workbench_task;
+    let on_open_model_settings = cbs.on_open_model_settings;
+
+    let mut content = div().flex().flex_col().gap_3();
+    content = content.child(
+        div()
+            .flex()
+            .flex_wrap()
+            .items_start()
+            .justify_between()
+            .gap_3()
+            .child(section_header(
+                "工作分工 (按任务选择模型)",
+                "左侧为 Folio 的各项 AI 工作内容，右侧从「模型设置」中已配置好的模型里选择；点击即刻生效并持久化。",
+            ))
+            .child(
+                Button::new("btn-wb-goto-settings")
+                    .compact()
+                    .secondary()
+                    .label("去模型设置配置模型 →")
+                    .on_click(move |_, _, cx| on_open_model_settings(cx)),
+            ),
+    );
+
+    // 左栏：具体工作内容列表
+    let mut task_list = div()
+        .rounded_xl()
+        .bg(theme::bg_surface())
+        .border_1()
+        .border_color(theme::border_subtle())
+        .overflow_hidden()
+        .flex()
+        .flex_col();
+
+    let total_tasks = ModelTaskKind::ALL.len();
+    for (idx, task) in ModelTaskKind::ALL.into_iter().enumerate() {
+        let is_selected = task == selected_task;
+        let (_, prof_name, model_id, is_explicit) = resolve_task_effective_model(props, task);
+        let cb_sel = cbs.on_select_task.clone();
+
+        task_list = task_list.child(
+            div()
+                .id(("wb-task-row", idx))
+                .w_full()
+                .px_3()
+                .py_2p5()
+                .cursor_pointer()
+                .bg(if is_selected {
+                    theme::accent_bg()
+                } else {
+                    theme::bg_surface()
+                })
+                .border_1()
+                .border_color(if is_selected {
+                    theme::border_focus()
+                } else {
+                    theme::bg_surface()
+                })
+                .when(!is_selected && idx + 1 < total_tasks, |el| {
+                    el.border_b_1().border_color(theme::border_subtle())
+                })
+                .hover(|s| {
+                    s.bg(if is_selected {
+                        theme::accent_bg()
+                    } else {
+                        theme::bg_hover()
+                    })
+                })
+                .active(|s| s.bg(theme::bg_active_tab()))
+                .on_click(move |_, _, cx| cb_sel(task, cx))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_primary())
+                                .truncate()
+                                .child(task.label()),
+                        )
+                        .child(role_badge(
+                            if is_explicit {
+                                "已指定"
+                            } else {
+                                "跟随默认"
+                            },
+                            is_explicit,
+                        )),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_family(theme::mono_font())
+                        .text_color(if is_selected {
+                            theme::accent_text()
+                        } else {
+                            theme::text_secondary()
+                        })
+                        .truncate()
+                        .child(format!("{prof_name} · {model_id}")),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .truncate()
+                        .child(task.description()),
+                ),
+        );
+    }
+
+    let left_col = div()
+        .w(px(300.0))
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(field_label("具体工作内容"))
+        .child(task_list);
+
+    // 右栏：从「模型设置」中已配置好的模型中选择
+    let (cur_pid, cur_pname, cur_model, cur_explicit) =
+        resolve_task_effective_model(props, selected_task);
+    let cb_clear = cbs.on_clear_task_model.clone();
+    let cb_apply_all = cbs.on_apply_all_lightweight.clone();
+    let cur_pid_all = cur_pid.clone();
+    let cur_model_all = cur_model.clone();
+
+    let mut right_header = div()
+        .p_4()
+        .rounded_xl()
+        .bg(theme::bg_surface())
+        .border_1()
+        .border_color(theme::border_subtle())
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_primary())
+                                .child(selected_task.label()),
+                        )
+                        .child(role_badge(
+                            if selected_task.is_lightweight() {
+                                "轻量分工"
+                            } else {
+                                "主力分工"
+                            },
+                            !selected_task.is_lightweight(),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .when(cur_explicit, |el| {
+                            let cb_clear_c = cb_clear.clone();
+                            el.child(
+                                Button::new("btn-wb-clear-task")
+                                    .compact()
+                                    .secondary()
+                                    .label("恢复默认")
+                                    .on_click(move |_, _, cx| cb_clear_c(selected_task, cx)),
+                            )
+                        })
+                        .when(selected_task.is_lightweight(), |el| {
+                            let cb_all_c = cb_apply_all.clone();
+                            let p_c = cur_pid_all.clone();
+                            let m_c = cur_model_all.clone();
+                            el.child(
+                                Button::new("btn-wb-apply-all-light")
+                                    .compact()
+                                    .secondary()
+                                    .label("应用到全部轻量分工")
+                                    .on_click(move |_, _, cx| {
+                                        cb_all_c(p_c.clone(), m_c.clone(), cx);
+                                    }),
+                            )
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme::text_secondary())
+                .child(selected_task.description()),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme::text_muted())
+                .child(selected_task.recommended_hint()),
+        )
+        .child(
+            div()
+                .pt_1p5()
+                .border_t_1()
+                .border_color(theme::border_subtle())
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(field_label("当前生效模型"))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_family(theme::mono_font())
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::accent_text())
+                        .child(format!("{cur_pname} · {cur_model}")),
+                )
+                .child(role_badge(
+                    if cur_explicit {
+                        "已指定"
+                    } else {
+                        "跟随默认"
+                    },
+                    cur_explicit,
+                )),
+        );
+
+    if let Some(msg) = props.workbench_status_msg {
+        right_header = right_header.child(
+            div()
+                .px_2p5()
+                .py_1p5()
+                .rounded_lg()
+                .bg(theme::bg_root())
+                .border_1()
+                .border_color(theme::border_subtle())
+                .text_xs()
+                .text_color(theme::text_secondary())
+                .child(msg.to_string()),
+        );
+    }
+
+    let mut groups_col = div().flex().flex_col().gap_2p5();
+    for (p_idx, prof) in props.llm_profiles.iter().enumerate() {
+        let mut model_cards = div().flex().flex_col();
+        let m_count = prof.models.len();
+        for (m_idx, model_id) in prof.models.iter().enumerate() {
+            let is_active = cur_pid == prof.id && cur_model == *model_id;
+            let caps = prof.model_capabilities.get(model_id);
+            let cb_assign = cbs.on_assign_task_model.clone();
+            let pid_c = prof.id.clone();
+            let mid_c = model_id.clone();
+
+            let mut badges = div().flex().flex_wrap().items_center().gap_1();
+            if let Some(c) = caps {
+                if c.text_generation {
+                    badges = badges.child(capability_badge("文本生成", true));
+                }
+                if c.streaming {
+                    badges = badges.child(capability_badge("流式", true));
+                }
+                if c.tool_calling {
+                    badges = badges.child(capability_badge("工具调用", true));
+                }
+                if c.fast_tasks {
+                    badges = badges.child(capability_badge("轻量高速", true));
+                }
+                if !c.text_generation && !c.streaming && !c.tool_calling && !c.fast_tasks {
+                    badges = badges.child(capability_badge("未标注能力", false));
+                }
+            } else {
+                badges = badges.child(capability_badge("未检测/未标注", false));
+            }
+
+            model_cards = model_cards.child(
+                div()
+                    .id(("wb-model-card", p_idx * 1000 + m_idx))
+                    .w_full()
+                    .px_3()
+                    .py_2p5()
+                    .cursor_pointer()
+                    .bg(if is_active {
+                        theme::accent_bg()
+                    } else {
+                        theme::bg_root()
+                    })
+                    .when(m_idx + 1 < m_count, |el| {
+                        el.border_b_1().border_color(theme::border_subtle())
+                    })
+                    .hover(|s| {
+                        s.bg(if is_active {
+                            theme::accent_bg()
+                        } else {
+                            theme::bg_hover()
+                        })
+                    })
+                    .active(|s| s.bg(theme::bg_active_tab()))
+                    .on_click(move |_, _, cx| {
+                        cb_assign(selected_task, pid_c.clone(), mid_c.clone(), cx);
+                    })
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(180.0))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_family(theme::mono_font())
+                                    .font_weight(if is_active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(theme::text_primary())
+                                    .child(model_id.clone()),
+                            )
+                            .child(badges),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px_2p5()
+                            .py_1()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(if is_active {
+                                theme::border_focus()
+                            } else {
+                                theme::border_subtle()
+                            })
+                            .bg(if is_active {
+                                theme::accent_bg()
+                            } else {
+                                theme::button_surface()
+                            })
+                            .text_xs()
+                            .font_weight(if is_active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if is_active {
+                                theme::accent_text()
+                            } else {
+                                theme::text_secondary()
+                            })
+                            .child(if is_active {
+                                "✓ 当前分工已选用"
+                            } else {
+                                "选择用于此分工"
+                            }),
+                    ),
+            );
+        }
+
+        groups_col = groups_col.child(
+            div()
+                .rounded_xl()
+                .bg(theme::bg_surface())
+                .border_1()
+                .border_color(theme::border_subtle())
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .bg(theme::bg_elevated())
+                        .border_b_1()
+                        .border_color(theme::border_subtle())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_primary())
+                                .child(short_profile_name(&prof.display_name)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .child(prof.kind.protocol_label()),
+                        ),
+                )
+                .child(model_cards),
+        );
+    }
+
+    let right_col = div()
+        .flex_1()
+        .min_w(px(360.0))
+        .flex()
+        .flex_col()
+        .gap_2p5()
+        .child(right_header)
+        .child(field_label("从「模型设置」已配置的模型中选择"))
+        .child(groups_col);
+
+    content = content.child(
+        div()
+            .flex()
+            .flex_wrap()
+            .items_start()
+            .gap_3()
+            .child(left_col)
+            .child(right_col),
+    );
+    content
+}
+
 fn render_ai_providers_section(
     props: &SettingsViewProps<'_>,
     cbs: AiSettingsCallbacks,
 ) -> gpui_kit::Div {
     let mut content = div().flex().flex_col().gap_3();
-    content = content.child(section_header(
-        "AI 模型配置与双角色路由 (BYOK)",
-        "分别指定「主力投研」与「轻量高速」模型角色；所有 API Key 仅保存于系统凭据库。",
-    ));
+    let on_open_workbench = cbs.on_open_workbench;
+    content = content.child(
+        div()
+            .flex()
+            .flex_wrap()
+            .items_start()
+            .justify_between()
+            .gap_3()
+            .child(section_header(
+                "模型设置 (接入与功能配置)",
+                "接入 API 供应方、挂载模型并标注其功能能力标签；完成配置后可在「工作分工」面板为每项工作选择模型。",
+            ))
+            .child(
+                Button::new("btn-ai-goto-workbench")
+                    .compact()
+                    .secondary()
+                    .label("前往工作分工 →")
+                    .on_click(move |_, _, cx| on_open_workbench(cx)),
+            ),
+    );
 
     // 1. 紧凑双角色路由摘要条
     let primary_label = props
@@ -1076,7 +1629,7 @@ fn render_ai_providers_section(
     // 2. 左栏：已配置供应方列表
     let on_new_profile = cbs.on_new_profile;
     let mut profiles_list = div()
-        .rounded_lg()
+        .rounded_xl()
         .bg(theme::bg_surface())
         .border_1()
         .border_color(theme::border_subtle())
@@ -1221,7 +1774,7 @@ fn render_ai_providers_section(
                 .id(("llm-proto", idx))
                 .px_2p5()
                 .py_1()
-                .rounded_md()
+                .rounded_lg()
                 .cursor_pointer()
                 .text_xs()
                 .font_weight(if is_sel {
@@ -1276,7 +1829,7 @@ fn render_ai_providers_section(
         .map(|c| (c.id.as_str(), c.model.as_str()));
 
     let mut mounted_models_list = div()
-        .rounded_md()
+        .rounded_lg()
         .bg(theme::bg_root())
         .border_1()
         .border_color(theme::border_subtle())
@@ -1307,15 +1860,10 @@ fn render_ai_providers_section(
                         props.editing_profile_id.unwrap_or_default(),
                         model_id.as_str(),
                     ));
-            let profile_id_for_role = props.editing_profile_id.unwrap_or_default().to_string();
-            let m_primary = model_id.clone();
-            let m_fast = model_id.clone();
+            let m_cap_id = model_id.clone();
             let m_remove = model_id.clone();
-            let cb_assign_primary = cbs.on_assign_role.clone();
-            let cb_assign_fast = cbs.on_assign_role.clone();
             let cb_remove = cbs.on_remove_model.clone();
-            let p_for_primary = profile_id_for_role.clone();
-            let p_for_fast = profile_id_for_role;
+            let p_for_cap = props.editing_profile_id.unwrap_or_default().to_string();
 
             let mut row = div()
                 .id(("mounted-model-row", m_idx))
@@ -1355,56 +1903,65 @@ fn render_ai_providers_section(
                 );
 
             let mut actions = div().flex_shrink_0().flex().items_center().gap_1();
-            if is_editing_existing {
-                actions = actions
-                    .child(
+            if is_editing_existing && !is_mock_profile {
+                let editing_prof = props
+                    .llm_profiles
+                    .iter()
+                    .find(|p| Some(p.id.as_str()) == props.editing_profile_id);
+                let cur_caps = editing_prof
+                    .and_then(|p| p.model_capabilities.get(model_id))
+                    .cloned()
+                    .unwrap_or_default();
+                let cap_defs: [(&'static str, bool, u8); 4] = [
+                    ("文本生成", cur_caps.text_generation, 0),
+                    ("流式", cur_caps.streaming, 1),
+                    ("工具调用", cur_caps.tool_calling, 2),
+                    ("轻量高速", cur_caps.fast_tasks, 3),
+                ];
+                let mut cap_row = div().flex().flex_wrap().items_center().gap_1();
+                for (label, enabled, bit) in cap_defs {
+                    let cb_cap = cbs.on_toggle_model_capability.clone();
+                    let pid_cap = p_for_cap.clone();
+                    let mid_cap = m_cap_id.clone();
+                    let mut next_caps = cur_caps.clone();
+                    match bit {
+                        0 => next_caps.text_generation = !enabled,
+                        1 => next_caps.streaming = !enabled,
+                        2 => next_caps.tool_calling = !enabled,
+                        _ => next_caps.fast_tasks = !enabled,
+                    }
+                    cap_row = cap_row.child(
                         div()
-                            .id(("btn-set-primary-model", m_idx))
-                            .px_2()
+                            .id(("btn-cap-chip", m_idx * 10 + bit as usize))
+                            .px_1p5()
                             .py_0p5()
-                            .rounded_sm()
+                            .rounded_full()
                             .cursor_pointer()
-                            .bg(theme::button_surface())
                             .border_1()
-                            .border_color(theme::border_subtle())
-                            .hover(|s| s.bg(theme::button_surface_hover()))
-                            .active(|s| s.bg(theme::bg_active_tab()))
-                            .text_xs()
-                            .text_color(theme::text_primary())
-                            .on_click(move |_, _, cx| {
-                                cb_assign_primary(
-                                    p_for_primary.clone(),
-                                    m_primary.clone(),
-                                    ModelRole::Primary,
-                                    cx,
-                                );
+                            .border_color(if enabled {
+                                theme::border_focus()
+                            } else {
+                                theme::border_subtle()
                             })
-                            .child("设为主力"),
-                    )
-                    .child(
-                        div()
-                            .id(("btn-set-fast-model", m_idx))
-                            .px_2()
-                            .py_0p5()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .bg(theme::button_surface())
-                            .border_1()
-                            .border_color(theme::border_subtle())
-                            .hover(|s| s.bg(theme::button_surface_hover()))
-                            .active(|s| s.bg(theme::bg_active_tab()))
-                            .text_xs()
-                            .text_color(theme::accent_text())
-                            .on_click(move |_, _, cx| {
-                                cb_assign_fast(
-                                    p_for_fast.clone(),
-                                    m_fast.clone(),
-                                    ModelRole::Fast,
-                                    cx,
-                                );
+                            .bg(if enabled {
+                                theme::accent_bg()
+                            } else {
+                                theme::bg_surface()
                             })
-                            .child("设为高速"),
+                            .hover(|s| s.bg(theme::bg_hover()))
+                            .text_xs()
+                            .text_color(if enabled {
+                                theme::accent_text()
+                            } else {
+                                theme::text_muted()
+                            })
+                            .on_click(move |_, _, cx| {
+                                cb_cap(pid_cap.clone(), mid_cap.clone(), next_caps.clone(), cx);
+                            })
+                            .child(label),
                     );
+                }
+                actions = actions.child(cap_row);
             }
             if props.editing_profile_models.len() > 1 {
                 actions = actions.child(
@@ -1412,7 +1969,7 @@ fn render_ai_providers_section(
                         .id(("btn-rm-model", m_idx))
                         .px_1p5()
                         .py_0p5()
-                        .rounded_sm()
+                        .rounded_full()
                         .cursor_pointer()
                         .hover(|s| s.bg(theme::bg_hover()))
                         .active(|s| s.bg(theme::bg_active_tab()))
@@ -1429,7 +1986,7 @@ fn render_ai_providers_section(
 
     let form_card = div()
         .p_4()
-        .rounded_lg()
+        .rounded_xl()
         .bg(theme::bg_surface())
         .border_1()
         .border_color(theme::border_subtle())
@@ -1527,7 +2084,7 @@ fn render_ai_providers_section(
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .child(field_label("已挂载模型与角色指定"))
+                        .child(field_label("已挂载模型与功能配置（点击标签切换能力）"))
                         .child(
                             div()
                                 .when(props.llm_fetching_models, |d| d.cursor_not_allowed())
@@ -1568,7 +2125,7 @@ fn render_ai_providers_section(
                                 .id(("remote-model-chip", r_idx))
                                 .px_2()
                                 .py_0p5()
-                                .rounded_sm()
+                                .rounded_full()
                                 .cursor_pointer()
                                 .bg(if already {
                                     theme::accent_bg()
@@ -1603,7 +2160,7 @@ fn render_ai_providers_section(
                     el.child(
                         div()
                             .p_2()
-                            .rounded_md()
+                            .rounded_lg()
                             .bg(theme::bg_elevated())
                             .flex()
                             .flex_col()
@@ -1702,7 +2259,7 @@ fn render_ai_providers_section(
         right_detail = right_detail.child(
             div()
                 .p_3()
-                .rounded_lg()
+                .rounded_xl()
                 .bg(theme::bg_surface())
                 .border_1()
                 .border_color(if rep.all_passed() {
@@ -1760,7 +2317,7 @@ fn role_summary_card(
         .flex_1()
         .min_w(px(220.0))
         .p_3()
-        .rounded_lg()
+        .rounded_xl()
         .bg(theme::bg_surface())
         .border_1()
         .border_color(theme::border_subtle())
@@ -1799,9 +2356,9 @@ fn role_summary_card(
 
 fn role_badge(label: &str, is_primary: bool) -> impl IntoElement {
     div()
-        .px_1p5()
+        .px_2()
         .py_0p5()
-        .rounded_sm()
+        .rounded_full()
         .bg(if is_primary {
             theme::accent_bg()
         } else {
@@ -1902,7 +2459,7 @@ fn render_agent_settings_section(
 
     let budget_card = div()
         .p_4()
-        .rounded_lg()
+        .rounded_xl()
         .bg(theme::bg_surface())
         .border_1()
         .border_color(theme::border_subtle())
@@ -1923,7 +2480,7 @@ fn render_agent_settings_section(
                 .id("btn-agent-toggle-write-approval")
                 .px_3()
                 .py_2()
-                .rounded_md()
+                .rounded_lg()
                 .cursor_pointer()
                 .bg(theme::bg_root())
                 .border_1()
@@ -1962,7 +2519,7 @@ fn render_agent_settings_section(
         );
 
     let mut skills_rows = div()
-        .rounded_lg()
+        .rounded_xl()
         .bg(theme::bg_surface())
         .border_1()
         .border_color(theme::border_subtle())
@@ -2060,7 +2617,7 @@ fn policy_chip(
         .id(id)
         .px_2p5()
         .py_1()
-        .rounded_md()
+        .rounded_lg()
         .cursor_pointer()
         .bg(if active {
             theme::accent_bg()

@@ -9,6 +9,7 @@ use gpui_kit::{
     base::ScrollBounce,
     component::InteractiveElementExt as _,
     component::button::{Button, ButtonVariants as _},
+    component::checkbox::Checkbox,
     component::input::{Input, InputState},
     component::scroll::ScrollableElement,
     component::spinner::Spinner,
@@ -100,6 +101,7 @@ pub struct AgentPanelViewProps<'a> {
     pub usage: &'a TokenUsage,
     pub prompt_input: &'a Entity<InputState>,
     pub include_active_context: bool,
+    pub follow_agent_trace: bool,
     pub workspace_files: &'a [WorkspaceFileRecord],
     pub pending_approvals: &'a [ApprovalRequest],
     pub scroll_handle: &'a ScrollHandle,
@@ -120,6 +122,7 @@ pub type RetryLastCb = std::rc::Rc<Box<dyn Fn(&mut App)>>;
 
 pub struct AgentPanelActions {
     pub on_toggle_context: Box<dyn Fn(&mut App)>,
+    pub on_toggle_follow_trace: Box<dyn Fn(bool, &mut App)>,
     pub on_import_files: ImportFilesCb,
     pub on_remove_file: RemoveFileCb,
     pub on_quick_prompt: QuickPromptCb,
@@ -181,6 +184,7 @@ pub fn render_agent_panel(
 ) -> impl IntoElement + use<> {
     let AgentPanelActions {
         on_toggle_context,
+        on_toggle_follow_trace,
         on_import_files,
         on_remove_file,
         on_quick_prompt,
@@ -233,7 +237,7 @@ pub fn render_agent_panel(
                     .cursor_pointer()
                     .px_2()
                     .py_1()
-                    .rounded_md()
+                    .rounded_lg()
                     .bg(if props.show_model_picker {
                         theme::accent_bg()
                     } else {
@@ -283,7 +287,7 @@ pub fn render_agent_panel(
                             .whitespace_nowrap()
                             .px_2()
                             .py_1()
-                            .rounded_md()
+                            .rounded_lg()
                             .cursor_pointer()
                             .bg(if props.show_history_drawer {
                                 theme::accent_bg()
@@ -330,7 +334,7 @@ pub fn render_agent_panel(
                             .whitespace_nowrap()
                             .px_2()
                             .py_1()
-                            .rounded_md()
+                            .rounded_lg()
                             .cursor_pointer()
                             .bg(theme::bg_surface())
                             .border_1()
@@ -355,6 +359,65 @@ pub fn render_agent_panel(
                                     .child("新对话"),
                             ),
                     ),
+            ),
+    );
+
+    // 1.5 工作轨迹追踪栏（原生 Checkbox 控制是否自动跟随 Agent 打开页面 / Python 脚本）
+    let trace_badge_text = if props.follow_agent_trace && props.is_running {
+        "自动跳转中"
+    } else if props.follow_agent_trace {
+        "自动打开页面"
+    } else {
+        "静默保存"
+    };
+    let trace_active = props.follow_agent_trace;
+    let trace_running = props.follow_agent_trace && props.is_running;
+    panel = panel.child(
+        div()
+            .px_3()
+            .py_1p5()
+            .border_b_1()
+            .border_color(theme::border_subtle())
+            .bg(theme::bg_sidebar())
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                Checkbox::new("agent-follow-trace")
+                    .small()
+                    .checked(trace_active)
+                    .label("跟随 Agent 轨迹")
+                    .tooltip("开启后，Agent 生成研报、图表、估值或运行 Python 脚本时自动打开对应页面；关闭则静默保存产物不打断当前视图")
+                    .on_click(move |checked, _, cx| on_toggle_follow_trace(*checked, cx)),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_full()
+                    .bg(if trace_running {
+                        theme::accent_bg()
+                    } else {
+                        theme::bg_surface()
+                    })
+                    .border_1()
+                    .border_color(if trace_running {
+                        theme::border_focus()
+                    } else {
+                        theme::border_subtle()
+                    })
+                    .text_xs()
+                    .text_color(if trace_running {
+                        theme::accent_text()
+                    } else if trace_active {
+                        theme::text_secondary()
+                    } else {
+                        theme::text_muted()
+                    })
+                    .child(trace_badge_text),
             ),
     );
 
@@ -390,7 +453,7 @@ pub fn render_agent_panel(
                             .whitespace_nowrap()
                             .px_1p5()
                             .py_0p5()
-                            .rounded_sm()
+                            .rounded_full()
                             .cursor_pointer()
                             .text_color(theme::accent_text())
                             .hover(|s| s.underline().bg(theme::bg_hover()))
@@ -423,7 +486,7 @@ pub fn render_agent_panel(
                         .id(("quick-model-opt", idx))
                         .px_2()
                         .py_1()
-                        .rounded_sm()
+                        .rounded_full()
                         .cursor_pointer()
                         .bg(if is_curr {
                             theme::accent_bg()
@@ -528,7 +591,7 @@ pub fn render_agent_panel(
                         .id(("hist-sess-row", idx))
                         .px_2p5()
                         .py_1p5()
-                        .rounded_sm()
+                        .rounded_full()
                         .cursor_pointer()
                         .bg(if is_curr {
                             theme::accent_bg()
@@ -628,7 +691,7 @@ pub fn render_agent_panel(
                             .overflow_hidden()
                             .px_3()
                             .py_2()
-                            .rounded_lg()
+                            .rounded_xl()
                             .bg(theme::bg_elevated())
                             .border_1()
                             .border_color(theme::border_subtle())
@@ -645,7 +708,7 @@ pub fn render_agent_panel(
                         .min_w_0()
                         .overflow_hidden()
                         .p_3()
-                        .rounded_lg()
+                        .rounded_xl()
                         .bg(theme::bg_sidebar())
                         .border_1()
                         .border_color(theme::border_subtle())
@@ -761,7 +824,7 @@ pub fn render_agent_panel(
                 div()
                     .id(("pending-approval", idx))
                     .p_2p5()
-                    .rounded_md()
+                    .rounded_lg()
                     .bg(theme::bg_surface())
                     .border_1()
                     .border_color(theme::border_focus())
@@ -823,13 +886,13 @@ pub fn render_agent_panel(
         .child(
             div()
                 .id("btn-toggle-ctx")
-                .px_2()
+                .px_2p5()
                 .py_1()
-                .rounded_md()
+                .rounded_full()
                 .cursor_pointer()
                 .border_1()
                 .border_color(if props.include_active_context {
-                    theme::border_subtle()
+                    theme::border_focus()
                 } else {
                     theme::border_subtle()
                 })
@@ -876,9 +939,9 @@ pub fn render_agent_panel(
             let on_imp = std::rc::Rc::clone(&on_import_files);
             div()
                 .id("btn-import-files-expanded")
-                .px_2()
+                .px_2p5()
                 .py_1()
-                .rounded_md()
+                .rounded_full()
                 .cursor_pointer()
                 .border_1()
                 .border_color(theme::border_subtle())
@@ -946,11 +1009,11 @@ pub fn render_agent_panel(
     let mut composer_box = div()
         .w_full()
         .min_w_0()
-        .rounded_lg()
+        .rounded_xl()
         .bg(theme::bg_surface())
         .border_1()
         .border_color(theme::border_subtle())
-        .p_2()
+        .p_2p5()
         .flex()
         .flex_col()
         .gap_2();
@@ -972,7 +1035,7 @@ pub fn render_agent_panel(
                     .max_w(px(180.0))
                     .px_1p5()
                     .py_0p5()
-                    .rounded_sm()
+                    .rounded_full()
                     .bg(theme::bg_elevated())
                     .border_1()
                     .border_color(theme::border_subtle())
@@ -1002,7 +1065,7 @@ pub fn render_agent_panel(
                             .id(("composer-file-rm", idx))
                             .flex_shrink_0()
                             .p_0p5()
-                            .rounded_sm()
+                            .rounded_full()
                             .cursor_pointer()
                             .hover(|s| s.bg(theme::bg_hover()))
                             .active(|s| s.bg(theme::bg_active_tab()))
@@ -1019,7 +1082,7 @@ pub fn render_agent_panel(
             div()
                 .w_full()
                 .min_w_0()
-                .rounded_md()
+                .rounded_lg()
                 .child(Input::new(props.prompt_input).cleanable(true)),
         )
         .child(
@@ -1111,7 +1174,7 @@ fn render_sticky_todo_bar(
                 .whitespace_nowrap()
                 .px_1p5()
                 .py_0p5()
-                .rounded_sm()
+                .rounded_full()
                 .bg(theme::accent_bg())
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
@@ -1233,7 +1296,7 @@ fn render_sticky_todo_bar(
                     .flex_shrink_0()
                     .whitespace_nowrap()
                     .px_1()
-                    .rounded_sm()
+                    .rounded_full()
                     .bg(theme::bg_elevated())
                     .text_xs()
                     .text_color(theme::text_muted())
@@ -1461,7 +1524,7 @@ fn render_assistant_turn_timeline(
                             .min_w_0()
                             .px_2()
                             .py_1()
-                            .rounded_md()
+                            .rounded_lg()
                             .cursor_pointer()
                             .hover(|s| s.bg(theme::bg_hover()))
                             .active(|s| s.bg(theme::bg_active_tab()))
@@ -1602,7 +1665,7 @@ fn render_assistant_turn_timeline(
                         .min_w_0()
                         .px_2()
                         .py_1()
-                        .rounded_md()
+                        .rounded_lg()
                         .cursor_pointer()
                         .hover(|s| s.bg(theme::bg_hover()))
                         .active(|s| s.bg(theme::bg_active_tab()))
@@ -1796,7 +1859,7 @@ fn render_assistant_turn_timeline(
                     .overflow_hidden()
                     .px_2()
                     .py_1p5()
-                    .rounded_md()
+                    .rounded_lg()
                     .cursor_pointer()
                     .hover(|s| s.bg(theme::bg_hover()))
                     .active(|s| s.bg(theme::bg_active_tab()))
@@ -1830,7 +1893,7 @@ fn render_assistant_turn_timeline(
                             .whitespace_nowrap()
                             .px_1p5()
                             .py_0p5()
-                            .rounded_sm()
+                            .rounded_full()
                             .font_family(theme::mono_font())
                             .bg(theme::bg_elevated())
                             .text_color(theme::accent_text())
@@ -1850,7 +1913,7 @@ fn render_assistant_turn_timeline(
         let mut err_card = div()
             .w_full()
             .min_w_0()
-            .rounded_lg()
+            .rounded_xl()
             .bg(theme::bg_surface())
             .border_1()
             .border_color(theme::status_err())
@@ -1882,7 +1945,7 @@ fn render_assistant_turn_timeline(
                                 .whitespace_nowrap()
                                 .px_1p5()
                                 .py_0p5()
-                                .rounded_sm()
+                                .rounded_full()
                                 .bg(theme::bg_elevated())
                                 .text_xs()
                                 .text_color(theme::status_err())
@@ -1985,7 +2048,7 @@ fn render_empty_starter_cards(
             .min_w_0()
             .overflow_hidden()
             .p_3()
-            .rounded_lg()
+            .rounded_xl()
             .cursor_pointer()
             .bg(theme::bg_surface())
             .border_1()
@@ -2007,7 +2070,7 @@ fn render_empty_starter_cards(
                     .w(px(2.5))
                     .h(px(36.0))
                     .flex_shrink_0()
-                    .rounded_sm()
+                    .rounded_full()
                     .bg(theme::accent_primary()),
             )
             .child(
@@ -2086,7 +2149,7 @@ fn render_empty_starter_cards(
     ];
 
     let mut list_box = div()
-        .rounded_lg()
+        .rounded_xl()
         .bg(theme::bg_surface())
         .border_1()
         .border_color(theme::border_subtle())

@@ -54,8 +54,9 @@ use uuid::Uuid;
 
 use folio_agent::{
     AgentEvent, ApprovalDecision, ApprovalRequest, BudgetPolicy, ConnectionTestReport,
-    LlmProviderConfig, LlmProviderKind, LlmProviderProfile, ModelRole, PlanStepStatus,
-    ResearchPlan, ResearchSkill, TokenUsage, WorkspaceCommand,
+    LlmProviderConfig, LlmProviderKind, LlmProviderProfile, ModelCapabilityConfig, ModelRole,
+    ModelTaskAssignments, ModelTaskKind, PlanStepStatus, ResearchPlan, ResearchSkill, TokenUsage,
+    WorkspaceCommand,
 };
 use folio_credentials::CredentialRef;
 use folio_finance::{
@@ -184,6 +185,7 @@ pub struct FolioWorkspace {
     pub(crate) skills: Vec<ResearchSkill>,
     selected_skill: Option<String>,
     include_active_context: bool,
+    follow_agent_trace: bool,
     pub(crate) active_llm_cfg: Option<LlmProviderConfig>,
     pub(crate) fast_llm_cfg: Option<LlmProviderConfig>,
     pub(crate) agent_budget: BudgetPolicy,
@@ -221,6 +223,9 @@ pub struct FolioWorkspace {
     pub(crate) llm_testing: bool,
     pub(crate) llm_test_report: Option<ConnectionTestReport>,
     pub(crate) llm_status_msg: Option<String>,
+    pub(crate) model_task_assignments: ModelTaskAssignments,
+    pub(crate) selected_workbench_task: ModelTaskKind,
+    pub(crate) workbench_status_msg: Option<String>,
     pub(crate) sandbox_status: RuntimeStatus,
     pub(crate) sandbox_config: SandboxConfig,
     pub(crate) sandbox_status_msg: Option<String>,
@@ -348,6 +353,7 @@ impl FolioWorkspace {
             area
         });
 
+        let model_task_assignments = services.model_task_assignments();
         let mut ws = Self {
             services,
             active_symbol,
@@ -405,6 +411,7 @@ impl FolioWorkspace {
             skills,
             selected_skill: None,
             include_active_context: true,
+            follow_agent_trace: true,
             active_llm_cfg: None,
             fast_llm_cfg: None,
             agent_budget,
@@ -441,6 +448,9 @@ impl FolioWorkspace {
             llm_testing: false,
             llm_test_report: None,
             llm_status_msg: None,
+            model_task_assignments,
+            selected_workbench_task: ModelTaskKind::ResearchChat,
+            workbench_status_msg: None,
             sandbox_status,
             sandbox_config,
             sandbox_status_msg: None,
@@ -506,20 +516,26 @@ impl FolioWorkspace {
     ) {
         match cmd {
             WorkspaceCommand::OpenChart { symbol, indicators } => {
-                self.show_sma5 = indicators.iter().any(|i| i.eq_ignore_ascii_case("SMA5"));
-                self.show_sma20 = indicators.iter().any(|i| i.eq_ignore_ascii_case("SMA20"));
-                self.show_sma50 = indicators.iter().any(|i| i.eq_ignore_ascii_case("SMA50"));
-                self.mark_market_dirty();
-                self.switch_active_symbol(symbol, cx);
-                self.open_or_focus_tab(TabKey::Chart, window, cx);
+                if self.follow_agent_trace {
+                    self.show_sma5 = indicators.iter().any(|i| i.eq_ignore_ascii_case("SMA5"));
+                    self.show_sma20 = indicators.iter().any(|i| i.eq_ignore_ascii_case("SMA20"));
+                    self.show_sma50 = indicators.iter().any(|i| i.eq_ignore_ascii_case("SMA50"));
+                    self.mark_market_dirty();
+                    self.switch_active_symbol(symbol, cx);
+                    self.open_or_focus_tab(TabKey::Chart, window, cx);
+                }
             }
             WorkspaceCommand::OpenArtifact { artifact_id, .. } => {
                 self.load_recent_artifacts(cx);
-                self.open_artifact(artifact_id, window, cx);
+                if self.follow_agent_trace {
+                    self.open_artifact(artifact_id, window, cx);
+                }
             }
             WorkspaceCommand::OpenFinancials { symbol } => {
-                self.switch_active_symbol(symbol, cx);
-                self.open_or_focus_tab(TabKey::Financials, window, cx);
+                if self.follow_agent_trace {
+                    self.switch_active_symbol(symbol, cx);
+                    self.open_or_focus_tab(TabKey::Financials, window, cx);
+                }
             }
             WorkspaceCommand::RefreshWatchlist => {
                 self.load_watchlist_and_quotes(cx);
@@ -535,15 +551,17 @@ impl FolioWorkspace {
             let profiles = services.list_llm_profiles().await;
             let primary = services.load_active_llm_config().await;
             let fast = services.load_fast_llm_config().await;
-            let _ = tx.send((profiles, primary, fast));
+            let task_assignments = services.model_task_assignments();
+            let _ = tx.send((profiles, primary, fast, task_assignments));
         });
         cx.spawn(async move |this, cx| {
-            if let Ok((profiles, primary, fast)) = rx.await {
+            if let Ok((profiles, primary, fast, task_assignments)) = rx.await {
                 let _ = win_handle.update(cx, |_, window, cx| {
                     let _ = this.update(cx, |ws, cx| {
                         ws.llm_profiles = profiles.clone();
                         ws.active_llm_cfg = Some(primary.clone());
                         ws.fast_llm_cfg = Some(fast);
+                        ws.model_task_assignments = task_assignments;
 
                         let target_prof = profiles
                             .iter()
@@ -2346,6 +2364,8 @@ impl FolioWorkspace {
             Some("正在执行 3 项连接检测 (文本生成 / 实时流式 / Tool Calling)...".into());
         self.mark_settings_dirty();
 
+        let profile_id_for_cap = profile_id.clone();
+        let model_for_cap = model.clone();
         let services = Arc::clone(&self.services);
         let (tx, rx) = oneshot::channel();
         self.services.runtime.spawn(async move {
@@ -2366,17 +2386,39 @@ impl FolioWorkspace {
                     },
                 )
                 .await;
-            let _ = tx.send(rep);
+            let mut updated_profiles = None;
+            if let Some(pid) = profile_id_for_cap.as_deref()
+                && pid != "mock-demo"
+            {
+                let prev = services
+                    .list_llm_profiles()
+                    .await
+                    .into_iter()
+                    .find(|p| p.id == pid)
+                    .and_then(|p| p.model_capabilities.get(&model_for_cap).cloned());
+                let next_caps = ModelCapabilityConfig::from_test_report(&rep, prev.as_ref());
+                if services
+                    .update_model_capabilities(pid, &model_for_cap, next_caps)
+                    .await
+                    .is_ok()
+                {
+                    updated_profiles = Some(services.list_llm_profiles().await);
+                }
+            }
+            let _ = tx.send((rep, updated_profiles));
         });
 
         cx.spawn(async move |this, cx| {
-            if let Ok(rep) = rx.await {
+            if let Ok((rep, updated_profiles)) = rx.await {
                 let _ = this.update(cx, |ws, cx| {
                     ws.llm_testing = false;
+                    if let Some(profiles) = updated_profiles {
+                        ws.llm_profiles = profiles;
+                    }
                     ws.llm_status_msg = Some(if rep.all_passed() {
-                        "全部 3 项连接检测已通过。".to_string()
+                        "全部 3 项连接检测已通过，已同步写入模型功能标签。".to_string()
                     } else {
-                        "部分连接检测未通过，请查看下方详细报告。".to_string()
+                        "部分连接检测未通过，已同步检测结果到模型功能标签。".to_string()
                     });
                     ws.llm_test_report = Some(rep);
                     ws.mark_settings_dirty();
@@ -2528,15 +2570,17 @@ impl FolioWorkspace {
             let profiles = services.list_llm_profiles().await;
             let primary = services.load_active_llm_config().await;
             let fast = services.load_fast_llm_config().await;
-            let _ = tx.send((res, profiles, primary, fast));
+            let assignments = services.model_task_assignments();
+            let _ = tx.send((res, profiles, primary, fast, assignments));
         });
 
         cx.spawn(async move |this, cx| {
-            if let Ok((res, profiles, primary, fast)) = rx.await {
+            if let Ok((res, profiles, primary, fast, assignments)) = rx.await {
                 let _ = this.update(cx, |ws, cx| {
                     ws.llm_profiles = profiles;
                     ws.active_llm_cfg = Some(primary);
                     ws.fast_llm_cfg = Some(fast);
+                    ws.model_task_assignments = assignments;
                     match res {
                         Ok(cfg) => {
                             let role_name = match role {
@@ -2550,6 +2594,164 @@ impl FolioWorkspace {
                         }
                         Err(err) => {
                             ws.llm_status_msg = Some(format!("切换角色模型失败: {err}"));
+                        }
+                    }
+                    ws.mark_settings_dirty();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn toggle_model_capability(
+        &mut self,
+        profile_id: String,
+        model: String,
+        caps: ModelCapabilityConfig,
+        cx: &mut Context<Self>,
+    ) {
+        let services = Arc::clone(&self.services);
+        let (tx, rx) = oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let res = services
+                .update_model_capabilities(&profile_id, &model, caps)
+                .await;
+            let profiles = services.list_llm_profiles().await;
+            let _ = tx.send((res, profiles, model));
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok((res, profiles, model)) = rx.await {
+                let _ = this.update(cx, |ws, cx| {
+                    ws.llm_profiles = profiles;
+                    match res {
+                        Ok(_) => {
+                            ws.llm_status_msg =
+                                Some(format!("已更新模型 `{model}` 的功能标签配置。"));
+                        }
+                        Err(err) => {
+                            ws.llm_status_msg = Some(format!("更新模型功能标签失败: {err}"));
+                        }
+                    }
+                    ws.mark_settings_dirty();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn select_workbench_task(&mut self, task: ModelTaskKind, cx: &mut Context<Self>) {
+        self.selected_workbench_task = task;
+        self.workbench_status_msg = None;
+        self.mark_settings_dirty();
+        cx.notify();
+    }
+
+    pub(crate) fn assign_workbench_task_model(
+        &mut self,
+        task: ModelTaskKind,
+        profile_id: String,
+        model: String,
+        cx: &mut Context<Self>,
+    ) {
+        let services = Arc::clone(&self.services);
+        let (tx, rx) = oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let res = services.assign_task_model(task, &profile_id, &model).await;
+            let profiles = services.list_llm_profiles().await;
+            let primary = services.load_active_llm_config().await;
+            let fast = services.load_fast_llm_config().await;
+            let _ = tx.send((res, profiles, primary, fast, model));
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok((res, profiles, primary, fast, model)) = rx.await {
+                let _ = this.update(cx, |ws, cx| {
+                    ws.llm_profiles = profiles;
+                    ws.active_llm_cfg = Some(primary);
+                    ws.fast_llm_cfg = Some(fast);
+                    match res {
+                        Ok(assignments) => {
+                            ws.model_task_assignments = assignments;
+                            ws.workbench_status_msg = Some(format!(
+                                "已将「{}」分工指定为模型 `{model}`，立即生效。",
+                                task.label()
+                            ));
+                        }
+                        Err(err) => {
+                            ws.workbench_status_msg = Some(format!("设置分工失败: {err}"));
+                        }
+                    }
+                    ws.mark_settings_dirty();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn clear_workbench_task_model(
+        &mut self,
+        task: ModelTaskKind,
+        cx: &mut Context<Self>,
+    ) {
+        let services = Arc::clone(&self.services);
+        let (tx, rx) = oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let res = services.clear_task_model(task).await;
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |ws, cx| {
+                    match res {
+                        Ok(assignments) => {
+                            ws.model_task_assignments = assignments;
+                            ws.workbench_status_msg =
+                                Some(format!("已恢复「{}」跟随默认角色模型。", task.label()));
+                        }
+                        Err(err) => {
+                            ws.workbench_status_msg = Some(format!("恢复默认失败: {err}"));
+                        }
+                    }
+                    ws.mark_settings_dirty();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn apply_workbench_model_to_all_lightweight(
+        &mut self,
+        profile_id: String,
+        model: String,
+        cx: &mut Context<Self>,
+    ) {
+        let services = Arc::clone(&self.services);
+        let (tx, rx) = oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let res = services
+                .apply_model_to_all_lightweight_tasks(&profile_id, &model)
+                .await;
+            let profiles = services.list_llm_profiles().await;
+            let fast = services.load_fast_llm_config().await;
+            let _ = tx.send((res, profiles, fast, model));
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok((res, profiles, fast, model)) = rx.await {
+                let _ = this.update(cx, |ws, cx| {
+                    ws.llm_profiles = profiles;
+                    ws.fast_llm_cfg = Some(fast);
+                    match res {
+                        Ok(assignments) => {
+                            ws.model_task_assignments = assignments;
+                            ws.workbench_status_msg = Some(format!(
+                                "已将模型 `{model}` 应用到全部 5 项轻量分工并设为默认高速角色。"
+                            ));
+                        }
+                        Err(err) => {
+                            ws.workbench_status_msg = Some(format!("批量应用失败: {err}"));
                         }
                     }
                     ws.mark_settings_dirty();
@@ -3152,6 +3354,7 @@ impl Render for FolioWorkspace {
             .unwrap_or_else(|| provider_label.clone());
 
         let e_ctx = entity.clone();
+        let e_follow = entity.clone();
         let e_import = entity.clone();
         let e_remove_file = entity.clone();
         let e_quick = entity.clone();
@@ -3190,6 +3393,7 @@ impl Render for FolioWorkspace {
                 usage: &self.agent_usage,
                 prompt_input: &self.agent_prompt_input,
                 include_active_context: self.include_active_context,
+                follow_agent_trace: self.follow_agent_trace,
                 workspace_files: &self.workspace_files,
                 pending_approvals: &self.pending_approvals,
                 scroll_handle: &self.agent_scroll_handle,
@@ -3199,6 +3403,12 @@ impl Render for FolioWorkspace {
                 on_toggle_context: Box::new(move |cx| {
                     e_ctx.update(cx, |ws, cx| {
                         ws.include_active_context = !ws.include_active_context;
+                        cx.notify();
+                    });
+                }),
+                on_toggle_follow_trace: Box::new(move |checked, cx| {
+                    e_follow.update(cx, |ws, cx| {
+                        ws.follow_agent_trace = checked;
                         cx.notify();
                     });
                 }),
@@ -3668,7 +3878,7 @@ impl FolioWorkspace {
                         div()
                             .id("top-toggle-left")
                             .size(px(28.0))
-                            .rounded_md()
+                            .rounded_lg()
                             .cursor_pointer()
                             .bg(if self.show_left_sidebar {
                                 theme::accent_bg()
@@ -3715,7 +3925,7 @@ impl FolioWorkspace {
                                 div()
                                     .w(px(2.5))
                                     .h(px(16.0))
-                                    .rounded_sm()
+                                    .rounded_full()
                                     .bg(theme::accent_primary()),
                             )
                             .child(
@@ -3730,7 +3940,7 @@ impl FolioWorkspace {
                         div()
                             .px_2p5()
                             .py_1()
-                            .rounded_md()
+                            .rounded_lg()
                             .bg(theme::bg_surface())
                             .border_1()
                             .border_color(theme::border_subtle())
@@ -3750,7 +3960,7 @@ impl FolioWorkspace {
                                     .whitespace_nowrap()
                                     .px_1p5()
                                     .py(px(1.0))
-                                    .rounded_sm()
+                                    .rounded_full()
                                     .bg(theme::accent_bg())
                                     .text_color(theme::accent_text())
                                     .child(market_badge),
@@ -3761,7 +3971,7 @@ impl FolioWorkspace {
                                         .whitespace_nowrap()
                                         .px_1p5()
                                         .py(px(1.0))
-                                        .rounded_sm()
+                                        .rounded_full()
                                         .bg(theme::bg_elevated())
                                         .text_color(theme::text_muted())
                                         .child("演示"),
@@ -3814,7 +4024,7 @@ impl FolioWorkspace {
                             .whitespace_nowrap()
                             .px_2p5()
                             .py_1()
-                            .rounded_md()
+                            .rounded_lg()
                             .cursor_pointer()
                             .bg(if self.show_layout_popover {
                                 theme::accent_bg()
@@ -3866,7 +4076,7 @@ impl FolioWorkspace {
                             .whitespace_nowrap()
                             .px_2p5()
                             .py_1()
-                            .rounded_md()
+                            .rounded_lg()
                             .cursor_pointer()
                             .bg(theme::bg_surface())
                             .border_1()
@@ -3896,7 +4106,7 @@ impl FolioWorkspace {
                             .whitespace_nowrap()
                             .px_2()
                             .py_1()
-                            .rounded_md()
+                            .rounded_lg()
                             .cursor_pointer()
                             .bg(theme::bg_surface())
                             .border_1()
@@ -3933,7 +4143,7 @@ impl FolioWorkspace {
                             .whitespace_nowrap()
                             .px_2p5()
                             .py_1()
-                            .rounded_md()
+                            .rounded_lg()
                             .cursor_pointer()
                             .bg(if settings_open {
                                 theme::accent_bg()
@@ -3982,7 +4192,7 @@ impl FolioWorkspace {
                             .whitespace_nowrap()
                             .px_2p5()
                             .py_1()
-                            .rounded_md()
+                            .rounded_lg()
                             .cursor_pointer()
                             .bg(if self.show_agent_panel {
                                 theme::accent_bg()
@@ -4062,7 +4272,7 @@ impl FolioWorkspace {
                 .child(
                     div()
                         .p_1()
-                        .rounded_md()
+                        .rounded_lg()
                         .bg(theme::bg_root())
                         .flex()
                         .items_center()
@@ -4072,7 +4282,7 @@ impl FolioWorkspace {
                                 .id("seg-watchlist")
                                 .flex_1()
                                 .py_1()
-                                .rounded_sm()
+                                .rounded_full()
                                 .cursor_pointer()
                                 .font_weight(if is_wl {
                                     FontWeight::SEMIBOLD
@@ -4123,7 +4333,7 @@ impl FolioWorkspace {
                                 .id("seg-research")
                                 .flex_1()
                                 .py_1()
-                                .rounded_sm()
+                                .rounded_full()
                                 .cursor_pointer()
                                 .font_weight(if !is_wl {
                                     FontWeight::SEMIBOLD
@@ -4203,7 +4413,7 @@ impl FolioWorkspace {
                                 .id("btn-add-wl")
                                 .size(px(28.0))
                                 .flex_shrink_0()
-                                .rounded_md()
+                                .rounded_lg()
                                 .cursor_pointer()
                                 .bg(theme::bg_elevated())
                                 .border_1()
@@ -4244,7 +4454,7 @@ impl FolioWorkspace {
                                     .id(("wl-filter", filter as usize))
                                     .flex_1()
                                     .py_0p5()
-                                    .rounded_sm()
+                                    .rounded_full()
                                     .cursor_pointer()
                                     .text_center()
                                     .text_xs()
@@ -4336,7 +4546,7 @@ impl FolioWorkspace {
                                 .whitespace_nowrap()
                                 .h(px(24.0))
                                 .px_2()
-                                .rounded_sm()
+                                .rounded_full()
                                 .cursor_pointer()
                                 .bg(theme::button_surface())
                                 .border_1()
@@ -4447,7 +4657,7 @@ impl FolioWorkspace {
                     div()
                         .m_2()
                         .p_3()
-                        .rounded_md()
+                        .rounded_lg()
                         .bg(theme::bg_surface())
                         .border_1()
                         .border_color(theme::border_subtle())
@@ -4478,7 +4688,7 @@ impl FolioWorkspace {
                                     .mt_1()
                                     .px_2p5()
                                     .py_1p5()
-                                    .rounded_md()
+                                    .rounded_lg()
                                     .cursor_pointer()
                                     .bg(theme::accent_primary())
                                     .hover(|s| s.bg(theme::accent_hover()))
@@ -4591,7 +4801,7 @@ impl FolioWorkspace {
                                                             .flex_shrink_0()
                                                             .px_1()
                                                             .py(px(1.0))
-                                                            .rounded_sm()
+                                                            .rounded_full()
                                                             .bg(theme::bg_elevated())
                                                             .font_family(theme::mono_font())
                                                             .text_xs()
@@ -4642,7 +4852,7 @@ impl FolioWorkspace {
                                             .w(px(18.0))
                                             .flex_shrink_0()
                                             .py_0p5()
-                                            .rounded_sm()
+                                            .rounded_full()
                                             .cursor_pointer()
                                             .flex()
                                             .items_center()
@@ -4711,7 +4921,7 @@ impl FolioWorkspace {
                                     .id("btn-fill-market-samples")
                                     .px_2p5()
                                     .py_1p5()
-                                    .rounded_md()
+                                    .rounded_lg()
                                     .cursor_pointer()
                                     .bg(theme::button_surface())
                                     .border_1()
@@ -4737,7 +4947,7 @@ impl FolioWorkspace {
             let e_import_sb = entity.clone();
             let mut files_card = div()
                 .w_full()
-                .rounded_md()
+                .rounded_lg()
                 .bg(theme::bg_surface())
                 .border_1()
                 .border_color(theme::border_subtle())
@@ -4766,7 +4976,7 @@ impl FolioWorkspace {
                                 .id("sidebar-import-files")
                                 .px_1p5()
                                 .py_0p5()
-                                .rounded_sm()
+                                .rounded_full()
                                 .cursor_pointer()
                                 .bg(theme::bg_elevated())
                                 .border_1()
@@ -4847,7 +5057,7 @@ impl FolioWorkspace {
                                     .id(("sb-file-rm", f_idx))
                                     .flex_shrink_0()
                                     .p_0p5()
-                                    .rounded_sm()
+                                    .rounded_full()
                                     .cursor_pointer()
                                     .hover(|s| s.bg(theme::bg_hover()))
                                     .active(|s| s.bg(theme::bg_active_tab()))
@@ -4867,7 +5077,7 @@ impl FolioWorkspace {
                 sidebar_scroll = sidebar_scroll.child(
                     div()
                         .p_3()
-                        .rounded_md()
+                        .rounded_lg()
                         .bg(theme::bg_surface())
                         .border_1()
                         .border_color(theme::border_subtle())
@@ -4900,7 +5110,7 @@ impl FolioWorkspace {
                             .overflow_hidden()
                             .px_2p5()
                             .py_2()
-                            .rounded_md()
+                            .rounded_lg()
                             .cursor_pointer()
                             .bg(if is_open {
                                 theme::accent_bg()
@@ -5016,7 +5226,7 @@ impl FolioWorkspace {
                             .id("sb-data-source")
                             .px_1p5()
                             .py(px(1.0))
-                            .rounded_sm()
+                            .rounded_full()
                             .cursor_pointer()
                             .hover(|s| s.bg(theme::bg_hover()))
                             .active(|s| s.bg(theme::bg_active_tab()))
@@ -5082,7 +5292,7 @@ impl FolioWorkspace {
                             .id("sb-kernel-status")
                             .px_2()
                             .py(px(1.0))
-                            .rounded_sm()
+                            .rounded_full()
                             .cursor_pointer()
                             .bg(if self.show_kernel_popover {
                                 theme::accent_bg()
@@ -5165,7 +5375,7 @@ impl FolioWorkspace {
             .overflow_y_scrollbar()
             .p_2()
             .pr(px(theme::SCROLLBAR_GUTTER_PX))
-            .rounded_md()
+            .rounded_lg()
             .bg(theme::bg_root())
             .border_1()
             .border_color(theme::border_subtle())
@@ -5256,7 +5466,7 @@ impl FolioWorkspace {
             .right(px(12.0))
             .w(px(360.0))
             .p_3()
-            .rounded_lg()
+            .rounded_xl()
             .bg(theme::bg_elevated())
             .border_1()
             .border_color(theme::border_strong())
@@ -5286,7 +5496,7 @@ impl FolioWorkspace {
                                 div()
                                     .px_1p5()
                                     .py(px(1.0))
-                                    .rounded_sm()
+                                    .rounded_full()
                                     .bg(theme::bg_surface())
                                     .border_1()
                                     .border_color(theme::border_subtle())
@@ -5300,7 +5510,7 @@ impl FolioWorkspace {
                             .id("btn-close-kernel-popover")
                             .px_1p5()
                             .py_0p5()
-                            .rounded_sm()
+                            .rounded_full()
                             .cursor_pointer()
                             .hover(|s| s.bg(theme::bg_hover()))
                             .active(|s| s.bg(theme::bg_active_tab()))
@@ -5338,7 +5548,7 @@ impl FolioWorkspace {
                         div()
                             .h(px(4.0))
                             .w_full()
-                            .rounded_sm()
+                            .rounded_full()
                             .bg(theme::bg_root())
                             .overflow_hidden()
                             .child(
@@ -5393,7 +5603,7 @@ impl FolioWorkspace {
                             .id("btn-pop-release-kernel")
                             .px_2p5()
                             .py_1()
-                            .rounded_sm()
+                            .rounded_full()
                             .when(can_release, |s| {
                                 s.cursor_pointer()
                                     .hover(|h| h.bg(theme::bg_hover()))
@@ -5429,7 +5639,7 @@ impl FolioWorkspace {
                             .id("btn-pop-open-sandbox-settings")
                             .px_2p5()
                             .py_1()
-                            .rounded_sm()
+                            .rounded_full()
                             .cursor_pointer()
                             .bg(theme::bg_surface())
                             .border_1()
@@ -5481,7 +5691,7 @@ impl FolioWorkspace {
                     .id(("layout-pop-view", idx))
                     .px_2p5()
                     .py_1p5()
-                    .rounded_md()
+                    .rounded_lg()
                     .cursor_pointer()
                     .bg(if is_visible {
                         theme::accent_bg()
@@ -5555,7 +5765,7 @@ impl FolioWorkspace {
             .right(px(12.0))
             .w(px(286.0))
             .p_3()
-            .rounded_lg()
+            .rounded_xl()
             .bg(theme::bg_elevated())
             .border_1()
             .border_color(theme::border_strong())
@@ -5586,7 +5796,7 @@ impl FolioWorkspace {
                         div()
                             .id("layout-pop-close")
                             .size(px(20.0))
-                            .rounded_sm()
+                            .rounded_full()
                             .cursor_pointer()
                             .flex()
                             .items_center()
@@ -5639,7 +5849,7 @@ impl FolioWorkspace {
                                     .flex_1()
                                     .px_2p5()
                                     .py_1p5()
-                                    .rounded_md()
+                                    .rounded_lg()
                                     .cursor_pointer()
                                     .bg(theme::bg_surface())
                                     .border_1()
@@ -5668,7 +5878,7 @@ impl FolioWorkspace {
                                     .flex_1()
                                     .px_2p5()
                                     .py_1p5()
-                                    .rounded_md()
+                                    .rounded_lg()
                                     .cursor_pointer()
                                     .bg(theme::bg_surface())
                                     .border_1()
