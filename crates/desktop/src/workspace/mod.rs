@@ -12,10 +12,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::{
-    AppContext, Context, Decorations, Entity, ExternalPaths, Focusable as _, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    ParentElement, PathPromptOptions, Render, ScrollHandle, StatefulInteractiveElement, Styled,
-    Subscription, Window,
+    AppContext, Context, Decorations, Entity, ExternalPaths, FontWeight, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement,
+    PathPromptOptions, Render, ScrollHandle, StatefulInteractiveElement, Styled, Subscription,
+    Window,
     assets::IconName,
     component::dock::{DockArea, DockLayout, DockPlacement, PanelId},
     component::input::{InputEvent, InputState},
@@ -31,7 +31,7 @@ use gpui_kit::{
 const LEFT_SIDEBAR_DEFAULT_W: f32 = 274.0;
 const LEFT_SIDEBAR_MIN_W: f32 = 200.0;
 const LEFT_SIDEBAR_MAX_W: f32 = 460.0;
-const RIGHT_SIDEBAR_DEFAULT_W: f32 = 420.0;
+const RIGHT_SIDEBAR_DEFAULT_W: f32 = 460.0;
 const RIGHT_SIDEBAR_MIN_W: f32 = 300.0;
 const RIGHT_SIDEBAR_MAX_W: f32 = 760.0;
 const CENTER_PANE_MIN_W: f32 = 360.0;
@@ -63,7 +63,7 @@ use folio_finance::{
     HistoricalPriceRequest, MarketRegion, PeerComparisonRow, ProviderCapabilities, Quote,
     StatementPeriod, StatementRequest, Symbol, TechnicalIndicatorsSnapshot,
     build_peer_comparison_row, calculate_dcf, calculate_technical_indicators, currency_symbol,
-    default_dcf_input_from_fundamentals, localized_display_name, synthesize_intraday_from_daily,
+    default_dcf_input_from_fundamentals, localized_display_name, synthesize_intraday_for_market,
 };
 use folio_sandbox::{KernelStateSnapshot, RuntimeStatus, SandboxConfig};
 use folio_storage::{
@@ -191,7 +191,7 @@ pub struct FolioWorkspace {
     agent_cancel: Option<CancellationToken>,
     agent_plan: Option<ResearchPlan>,
     agent_plan_expanded: bool,
-    agent_composer_expanded: bool,
+    last_agent_prompt: Option<(String, Option<String>)>,
     agent_entries: Vec<ChatEntry>,
     agent_next_turn_id: usize,
     agent_next_seg_id: usize,
@@ -412,7 +412,7 @@ impl FolioWorkspace {
             agent_cancel: None,
             agent_plan: None,
             agent_plan_expanded: false,
-            agent_composer_expanded: false,
+            last_agent_prompt: None,
             agent_entries: Vec::new(),
             agent_next_turn_id: 1,
             agent_next_seg_id: 1,
@@ -1470,7 +1470,7 @@ impl FolioWorkspace {
         self.agent_entries.clear();
         self.agent_plan = None;
         self.agent_plan_expanded = false;
-        self.agent_composer_expanded = false;
+        self.last_agent_prompt = None;
         self.selected_skill = None;
         self.pending_approvals.clear();
         self.force_scroll_agent_to_bottom();
@@ -1499,7 +1499,6 @@ impl FolioWorkspace {
         }
         self.agent_prompt_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.agent_composer_expanded = false;
         self.trigger_agent_prompt(trimmed, None, cx);
     }
 
@@ -1561,12 +1560,13 @@ impl FolioWorkspace {
                 segments: Vec::new(),
                 artifacts: Vec::new(),
                 error: None,
+                error_code: None,
+                error_retryable: false,
                 cancelled: false,
             }));
         self.agent_running = true;
         self.agent_plan = None;
         self.agent_plan_expanded = false;
-        self.agent_composer_expanded = false;
         self.pending_approvals.clear();
         self.force_scroll_agent_to_bottom();
 
@@ -1581,6 +1581,7 @@ impl FolioWorkspace {
             None
         };
         let active_skill = self.selected_skill.take();
+        self.last_agent_prompt = Some((trimmed.clone(), active_skill.clone()));
         let (evt_tx, mut evt_rx) = mpsc::unbounded_channel::<AgentEvent>();
         let (done_tx, done_rx) = oneshot::channel();
 
@@ -1649,6 +1650,8 @@ impl FolioWorkspace {
                             && !turn.cancelled
                         {
                             turn.error = Some(err.to_string());
+                            turn.error_code = None;
+                            turn.error_retryable = false;
                         }
                     }
                 }
@@ -1731,8 +1734,14 @@ impl FolioWorkspace {
                     ws.agent_entries = replay_session_events_to_entries(&session, &events);
                     ws.active_session_id = Some(session.id.clone());
                     ws.show_history_drawer = false;
-                    ws.agent_composer_expanded = false;
                     ws.agent_plan = None;
+                    ws.last_agent_prompt = ws.agent_entries.iter().rev().find_map(|entry| {
+                        if let ChatEntry::User { text } = entry {
+                            Some((text.clone(), None))
+                        } else {
+                            None
+                        }
+                    });
                     ws.agent_usage = TokenUsage {
                         input_tokens: 0,
                         output_tokens: 0,
@@ -1839,8 +1848,14 @@ impl FolioWorkspace {
                 TimelineSegment::Text { streaming, .. } => {
                     *streaming = false;
                 }
-                TimelineSegment::ToolGroup { .. } => {}
+                TimelineSegment::ToolGroup { .. } | TimelineSegment::Status { .. } => {}
             }
+        }
+    }
+
+    fn drop_trailing_status(turn: &mut AssistantTurnState) {
+        while matches!(turn.segments.last(), Some(TimelineSegment::Status { .. })) {
+            turn.segments.pop();
         }
     }
 
@@ -1858,6 +1873,7 @@ impl FolioWorkspace {
                 }
                 let seg_id = self.alloc_seg_id();
                 if let Some(turn) = self.active_assistant_turn_mut() {
+                    Self::drop_trailing_status(turn);
                     if let Some(TimelineSegment::Text { streaming, .. }) = turn.segments.last_mut()
                     {
                         *streaming = false;
@@ -1885,6 +1901,7 @@ impl FolioWorkspace {
                 }
                 let seg_id = self.alloc_seg_id();
                 if let Some(turn) = self.active_assistant_turn_mut() {
+                    Self::drop_trailing_status(turn);
                     if let Some(TimelineSegment::Thinking {
                         collapsed,
                         finished,
@@ -1923,6 +1940,7 @@ impl FolioWorkspace {
                     duration_ms: None,
                 };
                 if let Some(turn) = self.active_assistant_turn_mut() {
+                    Self::drop_trailing_status(turn);
                     if let Some(last) = turn.segments.last_mut() {
                         match last {
                             TimelineSegment::Thinking {
@@ -1936,7 +1954,7 @@ impl FolioWorkspace {
                             TimelineSegment::Text { streaming, .. } => {
                                 *streaming = false;
                             }
-                            TimelineSegment::ToolGroup { .. } => {}
+                            TimelineSegment::ToolGroup { .. } | TimelineSegment::Status { .. } => {}
                         }
                     }
                     if let Some(TimelineSegment::ToolGroup { calls, .. }) = turn.segments.last_mut()
@@ -1988,8 +2006,12 @@ impl FolioWorkspace {
                 self.kernel_snapshot = self.services.kernel_snapshot(&self.active_conversation_id);
                 let seg_id = self.alloc_seg_id();
                 if let Some(turn) = self.active_assistant_turn_mut() {
+                    Self::drop_trailing_status(turn);
                     turn.is_running = false;
                     Self::finalize_turn_segments(turn);
+                    turn.error = None;
+                    turn.error_code = None;
+                    turn.error_retryable = false;
                     let has_text = turn.segments.iter().any(|s| {
                         matches!(s, TimelineSegment::Text { text, .. } if !text.trim().is_empty())
                     });
@@ -2003,24 +2025,24 @@ impl FolioWorkspace {
                 }
             }
             AgentEvent::StatusNotice(notice) => {
-                let line = match (notice.retry_attempt, notice.retry_max_attempts) {
-                    (Some(a), Some(m)) => {
-                        format!("> [{}] {} ({}/{})\n", notice.stage, notice.message, a, m)
-                    }
-                    _ => format!("> [{}] {}\n", notice.stage, notice.message),
-                };
-                let seg_id = self.alloc_seg_id();
                 if let Some(turn) = self.active_assistant_turn_mut() {
-                    if let Some(TimelineSegment::Text { text, .. }) = turn.segments.last_mut() {
-                        if !text.ends_with('\n') && !text.is_empty() {
-                            text.push('\n');
-                        }
-                        text.push_str(&line);
+                    if let Some(TimelineSegment::Status {
+                        stage,
+                        message,
+                        retry_attempt,
+                        retry_max_attempts,
+                    }) = turn.segments.last_mut()
+                    {
+                        *stage = notice.stage;
+                        *message = notice.message;
+                        *retry_attempt = notice.retry_attempt;
+                        *retry_max_attempts = notice.retry_max_attempts;
                     } else {
-                        turn.segments.push(TimelineSegment::Text {
-                            id: seg_id,
-                            text: line,
-                            streaming: false,
+                        turn.segments.push(TimelineSegment::Status {
+                            stage: notice.stage,
+                            message: notice.message,
+                            retry_attempt: notice.retry_attempt,
+                            retry_max_attempts: notice.retry_max_attempts,
                         });
                     }
                 }
@@ -2040,22 +2062,20 @@ impl FolioWorkspace {
                         }
                     }
                 }
-                let formatted_error = match error_code {
-                    Some(code) if retryable => format!("[{code}] {error}（可重试）"),
-                    Some(code) => format!("[{code}] {error}"),
-                    None if retryable => format!("{error}（可重试）"),
-                    None => error,
-                };
                 if let Some(turn) = self.active_assistant_turn_mut() {
+                    Self::drop_trailing_status(turn);
                     turn.is_running = false;
                     Self::finalize_turn_segments(turn);
-                    turn.error = Some(formatted_error);
+                    turn.error = Some(error);
+                    turn.error_code = error_code;
+                    turn.error_retryable = retryable;
                 }
             }
             AgentEvent::Cancelled { .. } => {
                 self.pending_approvals.clear();
                 self.kernel_snapshot = self.services.kernel_snapshot(&self.active_conversation_id);
                 if let Some(turn) = self.active_assistant_turn_mut() {
+                    Self::drop_trailing_status(turn);
                     turn.is_running = false;
                     Self::finalize_turn_segments(turn);
                     turn.cancelled = true;
@@ -2677,20 +2697,36 @@ impl FolioWorkspace {
                             ws.intraday_notice = None;
                         }
                         Ok(_) => {
-                            let synth = synthesize_intraday_from_daily(
+                            let region = MarketRegion::detect(
+                                &expected_sym,
+                                ws.quotes
+                                    .get(&expected_sym)
+                                    .and_then(|q| q.exchange.as_deref()),
+                                None,
+                            );
+                            let synth = synthesize_intraday_for_market(
                                 &ws.candles,
                                 ws.quotes.get(&expected_sym),
                                 5,
+                                region,
                             );
                             ws.intraday_candles = synth;
                             ws.intraday_notice =
                                 Some("暂未返回 5 分钟序列，已按日线平滑展示".into());
                         }
                         Err(_) => {
-                            let synth = synthesize_intraday_from_daily(
+                            let region = MarketRegion::detect(
+                                &expected_sym,
+                                ws.quotes
+                                    .get(&expected_sym)
+                                    .and_then(|q| q.exchange.as_deref()),
+                                None,
+                            );
+                            let synth = synthesize_intraday_for_market(
                                 &ws.candles,
                                 ws.quotes.get(&expected_sym),
                                 5,
+                                region,
                             );
                             ws.intraday_candles = synth;
                             ws.intraday_notice = Some(
@@ -3127,8 +3163,7 @@ impl Render for FolioWorkspace {
         let e_open_model_set = entity.clone();
         let e_history = entity.clone();
         let e_sel_hist = entity.clone();
-        let e_expand_composer = entity.clone();
-        let e_collapse_composer = entity.clone();
+        let e_retry = entity.clone();
         let e_send = entity.clone();
         let e_cancel = entity.clone();
         let e_art = entity.clone();
@@ -3151,7 +3186,6 @@ impl Render for FolioWorkspace {
                 is_running: self.agent_running,
                 plan: self.agent_plan.as_ref(),
                 plan_expanded: self.agent_plan_expanded,
-                composer_expanded: self.agent_composer_expanded,
                 entries: &self.agent_entries,
                 usage: &self.agent_usage,
                 prompt_input: &self.agent_prompt_input,
@@ -3253,20 +3287,14 @@ impl Render for FolioWorkspace {
                         ws.restore_history_session(sid, cx);
                     });
                 })),
-                on_expand_composer: Box::new(move |window, cx| {
-                    e_expand_composer.update(cx, |ws, cx| {
-                        ws.agent_composer_expanded = true;
-                        let fh = ws.agent_prompt_input.read(cx).focus_handle(cx);
-                        fh.focus(window, cx);
-                        cx.notify();
+                on_retry_last: std::rc::Rc::new(Box::new(move |cx| {
+                    e_retry.update(cx, |ws, cx| {
+                        let Some((prompt, skill)) = ws.last_agent_prompt.clone() else {
+                            return;
+                        };
+                        ws.trigger_agent_prompt(prompt, skill, cx);
                     });
-                }),
-                on_collapse_composer: Box::new(move |cx| {
-                    e_collapse_composer.update(cx, |ws, cx| {
-                        ws.agent_composer_expanded = false;
-                        cx.notify();
-                    });
-                }),
+                })),
                 on_send: Box::new(move |window, cx| {
                     e_send.update(cx, |ws, cx| ws.send_agent_prompt(window, cx));
                 }),
@@ -3484,8 +3512,10 @@ impl Render for FolioWorkspace {
                             };
                             let max_w = LEFT_SIDEBAR_MAX_W
                                 .min((win_w - other_w - CENTER_PANE_MIN_W).max(LEFT_SIDEBAR_MIN_W));
-                            let next = (drag.start_width + dx).clamp(LEFT_SIDEBAR_MIN_W, max_w);
-                            if (ws.left_sidebar_width - next).abs() >= 0.5 {
+                            let next = (drag.start_width + dx)
+                                .round()
+                                .clamp(LEFT_SIDEBAR_MIN_W, max_w);
+                            if (ws.left_sidebar_width - next).abs() >= 2.0 {
                                 ws.left_sidebar_width = next;
                                 cx.notify();
                             }
@@ -3499,8 +3529,10 @@ impl Render for FolioWorkspace {
                             let max_w = RIGHT_SIDEBAR_MAX_W.min(
                                 (win_w - other_w - CENTER_PANE_MIN_W).max(RIGHT_SIDEBAR_MIN_W),
                             );
-                            let next = (drag.start_width - dx).clamp(RIGHT_SIDEBAR_MIN_W, max_w);
-                            if (ws.right_sidebar_width - next).abs() >= 0.5 {
+                            let next = (drag.start_width - dx)
+                                .round()
+                                .clamp(RIGHT_SIDEBAR_MIN_W, max_w);
+                            if (ws.right_sidebar_width - next).abs() >= 2.0 {
                                 ws.right_sidebar_width = next;
                                 cx.notify();
                             }
@@ -3518,10 +3550,7 @@ impl Render for FolioWorkspace {
             .on_key_down(move |ev: &KeyDownEvent, _, cx| {
                 if ev.keystroke.key.as_str().eq_ignore_ascii_case("escape") {
                     e_esc.update(cx, |ws, cx| {
-                        if ws.agent_composer_expanded {
-                            ws.agent_composer_expanded = false;
-                            cx.notify();
-                        } else if ws.show_layout_popover {
+                        if ws.show_layout_popover {
                             ws.show_layout_popover = false;
                             cx.notify();
                         } else if ws.show_kernel_popover {

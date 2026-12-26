@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use gpui_kit::{
     App, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, IntoElement,
@@ -14,13 +15,21 @@ use gpui_kit::{
 use tokio::sync::oneshot;
 
 use folio_agent::BudgetPolicy;
-use folio_finance::{aggregate_candles_monthly, aggregate_candles_weekly};
+use folio_finance::{
+    Candle, MarketRegion, TechnicalIndicatorsSnapshot, aggregate_candles_monthly,
+    aggregate_candles_weekly, calculate_technical_indicators, slice_latest_trading_days,
+};
 use folio_sandbox::SandboxConfig;
 use folio_storage::{
     ArtifactRecord, EvidenceExplanationRecord, EvidenceRefRecord, FastInsightRecord,
 };
 
 use crate::charts::candlestick::ChartPeriod;
+use crate::charts::intraday::{classify_point_session, compute_intraday_vwap};
+use crate::charts::scale::{
+    CandleF64, CandleStyle, MAX_VISIBLE_BARS, MIN_VISIBLE_BARS, PriceScaleMode,
+    accumulate_zoom_step, extract_candles_f64, zoom_viewport_around_cursor,
+};
 use crate::charts::sub_chart::SubChartIndicator;
 use crate::services::AppServices;
 use crate::settings::{
@@ -93,13 +102,34 @@ pub fn truncate_title(raw: &str, max_chars: usize) -> String {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChartSeriesCacheKey {
+    market_rev: u64,
+    symbol: String,
+    period: ChartPeriod,
+    region: MarketRegion,
+    show_extended_hours: bool,
+    need_intraday_indicators: bool,
+}
+
+pub struct ChartSeriesCache {
+    key: ChartSeriesCacheKey,
+    all_bars: Arc<Vec<Candle>>,
+    bars_f64: Arc<Vec<CandleF64>>,
+    indicators: Option<Arc<TechnicalIndicatorsSnapshot>>,
+    intraday_vwap: Arc<Vec<f64>>,
+}
+
 pub enum TabPanelLocalState {
     Chart {
         last_symbol: String,
         last_period: ChartPeriod,
+        candle_style: CandleStyle,
+        price_scale_mode: PriceScaleMode,
         sub_indicator: SubChartIndicator,
         show_sma10: bool,
         show_boll: bool,
+        show_extended_hours: bool,
         show_side_rail: Option<bool>,
         side_rail_tab: ChartSideRailTab,
         visible_bars: usize,
@@ -108,6 +138,9 @@ pub enum TabPanelLocalState {
         hover_pos: Option<Point<Pixels>>,
         hovered_idx: Option<usize>,
         plot_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
+        series_cache: Option<ChartSeriesCache>,
+        zoom_scroll_accum: f32,
+        last_zoom_at: Option<Instant>,
     },
     Financials {
         last_symbol: String,
@@ -155,9 +188,12 @@ impl WorkspaceTabPanel {
             TabKey::Chart => TabPanelLocalState::Chart {
                 last_symbol: initial_symbol.to_string(),
                 last_period: ChartPeriod::Daily,
+                candle_style: CandleStyle::Solid,
+                price_scale_mode: PriceScaleMode::Linear,
                 sub_indicator: SubChartIndicator::Volume,
                 show_sma10: false,
                 show_boll: false,
+                show_extended_hours: true,
                 show_side_rail: None,
                 side_rail_tab: ChartSideRailTab::Tape,
                 visible_bars: 90,
@@ -166,6 +202,9 @@ impl WorkspaceTabPanel {
                 hover_pos: None,
                 hovered_idx: None,
                 plot_bounds: Arc::new(Mutex::new(None)),
+                series_cache: None,
+                zoom_scroll_accum: 0.0,
+                last_zoom_at: None,
             },
             TabKey::Financials => TabPanelLocalState::Financials {
                 last_symbol: initial_symbol.to_string(),
@@ -221,6 +260,8 @@ impl WorkspaceTabPanel {
                     pan_drag,
                     hover_pos,
                     hovered_idx,
+                    zoom_scroll_accum,
+                    last_zoom_at,
                     ..
                 } => {
                     if *last_symbol != sym || *last_period != period {
@@ -230,6 +271,8 @@ impl WorkspaceTabPanel {
                         *pan_drag = None;
                         *hover_pos = None;
                         *hovered_idx = None;
+                        *zoom_scroll_accum = 0.0;
+                        *last_zoom_at = None;
                     }
                 }
                 TabPanelLocalState::Financials {
@@ -673,11 +716,14 @@ impl Render for WorkspaceTabPanel {
         let win_w: f32 = window.viewport_size().width.into();
         let center_w = (win_w - ws.sidebar_occupied_width()).max(0.0);
 
-        match &self.local {
+        match &mut self.local {
             TabPanelLocalState::Chart {
+                candle_style,
+                price_scale_mode,
                 sub_indicator,
                 show_sma10,
                 show_boll,
+                show_extended_hours,
                 show_side_rail,
                 side_rail_tab,
                 visible_bars,
@@ -686,23 +732,126 @@ impl Render for WorkspaceTabPanel {
                 hover_pos,
                 hovered_idx,
                 plot_bounds,
+                series_cache,
+                last_zoom_at,
                 ..
             } => {
+                let region = ws.active_market_region();
+                let need_intraday_ind =
+                    ws.chart_period.is_intraday() && *sub_indicator != SubChartIndicator::Volume;
+                let cache_key = ChartSeriesCacheKey {
+                    market_rev: ws.view_sync_rev(&self.key),
+                    symbol: ws.active_symbol.clone(),
+                    period: ws.chart_period,
+                    region,
+                    show_extended_hours: *show_extended_hours,
+                    need_intraday_indicators: need_intraday_ind,
+                };
+                if series_cache.as_ref().is_none_or(|c| c.key != cache_key) {
+                    let (all_bars_vec, indicators_opt, vwap_vec) = match ws.chart_period {
+                        ChartPeriod::Intraday => {
+                            let mut pts = slice_latest_trading_days(&ws.intraday_candles, 1);
+                            if !*show_extended_hours {
+                                let reg: Vec<Candle> = pts
+                                    .iter()
+                                    .filter(|c| {
+                                        !classify_point_session(&c.date, region).is_extended()
+                                    })
+                                    .cloned()
+                                    .collect();
+                                if !reg.is_empty() {
+                                    pts = reg;
+                                }
+                            }
+                            let vw = compute_intraday_vwap(&pts);
+                            let ind = (need_intraday_ind && !pts.is_empty()).then(|| {
+                                Arc::new(calculate_technical_indicators("INTRADAY", &pts))
+                            });
+                            (pts, ind, vw)
+                        }
+                        ChartPeriod::FiveDay => {
+                            let mut pts = slice_latest_trading_days(&ws.intraday_candles, 5);
+                            if !*show_extended_hours {
+                                let reg: Vec<Candle> = pts
+                                    .iter()
+                                    .filter(|c| {
+                                        !classify_point_session(&c.date, region).is_extended()
+                                    })
+                                    .cloned()
+                                    .collect();
+                                if !reg.is_empty() {
+                                    pts = reg;
+                                }
+                            }
+                            let vw = compute_intraday_vwap(&pts);
+                            let ind = (need_intraday_ind && !pts.is_empty()).then(|| {
+                                Arc::new(calculate_technical_indicators("INTRADAY", &pts))
+                            });
+                            (pts, ind, vw)
+                        }
+                        ChartPeriod::Daily => (
+                            ws.candles.clone(),
+                            ws.indicators.clone().map(Arc::new),
+                            Vec::new(),
+                        ),
+                        ChartPeriod::Weekly => {
+                            let weekly_all = aggregate_candles_weekly(&ws.candles);
+                            let ind = (!weekly_all.is_empty()).then(|| {
+                                Arc::new(calculate_technical_indicators(
+                                    &ws.active_symbol,
+                                    &weekly_all,
+                                ))
+                            });
+                            (weekly_all, ind, Vec::new())
+                        }
+                        ChartPeriod::Monthly => {
+                            let monthly_all = aggregate_candles_monthly(&ws.candles);
+                            let ind = (!monthly_all.is_empty()).then(|| {
+                                Arc::new(calculate_technical_indicators(
+                                    &ws.active_symbol,
+                                    &monthly_all,
+                                ))
+                            });
+                            (monthly_all, ind, Vec::new())
+                        }
+                    };
+                    let bars_f64 = Arc::new(extract_candles_f64(&all_bars_vec));
+                    *series_cache = Some(ChartSeriesCache {
+                        key: cache_key,
+                        all_bars: Arc::new(all_bars_vec),
+                        bars_f64,
+                        indicators: indicators_opt,
+                        intraday_vwap: Arc::new(vwap_vec),
+                    });
+                }
+                let cached = series_cache.as_ref().expect("series cache populated");
+                let cached_all_bars = Arc::clone(&cached.all_bars);
+                let cached_bars_f64 = Arc::clone(&cached.bars_f64);
+                let cached_indicators = cached.indicators.clone();
+                let cached_vwap = Arc::clone(&cached.intraday_vwap);
+                let is_zooming =
+                    last_zoom_at.is_some_and(|t| t.elapsed() < Duration::from_millis(140));
+
                 let ws_period = ws_entity.downgrade();
                 let ws_sma5 = ws_entity.downgrade();
                 let ws_sma20 = ws_entity.downgrade();
                 let ws_sma50 = ws_entity.downgrade();
                 let ws_retry = ws_entity.downgrade();
                 let ws_agent = ws_entity.downgrade();
-                let ws_pan_len = ws_entity.downgrade();
                 let self_period = self_entity.downgrade();
+                let self_style = self_entity.downgrade();
+                let self_scale = self_entity.downgrade();
+                let self_preset = self_entity.downgrade();
                 let self_sub = self_entity.downgrade();
                 let self_sma10 = self_entity.downgrade();
                 let self_boll = self_entity.downgrade();
+                let self_ext = self_entity.downgrade();
                 let self_rail = self_entity.downgrade();
                 let self_rail_tab = self_entity.downgrade();
                 let self_hover = self_entity.downgrade();
+                let self_leave = self_entity.downgrade();
                 let self_zoom = self_entity.downgrade();
+                let self_step_zoom = self_entity.downgrade();
                 let self_pan_start = self_entity.downgrade();
                 let self_pan_move = self_entity.downgrade();
                 let self_pan_end = self_entity.downgrade();
@@ -711,7 +860,7 @@ impl Render for WorkspaceTabPanel {
                 render_chart_view(
                     ChartViewProps {
                         symbol: &ws.active_symbol,
-                        market_region: ws.active_market_region(),
+                        market_region: region,
                         currency_symbol: ws.active_currency_symbol(),
                         is_mock_mode: ws.services.finance.is_mock_mode(),
                         last_realtime_sync_at: ws.last_realtime_sync_at.as_deref(),
@@ -719,24 +868,30 @@ impl Render for WorkspaceTabPanel {
                         profile: ws.current_profile(),
                         statements: ws.statements.as_ref(),
                         candles: &ws.candles,
-                        intraday_candles: &ws.intraday_candles,
-                        indicators: ws.indicators.as_ref(),
+                        all_bars: cached_all_bars,
+                        bars_f64: cached_bars_f64,
+                        indicators: cached_indicators,
+                        intraday_vwap: cached_vwap,
                         is_loading_market: ws.is_loading_market,
                         is_loading_intraday: ws.is_loading_intraday,
                         market_error: ws.market_error.as_deref(),
                         intraday_notice: ws.intraday_notice.as_deref(),
                         chart_period: ws.chart_period,
+                        candle_style: *candle_style,
+                        price_scale_mode: *price_scale_mode,
                         sub_indicator: *sub_indicator,
                         show_sma5: ws.show_sma5,
                         show_sma10: *show_sma10,
                         show_sma20: ws.show_sma20,
                         show_sma50: ws.show_sma50,
                         show_boll: *show_boll,
+                        show_extended_hours: *show_extended_hours,
                         show_side_rail: show_side_rail.unwrap_or(center_w >= 820.0),
                         side_rail_tab: *side_rail_tab,
                         visible_bars: *visible_bars,
                         pan_offset: *pan_offset,
                         is_panning: pan_drag.is_some(),
+                        is_zooming,
                         hover_pos: *hover_pos,
                         hovered_idx: *hovered_idx,
                         plot_bounds: Arc::clone(plot_bounds),
@@ -750,6 +905,8 @@ impl Render for WorkspaceTabPanel {
                                     pan_drag,
                                     hover_pos,
                                     hovered_idx,
+                                    zoom_scroll_accum,
+                                    last_zoom_at,
                                     ..
                                 } = &mut panel.local
                                 {
@@ -758,11 +915,63 @@ impl Render for WorkspaceTabPanel {
                                     *pan_drag = None;
                                     *hover_pos = None;
                                     *hovered_idx = None;
+                                    *zoom_scroll_accum = 0.0;
+                                    *last_zoom_at = None;
                                 }
                                 cx.notify();
                             });
                             let _ = ws_period.update(cx, |ws, cx| {
                                 ws.set_chart_period(period, cx);
+                            });
+                        }),
+                        on_select_candle_style: Rc::new(move |style, cx| {
+                            let _ = self_style.update(cx, |panel, cx| {
+                                if let TabPanelLocalState::Chart { candle_style, .. } =
+                                    &mut panel.local
+                                {
+                                    *candle_style = style;
+                                    cx.notify();
+                                }
+                            });
+                        }),
+                        on_select_price_scale_mode: Rc::new(move |mode, cx| {
+                            let _ = self_scale.update(cx, |panel, cx| {
+                                if let TabPanelLocalState::Chart {
+                                    price_scale_mode, ..
+                                } = &mut panel.local
+                                {
+                                    *price_scale_mode = mode;
+                                    cx.notify();
+                                }
+                            });
+                        }),
+                        on_apply_range_preset: Rc::new(move |preset, cx| {
+                            let _ = self_preset.update(cx, |panel, cx| {
+                                if let TabPanelLocalState::Chart {
+                                    visible_bars,
+                                    pan_offset,
+                                    pan_drag,
+                                    hovered_idx,
+                                    hover_pos,
+                                    series_cache,
+                                    ..
+                                } = &mut panel.local
+                                {
+                                    let total_bars = series_cache
+                                        .as_ref()
+                                        .map(|c| c.all_bars.len())
+                                        .unwrap_or(0);
+                                    let target = preset
+                                        .bars()
+                                        .min(total_bars.max(MIN_VISIBLE_BARS))
+                                        .clamp(MIN_VISIBLE_BARS, MAX_VISIBLE_BARS);
+                                    *visible_bars = target;
+                                    *pan_offset = 0;
+                                    *pan_drag = None;
+                                    *hovered_idx = None;
+                                    *hover_pos = None;
+                                    cx.notify();
+                                }
                             });
                         }),
                         on_select_sub_indicator: Rc::new(move |ind, cx| {
@@ -812,6 +1021,22 @@ impl Render for WorkspaceTabPanel {
                                     &mut panel.local
                                 {
                                     *show_boll = !*show_boll;
+                                    cx.notify();
+                                }
+                            });
+                        }),
+                        on_toggle_extended_hours: Box::new(move |cx| {
+                            let _ = self_ext.update(cx, |panel, cx| {
+                                if let TabPanelLocalState::Chart {
+                                    show_extended_hours,
+                                    hover_pos,
+                                    hovered_idx,
+                                    ..
+                                } = &mut panel.local
+                                {
+                                    *show_extended_hours = !*show_extended_hours;
+                                    *hover_pos = None;
+                                    *hovered_idx = None;
                                     cx.notify();
                                 }
                             });
@@ -876,20 +1101,86 @@ impl Render for WorkspaceTabPanel {
                                 }
                             });
                         }),
-                        on_zoom: Rc::new(move |delta_y, cx| {
-                            let _ = self_zoom.update(cx, |panel, cx| {
+                        on_hover_leave: Rc::new(move |cx| {
+                            let _ = self_leave.update(cx, |panel, cx| {
                                 if let TabPanelLocalState::Chart {
-                                    visible_bars,
+                                    hover_pos,
                                     hovered_idx,
+                                    pan_drag,
                                     ..
                                 } = &mut panel.local
                                 {
-                                    let step: isize = if delta_y > 0.0 { -10 } else { 10 };
-                                    let next =
-                                        ((*visible_bars as isize) + step).clamp(20, 240) as usize;
-                                    if next != *visible_bars {
-                                        *visible_bars = next;
-                                        *hovered_idx = None;
+                                    let changed = hover_pos.take().is_some()
+                                        || hovered_idx.take().is_some()
+                                        || pan_drag.take().is_some();
+                                    if changed {
+                                        cx.notify();
+                                    }
+                                }
+                            });
+                        }),
+                        on_zoom: Rc::new(move |delta_y, cursor_frac_x, cx| {
+                            let _ = self_zoom.update(cx, |panel, cx| {
+                                if let TabPanelLocalState::Chart {
+                                    visible_bars,
+                                    pan_offset,
+                                    series_cache,
+                                    zoom_scroll_accum,
+                                    last_zoom_at,
+                                    ..
+                                } = &mut panel.local
+                                {
+                                    let Some(step_delta) =
+                                        accumulate_zoom_step(zoom_scroll_accum, delta_y)
+                                    else {
+                                        return;
+                                    };
+                                    let total_bars = series_cache
+                                        .as_ref()
+                                        .map(|c| c.all_bars.len())
+                                        .unwrap_or(0);
+                                    let (next_vis, next_pan) = zoom_viewport_around_cursor(
+                                        *visible_bars,
+                                        *pan_offset,
+                                        total_bars,
+                                        step_delta,
+                                        cursor_frac_x,
+                                    );
+                                    if next_vis != *visible_bars || next_pan != *pan_offset {
+                                        *visible_bars = next_vis;
+                                        *pan_offset = next_pan;
+                                        *last_zoom_at = Some(Instant::now());
+                                        cx.notify();
+                                    }
+                                }
+                            });
+                        }),
+                        on_step_zoom: Rc::new(move |zoom_in, cx| {
+                            let _ = self_step_zoom.update(cx, |panel, cx| {
+                                if let TabPanelLocalState::Chart {
+                                    visible_bars,
+                                    pan_offset,
+                                    series_cache,
+                                    last_zoom_at,
+                                    ..
+                                } = &mut panel.local
+                                {
+                                    let total_bars = series_cache
+                                        .as_ref()
+                                        .map(|c| c.all_bars.len())
+                                        .unwrap_or(0);
+                                    let delta = if zoom_in { 10.0 } else { -10.0 };
+                                    let (next_vis, next_pan) = zoom_viewport_around_cursor(
+                                        *visible_bars,
+                                        *pan_offset,
+                                        total_bars,
+                                        delta,
+                                        0.85,
+                                    );
+                                    if next_vis != *visible_bars || next_pan != *pan_offset {
+                                        *visible_bars = next_vis;
+                                        *pan_offset = next_pan;
+                                        *last_zoom_at = Some(Instant::now());
                                         cx.notify();
                                     }
                                 }
@@ -909,32 +1200,23 @@ impl Render for WorkspaceTabPanel {
                             });
                         }),
                         on_pan_move: Rc::new(move |mouse_x, plot_w, cx| {
-                            let total_bars = ws_pan_len
-                                .upgrade()
-                                .map(|ws| {
-                                    let r = ws.read(cx);
-                                    match r.chart_period {
-                                        ChartPeriod::Weekly => {
-                                            aggregate_candles_weekly(&r.candles).len()
-                                        }
-                                        ChartPeriod::Monthly => {
-                                            aggregate_candles_monthly(&r.candles).len()
-                                        }
-                                        _ => r.candles.len(),
-                                    }
-                                })
-                                .unwrap_or(0);
                             let _ = self_pan_move.update(cx, |panel, cx| {
                                 if let TabPanelLocalState::Chart {
                                     visible_bars,
                                     pan_offset,
                                     pan_drag: Some((start_x, start_pan)),
                                     hovered_idx,
+                                    series_cache,
                                     ..
                                 } = &mut panel.local
                                 {
-                                    let take_n =
-                                        (*visible_bars).clamp(20, 240).min(total_bars.max(1));
+                                    let total_bars = series_cache
+                                        .as_ref()
+                                        .map(|c| c.all_bars.len())
+                                        .unwrap_or(0);
+                                    let take_n = (*visible_bars)
+                                        .clamp(MIN_VISIBLE_BARS, MAX_VISIBLE_BARS)
+                                        .min(total_bars.max(1));
                                     let max_pan = total_bars.saturating_sub(take_n) as isize;
                                     let dx = mouse_x - *start_x;
                                     let delta_bars =

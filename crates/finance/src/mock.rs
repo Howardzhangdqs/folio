@@ -6,12 +6,13 @@ use rust_decimal::Decimal;
 use tokio_util::sync::CancellationToken;
 
 use crate::fmp::error::DataError;
-use crate::indicators::synthesize_intraday_from_daily;
+use crate::indicators::synthesize_intraday_for_market;
 use crate::models::{
     AnalystEstimateRow, BalanceSheetRow, Candle, CandleInterval, CashFlowRow, CompanyProfile,
     EarningsTranscript, FinancialRatiosRow, FinancialStatements, HistoricalPriceRequest,
-    IncomeStatementRow, KeyMetricsRow, ProviderCapabilities, Quote, RevenueSegmentItem,
-    ScreenerFilter, ScreenerResult, StatementRequest, StockNewsItem, Symbol, SymbolSearchHit,
+    IncomeStatementRow, KeyMetricsRow, MarketRegion, ProviderCapabilities, Quote,
+    RevenueSegmentItem, ScreenerFilter, ScreenerResult, StatementRequest, StockNewsItem, Symbol,
+    SymbolSearchHit,
 };
 use crate::provider::FinancialDataProvider;
 
@@ -142,7 +143,12 @@ impl FinancialDataProvider for MockFinancialProvider {
         }
         let bundle = self.get_bundle(&request.symbol, "historical-price-eod/full")?;
         let mut candles = if matches!(request.interval, CandleInterval::FiveMin) {
-            synthesize_intraday_from_daily(&bundle.candles, Some(&bundle.quote), 5)
+            let region = MarketRegion::detect(
+                request.symbol.as_str(),
+                bundle.quote.exchange.as_deref(),
+                Some(bundle.profile.currency.as_str()),
+            );
+            synthesize_intraday_for_market(&bundle.candles, Some(&bundle.quote), 5, region)
         } else {
             bundle.candles.clone()
         };

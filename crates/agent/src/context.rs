@@ -66,7 +66,7 @@ pub fn build_system_preamble_with_context(
          3. For custom quantitative modeling, Monte Carlo simulation, regression, or portfolio math, use `run_python_analysis` (persistent Wasm sandbox with numpy/scipy/pandas/statsmodels/sklearn and built-in `folio` SDK). Reuse live kernel variables instead of re-fetching.\n\
          4. Large tool outputs (>12 KiB) are offloaded to disk and replaced with `[STORED OUTPUT ref=\"out-N\" ...]` previews; use `output_query` (`wc`, `head`, `tail`, `lines`, `grep`, `json_path`) to inspect slices, or keep `get_historical_prices` referenced by `dataset_id`.\n\
          5. When user-imported local files exist in the workspace, inspect them via `list_workspace_files` and `query_workspace_file` (`info`, `json_path`, `json_search`, `grep`, `lines`) or `folio.read_workspace_file(file_id, as_json=True)` inside Python; strictly respect each file's coverage window and quality notices (e.g. `reference_only` mentions are not confirmed supply contracts).\n\
-         6. VERIFY before synthesizing: cross-check units (DCF rates must be decimals like `0.095`, never `9.5`), reporting periods, signs, and cash-flow conversion (`FCF / Net Income`). If an endpoint is empty or unauthorized, explicitly mark it unavailable.\n\
+         6. VERIFY before synthesizing: cross-check units (DCF rates must be decimals like `0.095`, never `9.5`), reporting periods, signs, and cash-flow conversion: `FCF / Net Income`. If an endpoint is empty or unauthorized, explicitly mark it unavailable.\n\
          7. Distinguish `LiveQuote`, `HistoricalFiling`, `ModelEstimate`, and `UserAssumption`. Persist formal conclusions with `create_research_report` citing exact values matching tool outputs so evidence reconciliation passes cleanly.\n\
          8. Maintain the preset Todo List via `update_todo_list` (`pending`, `in_progress`, `done`, `skipped`, `failed`) and briefly state your immediate intent in 1-2 sentences before tool calls."
             .to_string(),
@@ -194,4 +194,37 @@ pub fn truncate_history_to_char_budget(
     }
     kept.reverse();
     kept
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::skills::SkillsRegistry;
+
+    #[test]
+    fn system_preamble_and_skills_avoid_upstream_waf_token() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let registry = SkillsRegistry::load_default(Some(&root));
+        let skills = registry.list();
+        let skill_refs: Vec<&_> = skills.iter().collect();
+        let prompt = super::build_system_preamble_with_skills(
+            Some("NVDA"),
+            &["NVDA".to_string()],
+            &skill_refs,
+            skills,
+            None,
+        );
+        let lower = prompt.to_ascii_lowercase();
+        assert!(
+            !lower.contains("version(") && !lower.contains("version ("),
+            "system prompt must not contain `version (` sequence, which triggers the upstream gateway WAF"
+        );
+        for sk in skills {
+            let sk_lower = sk.instructions.to_ascii_lowercase();
+            assert!(
+                !sk_lower.contains("version(") && !sk_lower.contains("version ("),
+                "skill `{}` contains upstream WAF trigger sequence `version (`",
+                sk.id
+            );
+        }
+    }
 }

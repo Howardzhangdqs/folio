@@ -1,7 +1,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use folio_finance::MarketRegion;
@@ -444,6 +444,67 @@ pub fn chart_hover_band() -> Hsla {
         hsla_with_alpha(0xFFFFFF, 0.05)
     } else {
         hsla_with_alpha(0x17181B, 0.05)
+    }
+}
+
+fn with_alpha(mut color: Hsla, alpha: f32) -> Hsla {
+    color.a = alpha;
+    color
+}
+
+pub fn volume_gain() -> Hsla {
+    with_alpha(gain_color(), if is_dark() { 0.48 } else { 0.42 })
+}
+
+pub fn volume_loss() -> Hsla {
+    with_alpha(loss_color(), if is_dark() { 0.48 } else { 0.42 })
+}
+
+pub fn macd_gain_fading() -> Hsla {
+    with_alpha(gain_color(), 0.36)
+}
+
+pub fn macd_loss_fading() -> Hsla {
+    with_alpha(loss_color(), 0.36)
+}
+
+pub fn rsi_band_fill() -> Hsla {
+    with_alpha(ma_sma20(), if is_dark() { 0.07 } else { 0.06 })
+}
+
+pub fn chart_watermark() -> Hsla {
+    with_alpha(text_primary(), if is_dark() { 0.06 } else { 0.05 })
+}
+
+pub fn chart_tooltip_bg() -> Hsla {
+    with_alpha(bg_elevated(), 0.94)
+}
+
+pub fn chart_legend_bg() -> Hsla {
+    with_alpha(bg_root(), 0.78)
+}
+
+pub fn chart_extended_session_bg() -> Hsla {
+    if is_dark() {
+        hsla_with_alpha(0xFFFFFF, 0.045)
+    } else {
+        hsla_with_alpha(0x17181B, 0.045)
+    }
+}
+
+pub fn chart_session_divider() -> Hsla {
+    if is_dark() {
+        hsla_with_alpha(0x9898A0, 0.55)
+    } else {
+        hsla_with_alpha(0x52525B, 0.48)
+    }
+}
+
+pub fn chart_extended_line() -> Hsla {
+    if is_dark() {
+        rgb(0x7DD3FC).into()
+    } else {
+        rgb(0x0369A1).into()
     }
 }
 
@@ -1697,13 +1758,40 @@ fn folio_markdown_extensions() -> MarkdownExtensions {
         .clone()
 }
 
-/// 原生 GPUI Component Markdown 渲染视图（随当前主题自动切换暗/浅语法高亮与正文色，表格支持横向滚动，数学公式结构化渲染）
-pub fn markdown_view(
+fn preprocess_markdown_cached(raw: &str) -> SharedString {
+    const MAX_ENTRIES: usize = 64;
+    static CACHE: OnceLock<Mutex<Vec<(u64, String, SharedString)>>> = OnceLock::new();
+
+    let mut hasher = DefaultHasher::new();
+    raw.hash(&mut hasher);
+    let hash = hasher.finish();
+
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(MAX_ENTRIES)));
+    if let Ok(mut guard) = cache.lock() {
+        if let Some(pos) = guard.iter().position(|(h, k, _)| *h == hash && k == raw) {
+            let entry = guard.remove(pos);
+            let out = entry.2.clone();
+            guard.push(entry);
+            return out;
+        }
+        let processed: SharedString = preprocess_markdown_for_gpui(raw).into();
+        if guard.len() >= MAX_ENTRIES {
+            guard.remove(0);
+        }
+        guard.push((hash, raw.to_string(), processed.clone()));
+        return processed;
+    }
+
+    preprocess_markdown_for_gpui(raw).into()
+}
+
+fn markdown_view_with_size(
     id: impl Into<ElementId>,
     source: impl Into<SharedString>,
+    chat: bool,
 ) -> impl IntoElement {
     let raw: SharedString = source.into();
-    let processed: SharedString = preprocess_markdown_for_gpui(raw.as_ref()).into();
+    let processed: SharedString = preprocess_markdown_cached(raw.as_ref());
     let dark = is_dark();
     let mut table_style = StyleRefinement::default();
     table_style.overflow.x = Some(Overflow::Scroll);
@@ -1715,20 +1803,36 @@ pub fn markdown_view(
         } else {
             HighlightTheme::default_light()
         },
-        paragraph_gap: rems(0.45),
-        heading_base_font_size: px(14.0),
+        paragraph_gap: rems(if chat { 0.55 } else { 0.45 }),
+        heading_base_font_size: px(if chat { 15.0 } else { 14.0 }),
         table: table_style,
         ..Default::default()
     };
 
-    div().w_full().min_w_0().overflow_hidden().child(
-        TextView::markdown(id, processed)
-            .selectable(true)
-            .style(style)
-            .markdown_extensions(folio_markdown_extensions())
-            .text_xs()
-            .text_color(text_primary()),
-    )
+    let view = TextView::markdown(id, processed)
+        .selectable(true)
+        .style(style)
+        .markdown_extensions(folio_markdown_extensions())
+        .text_color(text_primary());
+    let view = if chat { view.text_sm() } else { view.text_xs() };
+
+    div().w_full().min_w_0().overflow_hidden().child(view)
+}
+
+/// 原生 GPUI Component Markdown 渲染视图（随当前主题自动切换暗/浅语法高亮与正文色，表格支持横向滚动，数学公式结构化渲染）
+pub fn markdown_view(
+    id: impl Into<ElementId>,
+    source: impl Into<SharedString>,
+) -> impl IntoElement {
+    markdown_view_with_size(id, source, false)
+}
+
+/// 对话时间线专用的 Markdown 渲染视图：正文使用更接近阅读器的 `text_sm` 字号与更舒展的段间距。
+pub fn markdown_view_chat(
+    id: impl Into<ElementId>,
+    source: impl Into<SharedString>,
+) -> impl IntoElement {
+    markdown_view_with_size(id, source, true)
 }
 
 #[cfg(test)]

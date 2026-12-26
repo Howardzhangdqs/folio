@@ -188,7 +188,9 @@ pub fn build_dyn_model(
     }
 }
 
-/// 复用与 `rig` 同源的 Reqwest 客户端，用于拉取 `/models` 等轻量 HTTP 端点。
+/// 复用与 `rig` 同源的 Reqwest 客户端，仅用于拉取 `/models` 等轻量元数据 HTTP 端点。
+///
+/// 禁止用于 LLM 流式对话：此处的整包 `.timeout(...)` 会在长响应中途掐断 SSE 流。
 fn raw_reqwest_client() -> rig::rig_reqwest::reqwest::Client {
     static CLIENT: std::sync::OnceLock<rig::rig_reqwest::reqwest::Client> =
         std::sync::OnceLock::new();
@@ -196,18 +198,46 @@ fn raw_reqwest_client() -> rig::rig_reqwest::reqwest::Client {
         .get_or_init(|| {
             rig::rig_reqwest::reqwest::Client::builder()
                 .user_agent("folio")
-                .timeout(std::time::Duration::from_secs(20))
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(20))
                 .build()
                 .unwrap_or_default()
         })
         .clone()
 }
 
+const LLM_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const LLM_READ_TIMEOUT: Duration = Duration::from_secs(120);
+const LLM_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+
+/// 构建专用于 LLM 流式对话的 Reqwest 客户端。
+///
+/// 仅设置建连超时、空闲读超时与 TCP Keep-Alive，不设置整包 `.timeout(...)`，
+/// 以避免长推演/长思考流式输出被中途截断；总耗时由外层 `AgentRuntime` 的
+/// `budget.total_timeout_secs` 及各处 `tokio::time::timeout` / `CancellationToken` 统一控制。
+fn build_llm_reqwest_client(
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> rig::rig_reqwest::reqwest::Client {
+    rig::rig_reqwest::reqwest::Client::builder()
+        .user_agent("folio")
+        .connect_timeout(connect_timeout)
+        .read_timeout(read_timeout)
+        .tcp_keepalive(LLM_TCP_KEEPALIVE)
+        .build()
+        .unwrap_or_default()
+}
+
 fn folio_llm_http_client() -> rig::http_client::ReqwestClient {
     static CLIENT: std::sync::OnceLock<rig::http_client::ReqwestClient> =
         std::sync::OnceLock::new();
     CLIENT
-        .get_or_init(|| rig::http_client::ReqwestClient::from(raw_reqwest_client()))
+        .get_or_init(|| {
+            rig::http_client::ReqwestClient::from(build_llm_reqwest_client(
+                LLM_CONNECT_TIMEOUT,
+                LLM_READ_TIMEOUT,
+            ))
+        })
         .clone()
 }
 
@@ -1192,7 +1222,8 @@ mod tests {
     use folio_storage::StoragePool;
 
     use super::{
-        ThinkTagSplitter, drive_multi_turn_stream, map_prompt_error, run_lightweight_completion,
+        ThinkTagSplitter, build_llm_reqwest_client, drive_multi_turn_stream, map_prompt_error,
+        run_lightweight_completion,
     };
     use crate::events::{AgentEvent, ResearchPlan};
     use crate::models::{
@@ -1523,5 +1554,84 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, AgentError::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn llm_http_client_allows_streaming_longer_than_read_timeout() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf);
+            let headers =
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            stream.write_all(headers.as_bytes()).unwrap();
+            stream.flush().unwrap();
+
+            for i in 1..=4 {
+                std::thread::sleep(Duration::from_millis(80));
+                let payload = format!("chunk-{i}|");
+                let frame = format!("{:x}\r\n{payload}\r\n", payload.len());
+                stream.write_all(frame.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+            stream.write_all(b"0\r\n\r\n").unwrap();
+            stream.flush().unwrap();
+        });
+
+        let client = build_llm_reqwest_client(Duration::from_secs(5), Duration::from_millis(180));
+        let body = client
+            .get(format!("http://{addr}/stream"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+
+        server.join().unwrap();
+        assert_eq!(body, "chunk-1|chunk-2|chunk-3|chunk-4|");
+    }
+
+    #[tokio::test]
+    async fn llm_http_client_triggers_read_timeout_on_stalled_stream() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf);
+            let headers =
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            stream.write_all(headers.as_bytes()).unwrap();
+            let first = "first-chunk";
+            let frame = format!("{:x}\r\n{first}\r\n", first.len());
+            stream.write_all(frame.as_bytes()).unwrap();
+            stream.flush().unwrap();
+
+            // 模拟上游流中途长时间无数据，超过客户端 read_timeout。
+            std::thread::sleep(Duration::from_millis(400));
+        });
+
+        let client = build_llm_reqwest_client(Duration::from_secs(5), Duration::from_millis(120));
+        let res = client
+            .get(format!("http://{addr}/stalled"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await;
+
+        assert!(res.is_err(), "expected stalled stream to hit read_timeout");
+        server.join().unwrap();
     }
 }

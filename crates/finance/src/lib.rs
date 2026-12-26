@@ -11,7 +11,7 @@ pub use fmp::scheduler::FmpRequestScheduler;
 pub use indicators::{
     LatestIndicatorSummary, TechnicalIndicatorsSnapshot, aggregate_candles_monthly,
     aggregate_candles_weekly, calculate_technical_indicators, slice_latest_trading_days, sma,
-    synthesize_intraday_from_daily,
+    synthesize_intraday_for_market, synthesize_intraday_from_daily,
 };
 pub use mock::MockFinancialProvider;
 pub use models::{

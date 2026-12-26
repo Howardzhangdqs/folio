@@ -3,7 +3,7 @@ use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde::{Deserialize, Serialize};
 
-use crate::models::{Candle, Quote};
+use crate::models::{Candle, MarketRegion, Quote};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TechnicalIndicatorsSnapshot {
@@ -550,6 +550,283 @@ pub fn synthesize_intraday_from_daily(
     out
 }
 
+/// 按所属市场的真实交易时段（含集合竞价/盘前盘后，跳过午休）基于最近 `trading_days` 个日线合成平滑分时序列。
+pub fn synthesize_intraday_for_market(
+    daily: &[Candle],
+    quote: Option<&Quote>,
+    trading_days: usize,
+    region: MarketRegion,
+) -> Vec<Candle> {
+    if daily.is_empty() || trading_days == 0 {
+        return Vec::new();
+    }
+    const CN_SLOTS: [(u32, u32, bool); 30] = [
+        (9, 15, true),
+        (9, 20, true),
+        (9, 25, true),
+        (9, 30, false),
+        (9, 40, false),
+        (9, 50, false),
+        (10, 0, false),
+        (10, 10, false),
+        (10, 20, false),
+        (10, 30, false),
+        (10, 40, false),
+        (10, 50, false),
+        (11, 0, false),
+        (11, 10, false),
+        (11, 20, false),
+        (11, 30, false),
+        (13, 5, false),
+        (13, 15, false),
+        (13, 25, false),
+        (13, 35, false),
+        (13, 45, false),
+        (13, 55, false),
+        (14, 5, false),
+        (14, 15, false),
+        (14, 25, false),
+        (14, 35, false),
+        (14, 45, false),
+        (14, 55, false),
+        (14, 57, true),
+        (15, 0, true),
+    ];
+    const HK_SLOTS: [(u32, u32, bool); 28] = [
+        (9, 0, true),
+        (9, 15, true),
+        (9, 20, true),
+        (9, 30, false),
+        (9, 45, false),
+        (10, 0, false),
+        (10, 15, false),
+        (10, 30, false),
+        (10, 45, false),
+        (11, 0, false),
+        (11, 15, false),
+        (11, 30, false),
+        (11, 45, false),
+        (12, 0, false),
+        (13, 5, false),
+        (13, 20, false),
+        (13, 35, false),
+        (13, 50, false),
+        (14, 5, false),
+        (14, 20, false),
+        (14, 35, false),
+        (14, 50, false),
+        (15, 5, false),
+        (15, 20, false),
+        (15, 35, false),
+        (15, 50, false),
+        (16, 0, true),
+        (16, 8, true),
+    ];
+    const US_SLOTS: [(u32, u32, bool); 34] = [
+        (8, 0, true),
+        (8, 30, true),
+        (9, 0, true),
+        (9, 25, true),
+        (9, 30, false),
+        (9, 45, false),
+        (10, 0, false),
+        (10, 15, false),
+        (10, 30, false),
+        (10, 45, false),
+        (11, 0, false),
+        (11, 15, false),
+        (11, 30, false),
+        (11, 45, false),
+        (12, 0, false),
+        (12, 15, false),
+        (12, 30, false),
+        (12, 45, false),
+        (13, 0, false),
+        (13, 15, false),
+        (13, 30, false),
+        (13, 45, false),
+        (14, 0, false),
+        (14, 15, false),
+        (14, 30, false),
+        (14, 45, false),
+        (15, 0, false),
+        (15, 15, false),
+        (15, 30, false),
+        (15, 45, false),
+        (16, 0, false),
+        (16, 5, true),
+        (16, 30, true),
+        (17, 0, true),
+    ];
+
+    let slots: &[(u32, u32, bool)] = match region {
+        MarketRegion::Cn => &CN_SLOTS,
+        MarketRegion::Hk => &HK_SLOTS,
+        MarketRegion::Us => &US_SLOTS,
+    };
+    let n_slots = slots.len();
+    let pre_count = slots.iter().take_while(|(_, _, ext)| *ext).count();
+    let post_count = slots.iter().rev().take_while(|(_, _, ext)| *ext).count();
+    let reg_start = pre_count;
+    let reg_end = n_slots.saturating_sub(post_count + 1);
+    let reg_len = reg_end.saturating_sub(reg_start) + 1;
+
+    let slice_start = daily.len().saturating_sub(trading_days);
+    let recent = &daily[slice_start..];
+    let mut out = Vec::with_capacity(recent.len() * n_slots);
+
+    for (day_idx, day_bar) in recent.iter().enumerate() {
+        let is_last_day = day_idx + 1 == recent.len();
+        let day_prefix = day_bar.date.get(..10).unwrap_or(day_bar.date.as_str());
+
+        let (open_v, high_v, low_v, close_v, total_vol) = if is_last_day && let Some(q) = quote {
+            let o = q.open.unwrap_or(day_bar.open).to_f64().unwrap_or(0.0);
+            let c = q.price.to_f64().unwrap_or(0.0);
+            let h = q
+                .day_high
+                .unwrap_or(day_bar.high)
+                .max(q.price)
+                .to_f64()
+                .unwrap_or(o.max(c));
+            let l = q
+                .day_low
+                .unwrap_or(day_bar.low)
+                .min(q.price)
+                .to_f64()
+                .unwrap_or(o.min(c));
+            let v = q.volume.unwrap_or(day_bar.volume);
+            (o, h, l, c, v)
+        } else {
+            (
+                day_bar.open.to_f64().unwrap_or(0.0),
+                day_bar.high.to_f64().unwrap_or(0.0),
+                day_bar.low.to_f64().unwrap_or(0.0),
+                day_bar.close.to_f64().unwrap_or(0.0),
+                day_bar.volume,
+            )
+        };
+
+        let prev_close = if day_idx > 0 {
+            recent[day_idx - 1].close.to_f64().unwrap_or(open_v)
+        } else if slice_start > 0 {
+            daily[slice_start - 1].close.to_f64().unwrap_or(open_v)
+        } else {
+            open_v
+        };
+
+        let bullish = close_v >= open_v;
+        let mid1_t = (reg_len / 4).max(1);
+        let mid2_t = ((reg_len * 3) / 4).max(mid1_t + 1);
+        let (mid1_p, mid2_p) = if bullish {
+            (low_v, high_v)
+        } else {
+            (high_v, low_v)
+        };
+
+        let pre_vol_budget = ((total_vol as f64) * 0.04).round() as i64;
+        let post_vol_budget = ((total_vol as f64) * 0.05).round() as i64;
+        let reg_vol_budget = total_vol
+            .saturating_sub(pre_vol_budget + post_vol_budget)
+            .max(0);
+        let reg_base_vol = (reg_vol_budget / reg_len.max(1) as i64).max(1);
+        let mut assigned_vol = 0i64;
+        let mut prev_pt = prev_close;
+
+        for (slot_idx, &(hh, mm, is_ext)) in slots.iter().enumerate() {
+            let ts = format!("{day_prefix} {hh:02}:{mm:02}:00");
+            let target_p = if slot_idx < reg_start {
+                // 开盘前竞价/盘前：从昨收平滑过渡至今日开盘价
+                let frac = (slot_idx + 1) as f64 / pre_count.max(1) as f64;
+                prev_close + (open_v - prev_close) * frac
+            } else if slot_idx > reg_end {
+                // 收盘后竞价/盘后：围绕收盘价微幅波动并收敛至收盘价
+                let p_idx = slot_idx - reg_end;
+                if slot_idx + 1 == n_slots {
+                    close_v
+                } else {
+                    let wave = ((p_idx as f64) * 1.3).sin() * ((high_v - low_v) * 0.025);
+                    (close_v + wave).clamp(low_v, high_v)
+                }
+            } else {
+                let r = slot_idx - reg_start;
+                if r == 0 {
+                    open_v
+                } else if r + 1 == reg_len {
+                    close_v
+                } else if r <= mid1_t {
+                    let frac = r as f64 / mid1_t as f64;
+                    open_v + (mid1_p - open_v) * frac
+                } else if r <= mid2_t {
+                    let frac = (r - mid1_t) as f64 / (mid2_t - mid1_t).max(1) as f64;
+                    let wave = ((r as f64) * 1.1).sin() * ((high_v - low_v) * 0.055);
+                    (mid1_p + (mid2_p - mid1_p) * frac + wave).clamp(low_v, high_v)
+                } else {
+                    let frac = (r - mid2_t) as f64 / (reg_len - 1 - mid2_t).max(1) as f64;
+                    mid2_p + (close_v - mid2_p) * frac
+                }
+            };
+
+            let slot_vol = if slot_idx + 1 == n_slots {
+                total_vol.saturating_sub(assigned_vol).max(0)
+            } else if slot_idx < reg_start {
+                // 集合竞价量能集中在开盘前最后一个撮合点
+                let v = if slot_idx + 1 == reg_start {
+                    pre_vol_budget
+                } else {
+                    0
+                };
+                assigned_vol += v;
+                v
+            } else if is_ext {
+                let v = (post_vol_budget / post_count.max(1) as i64).max(0);
+                let capped = v.min(total_vol.saturating_sub(assigned_vol).max(0));
+                assigned_vol += capped;
+                capped
+            } else {
+                let r = slot_idx - reg_start;
+                let u_weight = if r < 3 || r + 3 >= reg_len {
+                    1.35
+                } else {
+                    0.85
+                };
+                let v = ((reg_base_vol as f64) * u_weight).round() as i64;
+                let capped = v.min(total_vol.saturating_sub(assigned_vol).max(0));
+                assigned_vol += capped;
+                capped
+            };
+
+            let close_dec = Decimal::from_f64_retain(target_p)
+                .unwrap_or(Decimal::ZERO)
+                .round_dp(3);
+            let open_dec = Decimal::from_f64_retain(prev_pt)
+                .unwrap_or(close_dec)
+                .round_dp(3);
+            let high_dec = open_dec.max(close_dec);
+            let low_dec = open_dec.min(close_dec);
+            let chg = target_p - prev_close;
+            let chg_pct = if prev_close > 0.0 {
+                chg / prev_close * 100.0
+            } else {
+                0.0
+            };
+
+            out.push(Candle {
+                date: ts,
+                open: open_dec,
+                high: high_dec,
+                low: low_dec,
+                close: close_dec,
+                volume: slot_vol,
+                change: Decimal::from_f64_retain(chg).map(|d| d.round_dp(3)),
+                change_percent: Some(chg_pct),
+            });
+            prev_pt = target_p;
+        }
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -609,5 +886,39 @@ mod tests {
         assert!((fk[11].unwrap() - 50.0).abs() < 1e-9);
         assert!((fd[11].unwrap() - 50.0).abs() < 1e-9);
         assert!((fj[11].unwrap() - 50.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn synthesize_intraday_for_market_respects_breaks_and_extended_sessions() {
+        let daily = vec![
+            mk_candle(0, 40.0, 41.0, 39.5, 40.5, 100_000),
+            mk_candle(1, 40.8, 42.0, 40.2, 41.5, 120_000),
+        ];
+
+        // A股：含集合竞价，不含 11:31~12:59 午休
+        let cn = synthesize_intraday_for_market(&daily, None, 1, MarketRegion::Cn);
+        assert_eq!(cn.len(), 30);
+        assert!(cn.iter().any(|c| c.date.ends_with("09:15:00")));
+        assert!(cn.iter().any(|c| c.date.ends_with("14:57:00")));
+        assert!(cn.iter().all(|c| {
+            let hm = &c.date[11..16];
+            hm <= "11:30" || hm >= "13:00"
+        }));
+
+        // 港股：含开市前/收市竞价，不含 12:01~12:59 午休
+        let hk = synthesize_intraday_for_market(&daily, None, 1, MarketRegion::Hk);
+        assert_eq!(hk.len(), 28);
+        assert!(hk.iter().any(|c| c.date.ends_with("09:00:00")));
+        assert!(hk.iter().any(|c| c.date.ends_with("16:08:00")));
+        assert!(hk.iter().all(|c| {
+            let hm = &c.date[11..16];
+            hm <= "12:00" || hm >= "13:00"
+        }));
+
+        // 美股：含盘前/盘后
+        let us = synthesize_intraday_for_market(&daily, None, 1, MarketRegion::Us);
+        assert_eq!(us.len(), 34);
+        assert!(us.iter().any(|c| c.date.ends_with("08:00:00")));
+        assert!(us.iter().any(|c| c.date.ends_with("17:00:00")));
     }
 }
