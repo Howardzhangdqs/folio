@@ -4,9 +4,9 @@
 
 ## Liveliness Dials
 
-- **ENERGY**: `2 / 5`（高对比纯黑底板 + 克制绯红强调色，拒绝炫技渐变与光晕）
+- **ENERGY**: `2 / 5`（高对比纯黑底板 + 克制市场强调色，拒绝炫技渐变与光晕）
 - **RHYTHM**: `2 / 5`（贴边满铺 K 线主画布、紧致表格行、非均质估值决策区与证据侧栏）
-- **MOTION**: `1 / 5`（仅保留侧边栏展开/收起过渡与按压反馈；禁止无限呼吸脉冲、禁止卡片浮现动画）
+- **MOTION**: `2 / 5`（统一 `120ms-200ms` `ease_out_cubic` 单次离散过渡，自动尊重系统 `reduce_motion`；禁止无限呼吸脉冲、禁止高频交互路径动画）
 
 ## Identity Motif（身份母题）
 
@@ -21,8 +21,19 @@
 - **美股（`MarketRegion::Us`）**：启用翡翠绿强调色（暗色 `#00C875` / 浅色 `#0E6B40`），主图、估值灵敏度矩阵与顶栏沿用国际惯例 **绿涨红跌**。
 - **港股（`MarketRegion::Hk`）与 A 股（`MarketRegion::Cn`）**：启用绯红强调色（暗色 `#D91E3A` / 浅色 `#BE123C`），主图、估值灵敏度矩阵与顶栏沿用本地惯例 **红涨绿跌**。
 - **多市场混合列表独立着色**：自选股侧栏与同业对标表支持通过 `market_gain_color(region)` / `market_loss_color(region)` 按行所属市场独立判断涨跌颜色。
+- **Agent 模式专属国金证券主题蓝（`DARK_SINOLINK_ACCENT` / `LIGHT_SINOLINK_ACCENT`）**：进入 Agent 工作区模式时通过 `theme::set_agent_view_accent(true, cx)` 切换为专属主题蓝，用于明确区分「深度研究 Agent 工作台」与「市场行情终端」上下文；退出 Agent 模式时自动恢复当前标的所属市场自适应强调色。具体色值如下：
+
+| Token | Pitch Black（`DARK_SINOLINK_ACCENT`） | Editorial Light（`LIGHT_SINOLINK_ACCENT`） |
+|---|---|---|
+| `primary` | `#0073BC` | `#0073BC` |
+| `hover` | `#007BC7` | `#0062A3` |
+| `active` | `#005C99` | `#005187` |
+| `text` | `#36C2FF` | `#005087` |
+| `on_fill` | `#FFFFFF` | `#FFFFFF` |
+| `border_focus` | `#00AEEF` | `#0073BC` |
+
 - **系统状态色恒定正交**：`status_ok()`（绿）与 `status_err()`（红）仅表达数据源在线、工具成功与错误警报等系统状态，绝不随 A 股/港股红涨规则反转。
-- **全组合对比度门禁**：`theme::tests::all_theme_contrast_pairs_meet_wcag_aa` 自动校对 `2 种底板 × 2 套市场强调色` 共 4 组主题的全部文字、按钮填充与焦点边框对比度均满足 WCAG AA。
+- **全组合对比度门禁**：`theme::tests::all_theme_contrast_pairs_meet_wcag_aa` 自动校对 `2 种底板 × 3 套强调色（Emerald / Crimson / Sinolink）` 共 6 组主题的全部文字、按钮填充与焦点边框对比度均满足 WCAG AA。
 
 ## Dual-Theme Color Palette（纯黑中性系 + 绯红强调色 + 正交语义色）
 
@@ -78,10 +89,71 @@
 | `ma_sma5` | `#B45309` | SMA5 暖棕均线 |
 | `ma_sma20` | `#1D5FA8` | SMA20 深蓝均线 |
 
+## Concentric Radii & Border Specification（同心圆角与边框规范）
+
+> **GPUI 渲染约束**：GPUI 的 `ContentMask` 仅保存矩形 `Bounds<Pixels>`，因此 **`overflow_hidden()` 不会按圆角蒙版裁切子元素**。在外层 `rounded_xl().border_1().overflow_hidden()` 内放置无圆角 + `border_1()` 或满幅不透明背景的子卡，会导致直角边框刺穿外层圆角（如历史「已保存供应方」列表缺陷）。
+
+### 1. 圆角容器内列表子项的两种合规方案
+
+1. **独立圆角间距布局（推荐）**：外层卡片使用 `rounded_xl().border_1()` 与内边距（`p_1()` / `p_2()`、`gap_1()` / `gap_1p5()`），**移除无意义的 `overflow_hidden()`**；每个列表子项自身使用同心圆角 `rounded_lg()`（遵循 `R_inner = max(0, R_outer - padding)`），选中态直接使用等宽背景 + `border_1().border_color(border_focus())`。
+2. **贴边分组列表显式圆角匹配**：当设计确需无间距贴边列表（行间仅 `border_b_1()` 分隔）时，仅对首项施加顶部圆角、尾项施加底部圆角（直接复用 `theme::apply_grouped_row_radius(el, is_first, is_last, theme::RADIUS_CARD_PX)` 或对应 `rounded_tl`/`rounded_tr`/`rounded_bl`/`rounded_br`）。**严禁**内层选中框的直角 `border_1()` 或满幅不透明背景刺穿外层圆角。
+
+### 2. 圆角层级语义表
+
+| 常量（`theme.rs`） | 数值 | GPUI 方法 | 适用元素 |
+|---|---|---|---|
+| `RADIUS_CARD_PX` | `12px` | `rounded_xl()` | 卡片、浮层弹框、设置区块、抽屉面板容器 |
+| `RADIUS_ROW_PX` | `8px` | `rounded_lg()` | 卡片内部列表行、会话历史行、导航选项 |
+| `RADIUS_CONTROL_PX` | `8px` | `rounded_lg()` | 按钮、输入框、分段切换器 |
+| `RADIUS_CHIP_PX` | `6px` | `rounded_md()` | 小型徽标、状态标签、键盘快捷键提示 |
+| N/A | 全圆 | `rounded_full()` | **仅限单行胶囊、徽章、头像、状态圆点、极短开关** |
+
+- **严禁误用 `rounded_full()`**：多行卡片、宽列表行、说明面板、含多行文本的选项行禁止使用 `rounded_full()`，避免产生畸形大药丸轮廓。
+- **避免三层以上边框套娃**：同一视觉层级优先通过底色阶梯（`bg_root` -> `bg_surface` -> `bg_elevated`）与留白区分，仅在真正需要独立边界的容器上使用 1px 描边。
+- **避免宽度溢出反模式**：禁止同一元素同时使用 `w_full()` 与 `ml_*()` / `mr_*()` / `mx_*()`；需要内缩时改为父容器 `pl_*()` / `pr_*()` / `px_*()` 或自身 `flex_1().min_w_0()`。
+
+## Motion System & Decision Matrix（科学动效决策矩阵）
+
+### 1. 基础设施与无障碍规范
+
+- **统一源自 `theme.rs`**：全应用动画统一调用 `theme.rs` 导出的 8 个单次过渡原语，使用 `ease_out_cubic` 缓动曲线，时长控制在 `120ms-200ms`（硬上限 `300ms`），禁止在业务视图中零散硬编码无限动画或超长过渡。
+- **系统级 `reduce_motion` 自动尊重**：应用启动时 `gpui_kit::init(cx)` 调用 `gpui_base::reduce_motion::init(cx)`，自动同步操作系统减少动态效果偏好（macOS `accessibilityDisplayShouldReduceMotion`、Windows `SPI_GETCLIENTAREAANIMATION`、Linux XDG Portal `org.freedesktop.appearance` `reduced-motion`）。底层 `EffectTransition::apply` 经 `AnimationExt::with_animation` 执行，当 `cx.reduce_motion()` 为 `true` 时自动跳过插值直接落到终态（`delta = 1.0`，零额外帧）；应用层如需显式覆盖偏好，可调用 `gpui_kit::base::set_reduce_motion_preference`。
+- **零矩形裁切破坏圆角**：除 `sidebar_transition`（用于贴边无圆角的侧栏宽度折叠）外，其余 7 个动效原语均**不**添加 `overflow_hidden()`。
+
+### 2. 动效原语目录（`crates/desktop/src/theme.rs`）
+
+| 函数签名 | 时长 | 动效 | 容器契约 | 典型场景 |
+|---|---|---|---|---|
+| `sidebar_transition(id, is_open, anim_seq, full_width_px, child)` | `200ms` / `180ms` | 宽度 + 淡入淡出 | `h_full().overflow_hidden().flex_shrink_0()` | 贴边直边左右侧栏展开/收起 |
+| `mode_switch_transition(id, anim_seq, child)` | `180ms` | `slide_y(4px)` + 淡入 | `size_full().min_h_0().min_w_0().flex().flex_col()` | 顶层工作区模式切换 |
+| `stage_switch_transition(id, child)` | `160ms` | `slide_x(8px)` + 淡入 | `size_full().min_h_0().min_w_0().flex().flex_col()` | Agent Stage 步骤切换 |
+| `side_drawer_transition(id, from_x_px, child)` | `160ms` | `slide_x(from_x_px)` + 淡入 | `h_full().min_h_0().min_w_0().flex().flex_col()` | 右侧详情抽屉、图表侧轨 |
+| `panel_reveal_transition(id, from_y_px, duration_ms, child)` | `<= 300ms` | `slide_y(from_y_px)` + 淡入 | `w_full().min_w_0()` | 历史抽屉、Todo 清单、思考/工具组展开 |
+| `section_reveal_transition(id, child)` | `150ms` | `slide_y(-4px)` + 淡入 | `w_full().min_w_0()` | 内容块展开、AI 解释面板、测试报告出现 |
+| `tab_switch_transition(id, child)` | `140ms` | `slide_y(4px)` + 淡入 | `size_full().min_h_0().min_w_0().flex().flex_col()` | 设置分类、行情/财报/估值 Tab、研报/JSON 模式切换、左侧栏分段切换 |
+| `popover_reveal_transition(id, from_y_px, child)` | `120ms` | `slide_y(from_y_px)` + 淡入 | `relative()` | 浮动菜单、模型选择、布局/内核浮层 |
+
+### 3. 科学动效决策矩阵（该加 vs 绝不该加）
+
+| 决策 | 组件 / 交互 | 理由 |
+|---|---|---|
+| **应该加** | 工作区模式切换（行情终端 <-> Agent） | 帮助用户建立空间上下文切换预期 |
+| **应该加** | Tab / 分段切换（设置分类、财报三表、研报子 Tab、JSON 表格/树形/原始、左侧自选/产物） | 提供清晰的状态确认，同时保持 `size_full()` 不破坏 `uniform_list` 高度 |
+| **应该加** | 侧栏、抽屉、图表侧轨开合 | 表达滑入/收起的物理来源方向 |
+| **应该加** | 浮层与下拉菜单弹出 | 柔和锚定出现位置，避免生硬闪烁 |
+| **应该加** | 折叠区展开（思考段、工具组、Todo、历史抽屉）与结果出现（连接测试报告、AI 解释面板、审批条、错误重试卡） | 引导视线落到新出现的离散内容 |
+| **应该加** | Stage 步骤切换（按 `active_step.id` 或 `"idle"` 作 key） | 区分步骤推进，避免整块无反馈跳变 |
+| **绝不能加** | K 线十字光标跟踪、滚轮缩放、平移拖拽 | 高频指针交互要求零延迟 1:1 跟手 |
+| **绝不能加** | 侧栏/分屏拖拽分隔条调宽（`sidebar_resize_drag`） | 任何插值延迟都会导致明显的粘滞与抖动 |
+| **绝不能加** | 流式 `TextDelta` / `ReasoningDelta` 单 token 刷新 | 高频重绘会引发闪烁与无谓掉帧；同一 `Thinking`/`Synthesis` 步骤内严禁重播入场动画 |
+| **绝不能加** | 虚拟化表格行（`uniform_list`）、单元格拖拽选区、大量敏感性矩阵单元格 | 破坏虚拟化吞吐并引起滚动残影 |
+| **绝不能加** | 高频重绘行情数字与报价跳动、列表大量行逐行 stagger 入场 | 干扰严肃投研阅读与数字比对 |
+| **绝不能加** | 无限呼吸脉冲/背景闪烁（`pulse`/`breathe`/循环渐变） | 违反克制原则与 R-19 硬门禁；运行态仅使用 GPUI `Spinner` |
+
 ## Hard Gates & Craftsmanship Rules
 
 - **R-02 文案清洁**：UI 文案禁止使用 em dash（`—`），改用冒号、逗号或括号；禁止空洞 AI 宣传语。
 - **R-04 图标克制**：禁用 `Sparkles`、`Zap`、`Bot` 等泛化 AI 装饰图标；改用金融/工具语义图标。
-- **R-19 零无限循环动画**：移除全站 `pulsing_dot` 与 `fade_slide_in`，运行中状态统一使用 GPUI `Spinner`。
-- **R-25 / C-4 对比度与状态完备**：双主题全部文字 ≥ 4.5:1、焦点边框 ≥ 3.0:1（由 `theme::tests::all_theme_contrast_pairs_meet_wcag_aa` 自动门禁）；行情、财报、DCF 估值与同业对比视图均具备完整的 Loading / Empty / Error 三态及重试操作；涨跌信号同时使用颜色与几何符号（`▲`/`▼`）。
+- **R-19 零无限循环动画与克制动效**：全站严禁 `pulsing_dot`、无限循环呼吸动画与高频路径插值；运行中状态统一使用 GPUI `Spinner`；离散切换动画统一使用 `theme.rs` 单次过渡原语（`120ms-200ms`，上限 `300ms`），并自动尊重系统 `reduce_motion` 偏好。
+- **R-25 / C-4 对比度与状态完备**：双底板 × 三套强调色全部文字 ≥ 4.5:1、焦点边框 ≥ 3.0:1（由 `theme::tests::all_theme_contrast_pairs_meet_wcag_aa` 自动门禁）；行情、财报、DCF 估值与同业对比视图均具备完整的 Loading / Empty / Error 三态及重试操作；涨跌信号同时使用颜色与几何符号（`▲`/`▼`）。
 - **R-32 / R-39 交互可达性**：可点击元素具备 hover/active 反馈与 `cursor_pointer`，禁用态使用 `cursor_not_allowed`；浮动弹层支持 `Escape` 键关闭。

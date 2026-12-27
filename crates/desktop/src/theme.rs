@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -5,22 +6,105 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use folio_finance::MarketRegion;
-use gpui_kit::assets::IconName;
+use gpui_kit::assets::{AllAssets, IconName};
 use gpui_kit::component::animation::{EffectTransition, ease_out_cubic};
 use gpui_kit::component::highlighter::HighlightTheme;
-use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::text::{
     MarkdownExtensions, MarkdownNode, MarkdownParseContext, MarkdownPlugin, TextView,
     TextViewStyle, markdown_ast,
 };
 use gpui_kit::component::{Theme, ThemeMode, ThemeTokens};
 use gpui_kit::{
-    App, ElementId, FontWeight, Hsla, IntoElement, Overflow, ParentElement, SharedString,
-    StyleRefinement, Styled, Window, div, px, rems, rgb, svg,
+    App, AssetSource, ElementId, Hsla, IntoElement, Overflow, ParentElement, Result,
+    SharedString, StyleRefinement, Styled, Window, div, px, rems, rgb, svg,
 };
 
 pub const SCROLLBAR_GUTTER_PX: f32 = 16.0;
 pub const EMPTY_VALUE: &str = "-";
+
+/// 圆角语义常量（单位：px），遵循同心圆角公式 `R_inner = max(0, R_outer - inset)`。
+///
+/// 注意：GPUI `ContentMask` 仅保存矩形 `Bounds<Pixels>`，因此 `overflow_hidden()` **不会**按圆角蒙版裁切子元素。
+/// 在圆角容器内放置列表子项时：
+/// - 推荐方式：容器使用内边距 + `gap_*()`，子项自身使用同心圆角（如外层 `rounded_xl()` 12px、内行 `rounded_lg()` 8px）；
+/// - 贴边分组方式：仅对首项施加顶部圆角、尾项施加底部圆角（可复用 [`apply_grouped_row_radius`]），
+///   禁止内层选中框的直角 `border_1()` 或满幅不透明背景刺穿外层圆角。
+/// - `rounded_full()` 仅限单行胶囊、徽章、头像、圆点与极短开关，多行卡片与宽列表行禁止使用。
+pub const RADIUS_CARD_PX: f32 = 12.0; // rounded_xl(): 卡片、浮层、设置区块容器
+pub const RADIUS_ROW_PX: f32 = 8.0; // rounded_lg(): 卡片内部列表行、会话行、导航行
+pub const RADIUS_CONTROL_PX: f32 = 8.0; // rounded_lg(): 按钮、输入框、分段控件
+pub const RADIUS_CHIP_PX: f32 = 6.0; // rounded_md(): 小徽标、标签芯片、键盘快捷键提示
+
+/// 统一动效时长常量（单位：ms，全部使用 `ease_out_cubic` 单次过渡，硬上限 `300ms`）。
+///
+/// 所有过渡函数均通过 `EffectTransition::apply` -> `AnimationExt::with_animation` 实现，
+/// GPUI 在 `App::reduce_motion()` 为 `true` 时（已由 `gpui_kit::init` -> `gpui_base::reduce_motion::init`
+/// 自动同步 macOS / Windows / Linux XDG Portal 系统偏好）会自动跳过插值并直接渲染终态，零额外动画帧。
+pub const MOTION_DURATION_POPOVER_MS: u64 = 120;
+pub const MOTION_DURATION_TAB_MS: u64 = 140;
+pub const MOTION_DURATION_SECTION_MS: u64 = 150;
+pub const MOTION_DURATION_STAGE_MS: u64 = 160;
+pub const MOTION_DURATION_DRAWER_MS: u64 = 160;
+pub const MOTION_DURATION_MODE_MS: u64 = 180;
+pub const MOTION_DURATION_SIDEBAR_OPEN_MS: u64 = 200;
+pub const MOTION_DURATION_SIDEBAR_CLOSE_MS: u64 = 180;
+pub const MOTION_DURATION_MAX_MS: u64 = 300;
+
+/// 按同心圆角规则计算内层圆角半径（px）：`max(0.0, outer_radius_px - inset_px)`。
+pub fn concentric_inner_radius_px(outer_radius_px: f32, inset_px: f32) -> f32 {
+    (outer_radius_px - inset_px).max(0.0)
+}
+
+/// 为贴边圆角分组列表中的行显式匹配首/尾圆角，避免直角背景或 `border_1()` 刺穿外层圆角容器。
+///
+/// - 仅首项（`is_first && !is_last`）：设置 `rounded_tl` / `rounded_tr`；
+/// - 仅尾项（`!is_first && is_last`）：设置 `rounded_bl` / `rounded_br`；
+/// - 唯一项（`is_first && is_last`）：设置四角圆角；
+/// - 中间项：保持直角，由外层容器与行间分割线衔接。
+pub fn apply_grouped_row_radius<E: Styled>(
+    el: E,
+    is_first: bool,
+    is_last: bool,
+    radius_px: f32,
+) -> E {
+    let r = px(radius_px.max(0.0));
+    match (is_first, is_last) {
+        (true, true) => el.rounded(r),
+        (true, false) => el.rounded_tl(r).rounded_tr(r),
+        (false, true) => el.rounded_bl(r).rounded_br(r),
+        (false, false) => el,
+    }
+}
+
+const PANEL_LEFT_FILLED_PATH: &str = "icons/folio/panel-left-filled.svg";
+const PANEL_RIGHT_FILLED_PATH: &str = "icons/folio/panel-right-filled.svg";
+
+const PANEL_LEFT_FILLED_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3h4v18H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z" fill="currentColor" stroke="none"/><rect width="18" height="18" x="3" y="3" rx="2"/></svg>"#;
+const PANEL_RIGHT_FILLED_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4V3Z" fill="currentColor" stroke="none"/><rect width="18" height="18" x="3" y="3" rx="2"/></svg>"#;
+
+/// 在 `gpui_kit::assets::AllAssets` 基础上叠加 Folio 自定义实心侧边栏 SVG 资产。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FolioAssets;
+
+impl AssetSource for FolioAssets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        match path {
+            PANEL_LEFT_FILLED_PATH => Ok(Some(Cow::Borrowed(PANEL_LEFT_FILLED_SVG))),
+            PANEL_RIGHT_FILLED_PATH => Ok(Some(Cow::Borrowed(PANEL_RIGHT_FILLED_SVG))),
+            _ => AllAssets.load(path),
+        }
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        let mut items = AllAssets.list(path)?;
+        for extra in [PANEL_LEFT_FILLED_PATH, PANEL_RIGHT_FILLED_PATH] {
+            if extra.starts_with(path) && !items.iter().any(|existing| existing.as_ref() == extra) {
+                items.push(SharedString::from(extra));
+            }
+        }
+        Ok(items)
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct AccentPalette {
@@ -150,8 +234,27 @@ pub const LIGHT_CRIMSON_ACCENT: AccentPalette = AccentPalette {
     border_focus: 0xBE123C,
 };
 
+pub const DARK_SINOLINK_ACCENT: AccentPalette = AccentPalette {
+    primary: 0x0073BC,
+    hover: 0x007BC7,
+    active: 0x005C99,
+    text: 0x36C2FF,
+    on_fill: 0xFFFFFF,
+    border_focus: 0x00AEEF,
+};
+
+pub const LIGHT_SINOLINK_ACCENT: AccentPalette = AccentPalette {
+    primary: 0x0073BC,
+    hover: 0x0062A3,
+    active: 0x005187,
+    text: 0x005087,
+    on_fill: 0xFFFFFF,
+    border_focus: 0x0073BC,
+};
+
 static IS_DARK_MODE: AtomicBool = AtomicBool::new(true);
 static IS_RED_UP: AtomicBool = AtomicBool::new(false);
+static IS_AGENT_VIEW_ACCENT: AtomicBool = AtomicBool::new(false);
 static MONO_FONT: OnceLock<SharedString> = OnceLock::new();
 
 pub fn is_dark() -> bool {
@@ -162,11 +265,22 @@ pub fn is_red_up() -> bool {
     IS_RED_UP.load(Ordering::Relaxed)
 }
 
+pub fn is_agent_view_accent() -> bool {
+    IS_AGENT_VIEW_ACCENT.load(Ordering::Relaxed)
+}
+
 pub fn active_base() -> &'static BasePalette {
     if is_dark() { &DARK_BASE } else { &LIGHT_BASE }
 }
 
 pub fn active_accent() -> &'static AccentPalette {
+    if is_agent_view_accent() {
+        return if is_dark() {
+            &DARK_SINOLINK_ACCENT
+        } else {
+            &LIGHT_SINOLINK_ACCENT
+        };
+    }
     match (is_dark(), is_red_up()) {
         (true, false) => &DARK_EMERALD_ACCENT,
         (true, true) => &DARK_CRIMSON_ACCENT,
@@ -624,6 +738,14 @@ pub fn apply_market_region(region: MarketRegion, cx: &mut App) {
     }
 }
 
+/// 切换 Agent 模式专属主题色（国金证券主题蓝），退出时自动恢复市场自适应强调色。
+pub fn set_agent_view_accent(enabled: bool, cx: &mut App) {
+    if is_agent_view_accent() != enabled {
+        IS_AGENT_VIEW_ACCENT.store(enabled, Ordering::Relaxed);
+        sync_gpui_theme(cx);
+    }
+}
+
 pub fn toggle_theme_mode(cx: &mut App) -> ThemeMode {
     let next = if is_dark() {
         ThemeMode::Light
@@ -654,7 +776,38 @@ pub fn icon_md(name: IconName, color: Hsla) -> impl IntoElement {
     icon(name, 16.0, color)
 }
 
-/// 侧边栏双向抽屉展开/收起宽度与透明度动画容器
+/// 左侧边栏切换图标：展开时显示左侧实心填充版，收起时显示空心轮廓版。
+pub fn panel_left_icon(is_open: bool, size_px: f32, color: Hsla) -> impl IntoElement {
+    let path: SharedString = if is_open {
+        SharedString::from(PANEL_LEFT_FILLED_PATH)
+    } else {
+        IconName::PanelLeft.path()
+    };
+    svg()
+        .path(path)
+        .flex_shrink_0()
+        .size(px(size_px))
+        .text_color(color)
+}
+
+/// 右侧边栏切换图标：展开时显示右侧实心填充版，收起时显示空心轮廓版。
+pub fn panel_right_icon(is_open: bool, size_px: f32, color: Hsla) -> impl IntoElement {
+    let path: SharedString = if is_open {
+        SharedString::from(PANEL_RIGHT_FILLED_PATH)
+    } else {
+        IconName::PanelRight.path()
+    };
+    svg()
+        .path(path)
+        .flex_shrink_0()
+        .size(px(size_px))
+        .text_color(color)
+}
+
+/// 侧边栏双向抽屉展开/收起宽度与透明度动画容器（200ms 展开 / 180ms 收起，`ease_out_cubic`）。
+///
+/// 仅用于贴边直边侧栏的宽度折叠动画（外层无圆角，因此内部 `.overflow_hidden()` 不会产生圆角刺穿）。
+/// 底层 `EffectTransition` / `with_animation` 自动尊重 `App::reduce_motion()`。
 pub fn sidebar_transition(
     id: impl Into<ElementId>,
     is_open: bool,
@@ -673,20 +826,172 @@ pub fn sidebar_transition(
             .into_any_element();
     }
     if is_open {
-        EffectTransition::new(Duration::from_millis(200))
+        EffectTransition::new(Duration::from_millis(MOTION_DURATION_SIDEBAR_OPEN_MS))
             .ease(ease_out_cubic)
             .width(px(0.0), px(full_width_px))
             .fade(0.0, 1.0)
             .apply(wrapper, id)
             .into_any_element()
     } else {
-        EffectTransition::new(Duration::from_millis(180))
+        EffectTransition::new(Duration::from_millis(MOTION_DURATION_SIDEBAR_CLOSE_MS))
             .ease(ease_out_cubic)
             .width(px(full_width_px), px(0.0))
             .fade(1.0, 0.0)
             .apply(wrapper, id)
             .into_any_element()
     }
+}
+
+/// 抽屉或折叠面板展开时的短促位移与淡入过渡（单次过渡，无循环动画，无矩形裁切）。
+///
+/// 建议 `duration_ms` 保持在 `120..=200ms`，函数内部硬钳制上限为 [`MOTION_DURATION_MAX_MS`]（`300ms`）。
+/// 底层自动尊重 `App::reduce_motion()`。
+pub fn panel_reveal_transition(
+    id: impl Into<ElementId>,
+    from_y_px: f32,
+    duration_ms: u64,
+    child: impl IntoElement + 'static,
+) -> impl IntoElement {
+    let inner = div().w_full().min_w_0().relative().child(child);
+    EffectTransition::new(Duration::from_millis(
+        duration_ms.min(MOTION_DURATION_MAX_MS),
+    ))
+    .ease(ease_out_cubic)
+    .slide_y(px(from_y_px), px(0.0))
+    .fade(0.0, 1.0)
+    .apply(inner, id)
+}
+
+/// 浮层或弹出菜单出现时的轻柔位移与淡入过渡（120ms，`ease_out_cubic`，不破坏父级定位与圆角）。
+///
+/// 底层自动尊重 `App::reduce_motion()`。
+pub fn popover_reveal_transition(
+    id: impl Into<ElementId>,
+    from_y_px: f32,
+    child: impl IntoElement + 'static,
+) -> impl IntoElement {
+    let inner = div().relative().child(child);
+    EffectTransition::new(Duration::from_millis(MOTION_DURATION_POPOVER_MS))
+        .ease(ease_out_cubic)
+        .slide_y(px(from_y_px), px(0.0))
+        .fade(0.0, 1.0)
+        .apply(inner, id)
+}
+
+/// 右侧 Stage 步骤切换时的轻滑与淡入过渡（160ms，`ease_out_cubic`，8px 水平偏移，无矩形裁切）。
+///
+/// 外层保留 `size_full().min_h_0().min_w_0().flex().flex_col()`，不破坏内部 `flex_1()` 与定高 `uniform_list`。
+/// 底层自动尊重 `App::reduce_motion()`。
+pub fn stage_switch_transition(
+    id: impl Into<ElementId>,
+    child: impl IntoElement + 'static,
+) -> impl IntoElement {
+    let inner = div()
+        .size_full()
+        .min_h_0()
+        .min_w_0()
+        .relative()
+        .flex()
+        .flex_col()
+        .child(child);
+    EffectTransition::new(Duration::from_millis(MOTION_DURATION_STAGE_MS))
+        .ease(ease_out_cubic)
+        .slide_x(px(8.0), px(0.0))
+        .fade(0.0, 1.0)
+        .apply(inner, id)
+}
+
+/// 工作区模式切换过渡（180ms，`ease_out_cubic`，淡入 + 4px 轻滑，无矩形裁切）。
+///
+/// `anim_seq == 0` 时跳过首帧入场动画。外层保留 `size_full().min_h_0().min_w_0().flex().flex_col()`。
+/// 底层自动尊重 `App::reduce_motion()`。
+pub fn mode_switch_transition(
+    id: impl Into<ElementId>,
+    anim_seq: usize,
+    child: impl IntoElement + 'static,
+) -> impl IntoElement {
+    let inner = div()
+        .size_full()
+        .min_h_0()
+        .min_w_0()
+        .relative()
+        .flex()
+        .flex_col()
+        .child(child);
+    if anim_seq == 0 {
+        return inner.into_any_element();
+    }
+    EffectTransition::new(Duration::from_millis(MOTION_DURATION_MODE_MS))
+        .ease(ease_out_cubic)
+        .slide_y(px(4.0), px(0.0))
+        .fade(0.0, 1.0)
+        .apply(inner, id)
+        .into_any_element()
+}
+
+/// 子 Tab / 分段内容切换过渡（140ms，`ease_out_cubic`，淡入 + 4px 轻滑，无矩形裁切）。
+///
+/// 外层保留 `size_full().min_h_0().min_w_0().flex().flex_col()`，不破坏内部 `flex_1()` 与定高 `uniform_list`。
+/// 适用于设置分类、行情/财报/估值 Tab、三大财报子表、研报子 Tab、JSON 视图模式切换、左侧栏分段切换。
+/// 底层自动尊重 `App::reduce_motion()`。
+pub fn tab_switch_transition(
+    id: impl Into<ElementId>,
+    child: impl IntoElement + 'static,
+) -> impl IntoElement {
+    let inner = div()
+        .size_full()
+        .min_h_0()
+        .min_w_0()
+        .relative()
+        .flex()
+        .flex_col()
+        .child(child);
+    EffectTransition::new(Duration::from_millis(MOTION_DURATION_TAB_MS))
+        .ease(ease_out_cubic)
+        .slide_y(px(4.0), px(0.0))
+        .fade(0.0, 1.0)
+        .apply(inner, id)
+}
+
+/// 内容块展开与结果出现过渡（150ms，`ease_out_cubic`，淡入 + -4px 下滑，无矩形裁切）。
+///
+/// 适用于展开的内容区块、AI 解释面板、连接测试报告、审批条与错误提示卡初次出现。
+/// 底层自动尊重 `App::reduce_motion()`。
+pub fn section_reveal_transition(
+    id: impl Into<ElementId>,
+    child: impl IntoElement + 'static,
+) -> impl IntoElement {
+    let inner = div().w_full().min_w_0().relative().child(child);
+    EffectTransition::new(Duration::from_millis(MOTION_DURATION_SECTION_MS))
+        .ease(ease_out_cubic)
+        .slide_y(px(-4.0), px(0.0))
+        .fade(0.0, 1.0)
+        .apply(inner, id)
+}
+
+/// 右侧详情抽屉或图表侧轨进入过渡（160ms，`ease_out_cubic`，水平轻滑 + 淡入，无矩形裁切）。
+///
+/// `from_x_px` 为起始水平偏移（正值从右侧轻滑进入，负值从左侧进入）。
+/// 外层保留 `h_full().min_h_0().min_w_0().flex().flex_col()`，不破坏纵向滚动与 `flex_1()` 布局。
+/// 底层自动尊重 `App::reduce_motion()`。
+pub fn side_drawer_transition(
+    id: impl Into<ElementId>,
+    from_x_px: f32,
+    child: impl IntoElement + 'static,
+) -> impl IntoElement {
+    let inner = div()
+        .h_full()
+        .min_h_0()
+        .min_w_0()
+        .relative()
+        .flex()
+        .flex_col()
+        .child(child);
+    EffectTransition::new(Duration::from_millis(MOTION_DURATION_DRAWER_MS))
+        .ease(ease_out_cubic)
+        .slide_x(px(from_x_px), px(0.0))
+        .fade(0.0, 1.0)
+        .apply(inner, id)
 }
 
 /// 判定字符是否为 CommonMark 规则下的标点或符号（非空白且非字母/汉字/数字）。
@@ -1357,23 +1662,6 @@ fn extract_single_line_display_math(trimmed: &str) -> Option<&str> {
     None
 }
 
-#[derive(Debug, Clone)]
-struct MarkdownTableCellData {
-    text: String,
-    is_bold: bool,
-    is_code: bool,
-}
-
-#[derive(Debug, Clone)]
-struct ParsedMarkdownTable {
-    scroll_id: u64,
-    aligns: Vec<markdown_ast::AlignKind>,
-    rows: Vec<Vec<MarkdownTableCellData>>,
-    col_widths: Vec<f32>,
-    col_numeric: Vec<bool>,
-    total_min_w: f32,
-}
-
 pub(crate) fn looks_like_numeric_cell(text: &str) -> bool {
     let t = text.trim();
     if t.is_empty() || t == "-" || t == "--" || t == "N/A" {
@@ -1409,27 +1697,6 @@ pub(crate) fn looks_like_numeric_cell(text: &str) -> bool {
                     | 'H'
             )
     })
-}
-
-fn estimate_visual_units(text: &str) -> f32 {
-    text.chars()
-        .map(|ch| if ch.is_ascii() { 1.0 } else { 1.85 })
-        .sum()
-}
-
-fn compute_column_widths(rows: &[Vec<MarkdownTableCellData>], col_count: usize) -> (Vec<f32>, f32) {
-    let mut col_widths = Vec::with_capacity(col_count);
-    for col_idx in 0..col_count {
-        let max_units = rows
-            .iter()
-            .filter_map(|r| r.get(col_idx))
-            .map(|cell| estimate_visual_units(cell.text.trim()))
-            .fold(0.0_f32, f32::max);
-        let w = (max_units * 7.2 + 22.0).clamp(68.0, 220.0);
-        col_widths.push(w);
-    }
-    let total_min_w = col_widths.iter().sum::<f32>() + 2.0;
-    (col_widths, total_min_w)
 }
 
 fn extract_table_inline_nodes(
@@ -1501,7 +1768,7 @@ fn extract_table_inline_nodes(
     }
 }
 
-fn extract_table_cell(cell: &markdown_ast::TableCell) -> MarkdownTableCellData {
+fn extract_table_cell(cell: &markdown_ast::TableCell) -> crate::report_table::ReportTableCell {
     let mut text = String::new();
     let mut is_bold = false;
     let mut is_code = false;
@@ -1513,10 +1780,19 @@ fn extract_table_cell(cell: &markdown_ast::TableCell) -> MarkdownTableCellData {
         &mut is_code,
         &mut html_bold_depth,
     );
-    MarkdownTableCellData {
+    crate::report_table::ReportTableCell {
         text: text.trim().to_string(),
         is_bold,
         is_code,
+    }
+}
+
+fn map_table_align(align: markdown_ast::AlignKind) -> crate::report_table::ReportTableAlign {
+    match align {
+        markdown_ast::AlignKind::Left => crate::report_table::ReportTableAlign::Left,
+        markdown_ast::AlignKind::Center => crate::report_table::ReportTableAlign::Center,
+        markdown_ast::AlignKind::Right => crate::report_table::ReportTableAlign::Right,
+        markdown_ast::AlignKind::None => crate::report_table::ReportTableAlign::None,
     }
 }
 
@@ -1568,29 +1844,6 @@ impl MarkdownPlugin for ScrollableMarkdownTablePlugin {
             return None;
         }
 
-        let (col_widths, total_min_w) = compute_column_widths(&rows, col_count);
-
-        let mut col_numeric = vec![false; col_count];
-        if rows.len() > 1 {
-            for (col_idx, flag) in col_numeric.iter_mut().enumerate() {
-                let mut seen_digit = false;
-                let mut all_ok = true;
-                for r in rows.iter().skip(1) {
-                    if let Some(cell) = r.get(col_idx) {
-                        let t = cell.text.trim();
-                        if t.chars().any(|c| c.is_ascii_digit()) {
-                            seen_digit = true;
-                        }
-                        if !looks_like_numeric_cell(t) {
-                            all_ok = false;
-                            break;
-                        }
-                    }
-                }
-                *flag = seen_digit && all_ok;
-            }
-        }
-
         let mut hasher = DefaultHasher::new();
         table
             .position
@@ -1602,6 +1855,13 @@ impl MarkdownPlugin for ScrollableMarkdownTablePlugin {
         col_count.hash(&mut hasher);
         if let Some(first_row) = rows.first() {
             for c in first_row {
+                c.text.hash(&mut hasher);
+            }
+        }
+        if rows.len() > 1
+            && let Some(last_row) = rows.last()
+        {
+            for c in last_row {
                 c.text.hash(&mut hasher);
             }
         }
@@ -1618,14 +1878,14 @@ impl MarkdownPlugin for ScrollableMarkdownTablePlugin {
             .collect::<Vec<_>>()
             .join("\n");
 
-        let parsed = ParsedMarkdownTable {
-            scroll_id,
-            aligns: table.align.clone(),
-            rows,
-            col_widths,
-            col_numeric,
-            total_min_w,
-        };
+        let aligns = table
+            .align
+            .iter()
+            .copied()
+            .map(map_table_align)
+            .collect::<Vec<_>>();
+
+        let parsed = crate::report_table::ReportTableData::new(scroll_id, aligns, rows);
 
         let mut md_node = MarkdownNode::new(self.name(), parsed).text(plain_text);
         if let Some(raw_md) = cx.node_source(node) {
@@ -1634,120 +1894,11 @@ impl MarkdownPlugin for ScrollableMarkdownTablePlugin {
         Some(md_node)
     }
 
-    fn render(&self, node: &MarkdownNode, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let Some(data) = node.data::<ParsedMarkdownTable>() else {
+    fn render(&self, node: &MarkdownNode, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Some(data) = node.data::<crate::report_table::ReportTableData>() else {
             return div().into_any_element();
         };
-
-        let col_count = data.col_widths.len();
-        let row_count = data.rows.len();
-
-        let mut table_box = div()
-            .w_full()
-            .rounded_xl()
-            .bg(bg_surface())
-            .border_1()
-            .border_color(border_subtle())
-            .overflow_hidden()
-            .flex()
-            .flex_col();
-
-        for (row_idx, row_cells) in data.rows.iter().enumerate() {
-            let is_header = row_idx == 0;
-            let row_bg = if is_header {
-                bg_elevated()
-            } else if row_idx % 2 == 1 {
-                bg_surface()
-            } else {
-                bg_root()
-            };
-
-            let mut row_el = div().w_full().flex().items_stretch().bg(row_bg);
-            if is_header && row_count > 1 {
-                row_el = row_el.border_b_1().border_color(border_strong());
-            } else if row_idx + 1 < row_count {
-                row_el = row_el.border_b_1().border_color(border_subtle());
-            }
-
-            for col_idx in 0..col_count {
-                let col_w = data.col_widths[col_idx];
-                let align = data
-                    .aligns
-                    .get(col_idx)
-                    .copied()
-                    .unwrap_or(markdown_ast::AlignKind::None);
-                let is_numeric = matches!(align, markdown_ast::AlignKind::Right)
-                    || (matches!(align, markdown_ast::AlignKind::None)
-                        && data.col_numeric.get(col_idx).copied().unwrap_or(false));
-
-                let cell_opt = row_cells.get(col_idx);
-                let cell_text = cell_opt.map(|c| c.text.clone()).unwrap_or_default();
-                let is_bold = is_header || cell_opt.is_some_and(|c| c.is_bold);
-                let is_code = cell_opt.is_some_and(|c| c.is_code);
-
-                let mut cell_el = div()
-                    .flex_1()
-                    .min_w(px(col_w))
-                    .px_2p5()
-                    .py_1p5()
-                    .text_xs()
-                    .text_color(if is_header {
-                        text_secondary()
-                    } else {
-                        text_primary()
-                    });
-
-                if is_bold {
-                    cell_el = cell_el.font_weight(FontWeight::SEMIBOLD);
-                }
-                if is_numeric || is_code {
-                    cell_el = cell_el.font_family(mono_font());
-                }
-                match align {
-                    markdown_ast::AlignKind::Right => {
-                        cell_el = cell_el.text_right();
-                    }
-                    markdown_ast::AlignKind::Center => {
-                        cell_el = cell_el.text_center();
-                    }
-                    markdown_ast::AlignKind::Left => {
-                        cell_el = cell_el.text_left();
-                    }
-                    markdown_ast::AlignKind::None => {
-                        if is_numeric {
-                            cell_el = cell_el.text_right();
-                        }
-                    }
-                }
-                if col_idx + 1 < col_count {
-                    cell_el = cell_el.border_r_1().border_color(border_subtle());
-                }
-
-                row_el = row_el.child(cell_el.child(cell_text));
-            }
-
-            table_box = table_box.child(row_el);
-        }
-
-        let track = div()
-            .min_w(px(data.total_min_w))
-            .w_full()
-            .pb(px(SCROLLBAR_GUTTER_PX))
-            .child(table_box);
-
-        div()
-            .w_full()
-            .min_w_0()
-            .mb_2()
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .overflow_x_scrollbar()
-                    .id(("md-tbl-x", data.scroll_id))
-                    .child(track),
-            )
-            .into_any_element()
+        crate::report_table::render_report_table(data, window, cx)
     }
 }
 
@@ -1843,8 +1994,6 @@ pub fn markdown_view_chat(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::AssetSource as _;
-    use gpui_kit::assets::AllAssets;
 
     fn relative_luminance(hex: u32) -> f64 {
         let lin = |channel: u32| -> f64 {
@@ -1999,14 +2148,46 @@ mod tests {
     }
 
     #[test]
+    fn concentric_radius_and_motion_budget_invariants() {
+        assert_eq!(concentric_inner_radius_px(RADIUS_CARD_PX, 4.0), 8.0);
+        assert_eq!(concentric_inner_radius_px(RADIUS_ROW_PX, 12.0), 0.0);
+        assert_eq!(RADIUS_CARD_PX, 12.0);
+        assert_eq!(RADIUS_ROW_PX, 8.0);
+        assert_eq!(RADIUS_CONTROL_PX, 8.0);
+        assert_eq!(RADIUS_CHIP_PX, 6.0);
+
+        for ms in [
+            MOTION_DURATION_POPOVER_MS,
+            MOTION_DURATION_TAB_MS,
+            MOTION_DURATION_SECTION_MS,
+            MOTION_DURATION_STAGE_MS,
+            MOTION_DURATION_DRAWER_MS,
+            MOTION_DURATION_MODE_MS,
+            MOTION_DURATION_SIDEBAR_OPEN_MS,
+            MOTION_DURATION_SIDEBAR_CLOSE_MS,
+        ] {
+            assert!(
+                (100..=MOTION_DURATION_MAX_MS).contains(&ms),
+                "motion duration {ms}ms out of budget"
+            );
+        }
+    }
+
+    #[test]
     fn all_theme_contrast_pairs_meet_wcag_aa() {
         assert_combo_wcag_aa("DARK × EMERALD (US)", &DARK_BASE, &DARK_EMERALD_ACCENT);
         assert_combo_wcag_aa("DARK × CRIMSON (HK/CN)", &DARK_BASE, &DARK_CRIMSON_ACCENT);
+        assert_combo_wcag_aa("DARK × SINOLINK (AGENT)", &DARK_BASE, &DARK_SINOLINK_ACCENT);
         assert_combo_wcag_aa("LIGHT × EMERALD (US)", &LIGHT_BASE, &LIGHT_EMERALD_ACCENT);
         assert_combo_wcag_aa(
             "LIGHT × CRIMSON (HK/CN)",
             &LIGHT_BASE,
             &LIGHT_CRIMSON_ACCENT,
+        );
+        assert_combo_wcag_aa(
+            "LIGHT × SINOLINK (AGENT)",
+            &LIGHT_BASE,
+            &LIGHT_SINOLINK_ACCENT,
         );
     }
 
@@ -2051,13 +2232,19 @@ mod tests {
         ];
         for icon in icons {
             let path = icon.path();
-            let loaded = AllAssets.load(path.as_ref()).expect("asset load ok");
+            let loaded = FolioAssets.load(path.as_ref()).expect("asset load ok");
             let bytes = loaded.unwrap_or_else(|| panic!("missing icon asset: {path}"));
             let svg_str = std::str::from_utf8(bytes.as_ref()).expect("valid utf8 svg");
             assert!(
                 svg_str.contains("<svg"),
                 "asset {path} does not contain valid <svg tag"
             );
+        }
+        for custom_path in [PANEL_LEFT_FILLED_PATH, PANEL_RIGHT_FILLED_PATH] {
+            let loaded = FolioAssets.load(custom_path).expect("custom asset load ok");
+            let bytes = loaded.unwrap_or_else(|| panic!("missing custom asset: {custom_path}"));
+            let svg_str = std::str::from_utf8(bytes.as_ref()).expect("valid utf8 svg");
+            assert!(svg_str.contains("<svg") && svg_str.contains("fill=\"currentColor\""));
         }
     }
 
@@ -2133,56 +2320,29 @@ mod tests {
     fn markdown_table_width_estimation_triggers_scroll_on_wide_tables() {
         let rows = vec![
             vec![
-                MarkdownTableCellData {
-                    text: "核心指标项目".into(),
-                    is_bold: true,
-                    is_code: false,
-                },
-                MarkdownTableCellData {
-                    text: "FY2024".into(),
-                    is_bold: true,
-                    is_code: false,
-                },
-                MarkdownTableCellData {
-                    text: "FY2025".into(),
-                    is_bold: true,
-                    is_code: false,
-                },
-                MarkdownTableCellData {
-                    text: "一段超长的会计口径补充说明用于验证列宽上限限制是否生效".into(),
-                    is_bold: true,
-                    is_code: false,
-                },
+                crate::report_table::ReportTableCell::header("核心指标项目"),
+                crate::report_table::ReportTableCell::header("FY2024"),
+                crate::report_table::ReportTableCell::header("FY2025"),
+                crate::report_table::ReportTableCell::header(
+                    "一段超长的会计口径补充说明用于验证列宽上限限制是否生效",
+                ),
             ],
             vec![
-                MarkdownTableCellData {
-                    text: "总债务".into(),
-                    is_bold: false,
-                    is_code: false,
-                },
-                MarkdownTableCellData {
-                    text: "$9.71B".into(),
-                    is_bold: false,
-                    is_code: false,
-                },
-                MarkdownTableCellData {
-                    text: "$10.27B".into(),
-                    is_bold: false,
-                    is_code: false,
-                },
-                MarkdownTableCellData {
-                    text: "$11.41B".into(),
-                    is_bold: false,
-                    is_code: false,
-                },
+                crate::report_table::ReportTableCell::plain("总债务"),
+                crate::report_table::ReportTableCell::plain("$9.71B"),
+                crate::report_table::ReportTableCell::plain("$10.27B"),
+                crate::report_table::ReportTableCell::plain("$11.41B"),
             ],
         ];
-        let (widths, total_w) = compute_column_widths(&rows, 4);
-        assert_eq!(widths.len(), 4);
-        assert!(widths[0] > 68.0);
-        assert_eq!(widths[1], 68.0);
-        assert_eq!(widths[3], 220.0);
-        assert!((total_w - (widths.iter().sum::<f32>() + 2.0)).abs() < 1e-3);
+        let table = crate::report_table::ReportTableData::new(42, vec![], rows);
+        let specs = &table.col_specs;
+        assert_eq!(specs.len(), 4);
+        assert!(specs[0].min_w > specs[1].min_w);
+        assert!(specs[1].is_numeric);
+        assert!(specs[3].min_w > specs[0].min_w);
+        assert!(specs[3].min_w <= 280.0);
+        assert!(specs[3].grow_weight > specs[1].grow_weight * 3.0);
+        assert!((table.total_min_w - (specs.iter().map(|s| s.min_w).sum::<f32>() + 2.0)).abs() < 1e-3);
 
         let cell = markdown_ast::TableCell {
             children: vec![
