@@ -925,6 +925,10 @@ where
                     attempt_had_output = true;
                     attempt_usage.input_tokens += call.usage.input_tokens.unwrap_or(0);
                     attempt_usage.output_tokens += call.usage.output_tokens.unwrap_or(0);
+                    attempt_usage.cached_input_tokens +=
+                        call.usage.cached_input_tokens.unwrap_or(0);
+                    attempt_usage.cache_creation_input_tokens +=
+                        call.usage.cache_creation_input_tokens.unwrap_or(0);
                     attempt_usage.total_tokens =
                         attempt_usage.input_tokens + attempt_usage.output_tokens;
                     attempt_usage.tool_calls_used = env.tool_calls_used.load(Ordering::SeqCst);

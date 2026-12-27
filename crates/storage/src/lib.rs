@@ -152,6 +152,8 @@ mod tests {
                     markdown_body: Some("# NVDA".to_string()),
                     created_at: now.clone(),
                     updated_at: now.clone(),
+                    report_id: None,
+                    thread_id: Some("thread-1".to_string()),
                 },
                 &[EvidenceRefRecord {
                     id: "ev-1".to_string(),
@@ -351,5 +353,116 @@ mod tests {
         let deleted = file_dao.delete("file-1").await.unwrap();
         assert!(deleted.is_some());
         assert!(file_dao.list(10).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn artifact_report_chain_attach_and_legacy_fallback() {
+        let pool = StoragePool::connect_in_memory().await.unwrap();
+        let dao = ArtifactDao::new(&pool);
+        let now = now_iso8601();
+
+        let mk_art = |id: &str, sess: Option<&str>, thread: Option<&str>, sym: &str, kind: &str| {
+            ArtifactRecord {
+                id: id.to_string(),
+                session_id: sess.map(ToString::to_string),
+                symbol: Some(sym.to_string()),
+                kind: kind.to_string(),
+                title: id.to_string(),
+                content_json: "{}".to_string(),
+                markdown_body: None,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                report_id: None,
+                thread_id: thread.map(ToString::to_string),
+            }
+        };
+
+        let session_dao = SessionDao::new(&pool);
+        for sid in ["s1", "s2", "s-legacy"] {
+            session_dao
+                .create(&SessionRecord {
+                    id: sid.to_string(),
+                    workspace_id: None,
+                    title: sid.to_string(),
+                    symbol: Some("NVDA".to_string()),
+                    skill_name: None,
+                    provider_id: None,
+                    status: SessionStatus::Completed.as_str().to_string(),
+                    token_budget: 1000,
+                    tool_call_budget: 10,
+                    tokens_used: 0,
+                    tool_calls_used: 0,
+                    error_message: None,
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                })
+                .await
+                .unwrap();
+        }
+
+        // 1. 多轮同一 thread 下：s1 产生 dataset_ref，s2 产生报告并绑定同线程同标的支撑产物
+        dao.save_with_evidence(
+            &mk_art("ds-1", Some("s1"), Some("t-1"), "NVDA", "dataset_ref"),
+            &[EvidenceRefRecord {
+                id: "ev-ds-1".to_string(),
+                artifact_id: "ds-1".to_string(),
+                symbol: "NVDA".to_string(),
+                metric: "close".to_string(),
+                value_text: "140.0".to_string(),
+                currency: Some("USD".to_string()),
+                period: None,
+                fiscal_year: None,
+                formula: None,
+                source: "Mock".to_string(),
+                endpoint: "candles".to_string(),
+                retrieved_at: now.clone(),
+            }],
+        )
+        .await
+        .unwrap();
+        dao.save_with_evidence(
+            &mk_art("ds-other", Some("s1"), Some("t-1"), "AAPL", "dataset_ref"),
+            &[],
+        )
+        .await
+        .unwrap();
+        let report = mk_art("rep-1", Some("s2"), Some("t-1"), "NVDA", "research_report");
+        dao.save_with_evidence(&report, &[]).await.unwrap();
+
+        let attached = dao
+            .attach_supporting_to_report("rep-1", Some("s2"), Some("t-1"), Some("NVDA"))
+            .await
+            .unwrap();
+        assert_eq!(attached, 1);
+
+        let supporting = dao.list_supporting(&report).await.unwrap();
+        assert_eq!(supporting.len(), 1);
+        assert_eq!(supporting[0].id, "ds-1");
+
+        // 2. 历史老数据：无 report_id，仅靠同 session_id 回退聚合
+        dao.save_with_evidence(
+            &mk_art("legacy-ds", Some("s-legacy"), None, "MSFT", "dataset_ref"),
+            &[],
+        )
+        .await
+        .unwrap();
+        let legacy_rep = mk_art(
+            "legacy-rep",
+            Some("s-legacy"),
+            None,
+            "MSFT",
+            "research_report",
+        );
+        dao.save_with_evidence(&legacy_rep, &[]).await.unwrap();
+        let legacy_sup = dao.list_supporting(&legacy_rep).await.unwrap();
+        assert_eq!(legacy_sup.len(), 1);
+        assert_eq!(legacy_sup[0].id, "legacy-ds");
+
+        // 3. 批量查询证据与计数
+        let ids = vec!["rep-1".to_string(), "ds-1".to_string()];
+        let evs = dao.list_evidence_for_artifacts(&ids).await.unwrap();
+        assert_eq!(evs.len(), 1);
+        let counts = dao.count_evidence_by_artifact().await.unwrap();
+        assert_eq!(counts.get("ds-1").copied(), Some(1));
     }
 }

@@ -220,6 +220,8 @@ impl ToolRuntimeEnv {
             markdown_body,
             created_at: now.clone(),
             updated_at: now,
+            report_id: None,
+            thread_id: Some(self.kernel_session_id.clone()),
         };
 
         let ev_records: Vec<EvidenceRefRecord> = evidences
@@ -547,6 +549,7 @@ impl ToolRuntimeEnv {
                         artifact_ids: out.artifact_ids.clone(),
                         evidence: out.evidence.clone(),
                         duration_ms: elapsed_ms,
+                        structured_data: Some(redact_sensitive_json(&out.structured_data)),
                     }));
             }
             Err(err) => {
@@ -575,6 +578,7 @@ impl ToolRuntimeEnv {
                         artifact_ids: Vec::new(),
                         evidence: Vec::new(),
                         duration_ms: elapsed_ms,
+                        structured_data: None,
                     }));
             }
         }

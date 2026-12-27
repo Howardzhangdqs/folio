@@ -46,6 +46,8 @@ pub struct ToolResultEvent {
     pub artifact_ids: Vec<String>,
     pub evidence: Vec<EvidenceRef>,
     pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_data: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,6 +78,10 @@ pub struct ApprovalRequest {
 pub struct TokenUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
+    #[serde(default)]
+    pub cached_input_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_input_tokens: u64,
     pub total_tokens: u64,
     pub tool_calls_used: u32,
 }

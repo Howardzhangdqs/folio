@@ -536,6 +536,8 @@ impl AgentBackend for MockAgentBackend {
         let _ = events.send(AgentEvent::UsageUpdated(TokenUsage {
             input_tokens: 1_200,
             output_tokens: 650,
+            cached_input_tokens: 480,
+            cache_creation_input_tokens: 120,
             total_tokens: tokens,
             tool_calls_used: used_calls,
         }));

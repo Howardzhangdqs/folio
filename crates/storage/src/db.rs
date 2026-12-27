@@ -117,14 +117,16 @@ impl StoragePool {
                     markdown_body TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
+                    report_id TEXT REFERENCES artifacts(id) ON DELETE SET NULL,
+                    thread_id TEXT,
                     FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE SET NULL
                 )",
             )
             .execute(&mut *conn)
             .await?;
             sqlx::query(
-                "INSERT INTO artifacts_v2 (id, session_id, symbol, kind, title, content_json, markdown_body, created_at, updated_at)
-                 SELECT id, session_id, symbol, kind, title, content_json, markdown_body, created_at, updated_at FROM artifacts",
+                "INSERT INTO artifacts_v2 (id, session_id, symbol, kind, title, content_json, markdown_body, created_at, updated_at, report_id, thread_id)
+                 SELECT id, session_id, symbol, kind, title, content_json, markdown_body, created_at, updated_at, report_id, thread_id FROM artifacts",
             )
             .execute(&mut *conn)
             .await?;
@@ -137,6 +139,21 @@ impl StoragePool {
                 .await?;
             sqlx::query(
                 "CREATE INDEX IF NOT EXISTS idx_artifacts_updated_at ON artifacts(updated_at DESC)",
+            )
+            .execute(&mut *conn)
+            .await?;
+            sqlx::query(
+                "CREATE INDEX IF NOT EXISTS idx_artifacts_report_id ON artifacts(report_id)",
+            )
+            .execute(&mut *conn)
+            .await?;
+            sqlx::query(
+                "CREATE INDEX IF NOT EXISTS idx_artifacts_session_id ON artifacts(session_id)",
+            )
+            .execute(&mut *conn)
+            .await?;
+            sqlx::query(
+                "CREATE INDEX IF NOT EXISTS idx_artifacts_thread_id ON artifacts(thread_id)",
             )
             .execute(&mut *conn)
             .await?;

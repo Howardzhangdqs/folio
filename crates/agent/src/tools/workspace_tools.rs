@@ -190,6 +190,22 @@ pub async fn run_create_research_report(
         )
         .await?;
 
+    if let Err(err) = ArtifactDao::new(&env.storage)
+        .attach_supporting_to_report(
+            &artifact_id,
+            Some(&env.session_id),
+            Some(&env.kernel_session_id),
+            Some(sym.as_str()),
+        )
+        .await
+    {
+        tracing::warn!(
+            report_id = %artifact_id,
+            error = %err,
+            "绑定报告支撑产物证据链失败"
+        );
+    }
+
     let _ = env.workspace_tx.send(WorkspaceCommand::OpenArtifact {
         artifact_id: artifact_id.clone(),
         title: input.title.clone(),

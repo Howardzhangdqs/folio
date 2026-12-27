@@ -178,6 +178,10 @@ pub struct ArtifactRecord {
     pub markdown_body: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    #[serde(default)]
+    pub report_id: Option<String>,
+    #[serde(default)]
+    pub thread_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
