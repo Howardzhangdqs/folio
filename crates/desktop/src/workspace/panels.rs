@@ -4,8 +4,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
-    App, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, IntoElement,
-    ParentElement, Pixels, Point, Render, SharedString, Styled, Subscription, WeakEntity, Window,
+    App, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla,
+    InteractiveElement, IntoElement, ParentElement, Pixels, Point, Render, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window,
     assets::IconName,
     component::dock::{BasePanel, PanelEvent, PanelId, TabGroup},
     component::spinner::Spinner,
@@ -17,7 +18,8 @@ use tokio::sync::oneshot;
 use folio_agent::BudgetPolicy;
 use folio_finance::{
     Candle, MarketRegion, TechnicalIndicatorsSnapshot, aggregate_candles_monthly,
-    aggregate_candles_weekly, calculate_technical_indicators, slice_latest_trading_days,
+    aggregate_candles_weekly, calculate_technical_indicators, localized_display_name,
+    slice_latest_trading_days,
 };
 use folio_sandbox::SandboxConfig;
 use folio_storage::{
@@ -25,6 +27,7 @@ use folio_storage::{
 };
 
 use crate::charts::candlestick::ChartPeriod;
+use crate::charts::series_chart::SeriesChartHoverState;
 use crate::charts::intraday::{classify_point_session, compute_intraday_vwap};
 use crate::charts::scale::{
     CandleF64, CandleStyle, MAX_VISIBLE_BARS, MIN_VISIBLE_BARS, PriceScaleMode,
@@ -39,18 +42,20 @@ use crate::settings::{
 use crate::theme;
 
 use super::FolioWorkspace;
-use super::artifact_view::{ArtifactViewActions, ArtifactViewProps, render_artifact_view};
+use super::artifact_view::{
+    ArtifactSubTab, ArtifactViewActions, ArtifactViewProps, artifact_kind_icon,
+    artifact_kind_short_label, render_artifact_view,
+};
 use super::chart_view::{ChartSideRailTab, ChartViewActions, ChartViewProps, render_chart_view};
 use super::financials_view::{
     FinancialsQuickExplainProps, InspectedCellEvidence, StatementSubTab, render_financials_view,
 };
+use super::json_view::{JsonViewAction, JsonViewState};
 use super::valuation_view::render_valuation_view;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TabKey {
-    Chart,
-    Financials,
-    Valuation,
+    Stock(String),
     Artifact(String),
     Settings,
 }
@@ -58,16 +63,60 @@ pub enum TabKey {
 impl TabKey {
     pub fn panel_name(&self) -> &'static str {
         match self {
-            Self::Chart => "folio.chart",
-            Self::Financials => "folio.financials",
-            Self::Valuation => "folio.valuation",
+            Self::Stock(_) => "folio.stock",
             Self::Artifact(_) => "folio.artifact",
             Self::Settings => "folio.settings",
         }
     }
 
+    #[cfg(test)]
     pub fn is_symbol_bound(&self) -> bool {
-        matches!(self, Self::Chart | Self::Financials | Self::Valuation)
+        matches!(self, Self::Stock(_))
+    }
+
+    pub fn symbol(&self) -> Option<&str> {
+        match self {
+            Self::Stock(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn icon(&self) -> IconName {
+        match self {
+            Self::Stock(_) => IconName::ChartCandlestick,
+            Self::Artifact(_) => IconName::FileText,
+            Self::Settings => IconName::Settings,
+        }
+    }
+
+    pub fn format_title(&self, artifact_title: Option<&str>) -> String {
+        match self {
+            Self::Stock(sym) => sym.clone(),
+            Self::Artifact(_) => {
+                let raw = artifact_title.unwrap_or("研究报告");
+                truncate_title(raw, 18)
+            }
+            Self::Settings => "工作区设置".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StockSubTab {
+    Chart,
+    Financials,
+    Valuation,
+}
+
+impl StockSubTab {
+    pub const ALL: [Self; 3] = [Self::Chart, Self::Financials, Self::Valuation];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Chart => "行情图表",
+            Self::Financials => "财务报表",
+            Self::Valuation => "DCF 与估值",
+        }
     }
 
     pub fn icon(&self) -> IconName {
@@ -75,22 +124,36 @@ impl TabKey {
             Self::Chart => IconName::ChartCandlestick,
             Self::Financials => IconName::Table,
             Self::Valuation => IconName::Calculator,
-            Self::Artifact(_) => IconName::Bookmark,
-            Self::Settings => IconName::Settings,
         }
     }
+}
 
-    pub fn format_title(&self, _active_symbol: &str, artifact_title: Option<&str>) -> String {
-        match self {
-            Self::Chart => "行情图表".to_string(),
-            Self::Financials => "财务报表".to_string(),
-            Self::Valuation => "DCF 与估值".to_string(),
-            Self::Artifact(_) => {
-                let raw = artifact_title.unwrap_or("研究产物");
-                truncate_title(raw, 16)
-            }
-            Self::Settings => "工作区设置".to_string(),
-        }
+#[derive(Debug, Clone)]
+pub enum TabHeaderMeta {
+    Stock {
+        symbol: String,
+        short_name: Option<String>,
+        region_short: &'static str,
+        change_pct_text: Option<String>,
+        change_color: Hsla,
+        tooltip_text: String,
+    },
+    Report {
+        icon: IconName,
+        kind_label: &'static str,
+        title: String,
+        full_title: String,
+    },
+    Settings {
+        title: String,
+    },
+}
+
+fn market_region_short(region: MarketRegion) -> &'static str {
+    match region {
+        MarketRegion::Us => "美",
+        MarketRegion::Hk => "港",
+        MarketRegion::Cn => "A",
     }
 }
 
@@ -120,45 +183,91 @@ pub struct ChartSeriesCache {
     intraday_vwap: Arc<Vec<f64>>,
 }
 
+pub struct ChartLocalState {
+    last_period: ChartPeriod,
+    candle_style: CandleStyle,
+    price_scale_mode: PriceScaleMode,
+    sub_indicator: SubChartIndicator,
+    show_sma10: bool,
+    show_boll: bool,
+    show_extended_hours: bool,
+    show_side_rail: Option<bool>,
+    side_rail_tab: ChartSideRailTab,
+    visible_bars: usize,
+    pan_offset: usize,
+    pan_drag: Option<(f32, usize)>,
+    hover_pos: Option<Point<Pixels>>,
+    hovered_idx: Option<usize>,
+    plot_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
+    series_cache: Option<ChartSeriesCache>,
+    zoom_scroll_accum: f32,
+    last_zoom_at: Option<Instant>,
+}
+
+impl Default for ChartLocalState {
+    fn default() -> Self {
+        Self {
+            last_period: ChartPeriod::Daily,
+            candle_style: CandleStyle::Solid,
+            price_scale_mode: PriceScaleMode::Linear,
+            sub_indicator: SubChartIndicator::Volume,
+            show_sma10: false,
+            show_boll: false,
+            show_extended_hours: true,
+            show_side_rail: None,
+            side_rail_tab: ChartSideRailTab::Tape,
+            visible_bars: 90,
+            pan_offset: 0,
+            pan_drag: None,
+            hover_pos: None,
+            hovered_idx: None,
+            plot_bounds: Arc::new(Mutex::new(None)),
+            series_cache: None,
+            zoom_scroll_accum: 0.0,
+            last_zoom_at: None,
+        }
+    }
+}
+
+pub struct FinancialsLocalState {
+    sub_tab: StatementSubTab,
+    inspected_cell: Option<InspectedCellEvidence>,
+    quick_explain_loading: bool,
+    quick_explain_result: Option<FastInsightRecord>,
+}
+
+impl Default for FinancialsLocalState {
+    fn default() -> Self {
+        Self {
+            sub_tab: StatementSubTab::Income,
+            inspected_cell: None,
+            quick_explain_loading: false,
+            quick_explain_result: None,
+        }
+    }
+}
+
 pub enum TabPanelLocalState {
-    Chart {
-        last_symbol: String,
-        last_period: ChartPeriod,
-        candle_style: CandleStyle,
-        price_scale_mode: PriceScaleMode,
-        sub_indicator: SubChartIndicator,
-        show_sma10: bool,
-        show_boll: bool,
-        show_extended_hours: bool,
-        show_side_rail: Option<bool>,
-        side_rail_tab: ChartSideRailTab,
-        visible_bars: usize,
-        pan_offset: usize,
-        pan_drag: Option<(f32, usize)>,
-        hover_pos: Option<Point<Pixels>>,
-        hovered_idx: Option<usize>,
-        plot_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
-        series_cache: Option<ChartSeriesCache>,
-        zoom_scroll_accum: f32,
-        last_zoom_at: Option<Instant>,
+    Stock {
+        symbol: String,
+        active_sub_tab: StockSubTab,
+        chart: ChartLocalState,
+        financials: FinancialsLocalState,
     },
-    Financials {
-        last_symbol: String,
-        sub_tab: StatementSubTab,
-        inspected_cell: Option<InspectedCellEvidence>,
-        quick_explain_loading: bool,
-        quick_explain_result: Option<FastInsightRecord>,
-    },
-    Valuation,
     Artifact {
         title_hint: Option<String>,
         data: Option<(ArtifactRecord, Vec<EvidenceRefRecord>)>,
+        supporting_artifacts: Vec<ArtifactRecord>,
+        active_supporting_id: Option<String>,
+        active_sub_tab: ArtifactSubTab,
         is_loading: bool,
         selected_evidence_id: Option<String>,
         explanations: HashMap<String, EvidenceExplanationRecord>,
         explaining_evidence_id: Option<String>,
         batch_explaining: bool,
         action_notice: Option<String>,
+        json_view: JsonViewState,
+        series_hover: SeriesChartHoverState,
     },
     Settings,
 }
@@ -170,6 +279,7 @@ pub struct WorkspaceTabPanel {
     tab_group: Option<WeakEntity<TabGroup>>,
     focus_handle: FocusHandle,
     last_title: String,
+    last_header_sig: String,
     last_sync_stamp: (u64, bool, bool),
     _ws_sub: Subscription,
 }
@@ -183,56 +293,49 @@ impl WorkspaceTabPanel {
         services: Option<Arc<AppServices>>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let initial_title = key.format_title(initial_symbol, title_hint.as_deref());
+        let initial_title = key.format_title(title_hint.as_deref());
         let local = match &key {
-            TabKey::Chart => TabPanelLocalState::Chart {
-                last_symbol: initial_symbol.to_string(),
-                last_period: ChartPeriod::Daily,
-                candle_style: CandleStyle::Solid,
-                price_scale_mode: PriceScaleMode::Linear,
-                sub_indicator: SubChartIndicator::Volume,
-                show_sma10: false,
-                show_boll: false,
-                show_extended_hours: true,
-                show_side_rail: None,
-                side_rail_tab: ChartSideRailTab::Tape,
-                visible_bars: 90,
-                pan_offset: 0,
-                pan_drag: None,
-                hover_pos: None,
-                hovered_idx: None,
-                plot_bounds: Arc::new(Mutex::new(None)),
-                series_cache: None,
-                zoom_scroll_accum: 0.0,
-                last_zoom_at: None,
+            TabKey::Stock(sym) => TabPanelLocalState::Stock {
+                symbol: {
+                    let s = FolioWorkspace::normalize_symbol(sym);
+                    if s.is_empty() {
+                        FolioWorkspace::normalize_symbol(initial_symbol)
+                    } else {
+                        s
+                    }
+                },
+                active_sub_tab: StockSubTab::Chart,
+                chart: ChartLocalState::default(),
+                financials: FinancialsLocalState::default(),
             },
-            TabKey::Financials => TabPanelLocalState::Financials {
-                last_symbol: initial_symbol.to_string(),
-                sub_tab: StatementSubTab::Income,
-                inspected_cell: None,
-                quick_explain_loading: false,
-                quick_explain_result: None,
-            },
-            TabKey::Valuation => TabPanelLocalState::Valuation,
             TabKey::Artifact(_) => TabPanelLocalState::Artifact {
                 title_hint,
                 data: None,
+                supporting_artifacts: Vec::new(),
+                active_supporting_id: None,
+                active_sub_tab: ArtifactSubTab::Report,
                 is_loading: services.is_some(),
                 selected_evidence_id: None,
                 explanations: HashMap::new(),
                 explaining_evidence_id: None,
                 batch_explaining: false,
                 action_notice: None,
+                json_view: JsonViewState::default(),
+                series_hover: SeriesChartHoverState::default(),
             },
             TabKey::Settings => TabPanelLocalState::Settings,
         };
 
         let _ws_sub = cx.observe(ws_entity, |this, ws, cx| {
-            let (rev, sym, period, title) = {
+            let (rev, period, title, header_sig) = {
                 let ws_ref = ws.read(cx);
                 let rev = ws_ref.view_sync_rev(&this.key);
-                let sym = ws_ref.active_symbol.clone();
-                let period = ws_ref.chart_period;
+                let period = this
+                    .key
+                    .symbol()
+                    .and_then(|sym| ws_ref.symbol_state(sym))
+                    .map(|st| st.chart_period)
+                    .unwrap_or(ChartPeriod::Daily);
                 let art_title = match &this.local {
                     TabPanelLocalState::Artifact {
                         title_hint, data, ..
@@ -242,60 +345,43 @@ impl WorkspaceTabPanel {
                         .or_else(|| title_hint.clone()),
                     _ => None,
                 };
-                let title = this.key.format_title(&sym, art_title.as_deref());
-                (rev, sym, period, title)
+                let title = this.key.format_title(art_title.as_deref());
+                let header_sig = match &this.key {
+                    TabKey::Stock(sym) => {
+                        let q = ws_ref.quotes.get(sym);
+                        let name = localized_display_name(sym).unwrap_or("");
+                        format!(
+                            "{sym}|{name}|{:?}|{:?}",
+                            q.and_then(|q| q.change_percent),
+                            ws_ref.market_region_for(sym)
+                        )
+                    }
+                    _ => title.clone(),
+                };
+                (rev, period, title, header_sig)
             };
 
             let stamp = (rev, theme::is_dark(), theme::is_red_up());
-            if stamp == this.last_sync_stamp {
+            if stamp == this.last_sync_stamp && this.last_header_sig == header_sig {
                 return;
             }
             this.last_sync_stamp = stamp;
 
-            match &mut this.local {
-                TabPanelLocalState::Chart {
-                    last_symbol,
-                    last_period,
-                    pan_offset,
-                    pan_drag,
-                    hover_pos,
-                    hovered_idx,
-                    zoom_scroll_accum,
-                    last_zoom_at,
-                    ..
-                } => {
-                    if *last_symbol != sym || *last_period != period {
-                        *last_symbol = sym;
-                        *last_period = period;
-                        *pan_offset = 0;
-                        *pan_drag = None;
-                        *hover_pos = None;
-                        *hovered_idx = None;
-                        *zoom_scroll_accum = 0.0;
-                        *last_zoom_at = None;
-                    }
-                }
-                TabPanelLocalState::Financials {
-                    last_symbol,
-                    inspected_cell,
-                    quick_explain_loading,
-                    quick_explain_result,
-                    ..
-                } => {
-                    if *last_symbol != sym {
-                        *last_symbol = sym;
-                        *inspected_cell = None;
-                        *quick_explain_loading = false;
-                        *quick_explain_result = None;
-                    }
-                }
-                TabPanelLocalState::Valuation
-                | TabPanelLocalState::Artifact { .. }
-                | TabPanelLocalState::Settings => {}
+            if let TabPanelLocalState::Stock { chart, .. } = &mut this.local
+                && chart.last_period != period
+            {
+                chart.last_period = period;
+                chart.pan_offset = 0;
+                chart.pan_drag = None;
+                chart.hover_pos = None;
+                chart.hovered_idx = None;
+                chart.zoom_scroll_accum = 0.0;
+                chart.last_zoom_at = None;
             }
 
-            if this.last_title != title {
+            if this.last_title != title || this.last_header_sig != header_sig {
                 this.last_title = title;
+                this.last_header_sig = header_sig;
                 if let Some(group) = &this.tab_group {
                     let _ = group.update(cx, |_, cx| cx.notify());
                 }
@@ -310,6 +396,7 @@ impl WorkspaceTabPanel {
             tab_group: None,
             focus_handle: cx.focus_handle(),
             last_title: initial_title,
+            last_header_sig: String::new(),
             // 使用哨兵值确保首次 workspace 变动或初始化同步必能触发一次校准
             last_sync_stamp: (u64::MAX, theme::is_dark(), theme::is_red_up()),
             _ws_sub,
@@ -331,9 +418,7 @@ impl WorkspaceTabPanel {
         let (tx, rx) = oneshot::channel();
         let runtime = Arc::clone(&services.runtime);
         runtime.spawn(async move {
-            let detail = services
-                .load_artifact_detail_with_explanations(&artifact_id)
-                .await;
+            let detail = services.load_artifact_bundle(&artifact_id).await;
             let _ = tx.send(detail);
         });
         cx.spawn(async move |this, cx| {
@@ -341,19 +426,42 @@ impl WorkspaceTabPanel {
             let _ = this.update(cx, |panel, cx| {
                 if let TabPanelLocalState::Artifact {
                     data,
+                    supporting_artifacts,
+                    active_supporting_id,
+                    active_sub_tab,
                     is_loading,
                     selected_evidence_id,
                     title_hint,
                     explanations,
+                    json_view,
                     ..
                 } = &mut panel.local
                 {
                     *is_loading = false;
-                    if let Some((art, evs, exps)) = detail {
+                    if let Some(bundle) = detail {
+                        let art = bundle.artifact;
+                        let evs = bundle.evidences;
                         *selected_evidence_id = evs.first().map(|e| e.id.clone());
                         *title_hint = Some(art.title.clone());
-                        *explanations = exps;
-                        let next_title = panel.key.format_title("", Some(&art.title));
+                        *explanations = bundle.explanations;
+                        *supporting_artifacts = bundle.supporting_artifacts;
+                        if let Some(active_id) = active_supporting_id.as_deref()
+                            && !supporting_artifacts.iter().any(|s| s.id == active_id)
+                        {
+                            *active_supporting_id = None;
+                        }
+                        if active_supporting_id.is_none()
+                            && let Some(first_sup) = supporting_artifacts.first()
+                        {
+                            *active_supporting_id = Some(first_sup.id.clone());
+                        }
+                        if *active_sub_tab == ArtifactSubTab::Supporting
+                            && supporting_artifacts.is_empty()
+                        {
+                            *active_sub_tab = ArtifactSubTab::Report;
+                        }
+                        *json_view = JsonViewState::default();
+                        let next_title = panel.key.format_title(Some(&art.title));
                         *data = Some((art, evs));
                         if panel.last_title != next_title {
                             panel.last_title = next_title;
@@ -369,9 +477,48 @@ impl WorkspaceTabPanel {
         .detach();
     }
 
+    pub fn select_supporting_artifact(
+        &mut self,
+        supporting_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let TabPanelLocalState::Artifact {
+            active_supporting_id,
+            active_sub_tab,
+            json_view,
+            series_hover,
+            ..
+        } = &mut self.local
+        {
+            if supporting_id.is_some() {
+                *active_supporting_id = supporting_id;
+                *active_sub_tab = ArtifactSubTab::Supporting;
+            } else {
+                *active_sub_tab = ArtifactSubTab::Report;
+            }
+            *json_view = JsonViewState::default();
+            series_hover.clear();
+            cx.notify();
+        }
+    }
+
+    pub fn set_stock_sub_tab(&mut self, tab: StockSubTab, cx: &mut Context<Self>) {
+        if let TabPanelLocalState::Stock { active_sub_tab, .. } = &mut self.local {
+            *active_sub_tab = tab;
+            cx.notify();
+        }
+    }
+
+    pub fn active_stock_sub_tab(&self) -> Option<StockSubTab> {
+        match &self.local {
+            TabPanelLocalState::Stock { active_sub_tab, .. } => Some(*active_sub_tab),
+            _ => None,
+        }
+    }
+
     pub fn set_financials_sub_tab(&mut self, tab: StatementSubTab, cx: &mut Context<Self>) {
-        if let TabPanelLocalState::Financials { sub_tab, .. } = &mut self.local {
-            *sub_tab = tab;
+        if let TabPanelLocalState::Stock { financials, .. } = &mut self.local {
+            financials.sub_tab = tab;
             cx.notify();
         }
     }
@@ -387,7 +534,7 @@ impl WorkspaceTabPanel {
         };
         let services = Arc::clone(&ws.read(cx).services);
         let TabPanelLocalState::Artifact {
-            data: Some((art, _)),
+            data: Some((art, evs)),
             explaining_evidence_id,
             action_notice,
             ..
@@ -398,7 +545,11 @@ impl WorkspaceTabPanel {
         if explaining_evidence_id.is_some() {
             return;
         }
-        let artifact_id = art.id.clone();
+        let artifact_id = evs
+            .iter()
+            .find(|e| e.id == evidence_id)
+            .map(|e| e.artifact_id.clone())
+            .unwrap_or_else(|| art.id.clone());
         *explaining_evidence_id = Some(evidence_id.clone());
         *action_notice = None;
         cx.notify();
@@ -552,19 +703,14 @@ impl WorkspaceTabPanel {
             return;
         };
         let services = Arc::clone(&ws.read(cx).services);
-        let TabPanelLocalState::Financials {
-            quick_explain_loading,
-            quick_explain_result,
-            ..
-        } = &mut self.local
-        else {
+        let TabPanelLocalState::Stock { financials, .. } = &mut self.local else {
             return;
         };
-        if *quick_explain_loading {
+        if financials.quick_explain_loading {
             return;
         }
-        *quick_explain_loading = true;
-        *quick_explain_result = None;
+        financials.quick_explain_loading = true;
+        financials.quick_explain_result = None;
         cx.notify();
 
         let sym = cell.symbol.clone();
@@ -586,17 +732,12 @@ impl WorkspaceTabPanel {
                 Err(_) => Err("单元格快解后台任务意外中断".to_string()),
             };
             let _ = this.update(cx, |panel, cx| {
-                if let TabPanelLocalState::Financials {
-                    quick_explain_loading,
-                    quick_explain_result,
-                    ..
-                } = &mut panel.local
-                {
-                    *quick_explain_loading = false;
+                if let TabPanelLocalState::Stock { financials, .. } = &mut panel.local {
+                    financials.quick_explain_loading = false;
                     match res {
-                        Ok(rec) => *quick_explain_result = Some(rec),
+                        Ok(rec) => financials.quick_explain_result = Some(rec),
                         Err(err) => {
-                            *quick_explain_result = Some(FastInsightRecord {
+                            financials.quick_explain_result = Some(FastInsightRecord {
                                 cache_key: String::new(),
                                 task_kind: "financial_cell".to_string(),
                                 symbol: Some(cell.symbol),
@@ -615,38 +756,99 @@ impl WorkspaceTabPanel {
         .detach();
     }
 
-    pub fn tab_header(&self, cx: &App) -> (IconName, SharedString) {
-        let title = self
-            .workspace
-            .upgrade()
-            .map(|ws| {
-                let sym = &ws.read(cx).active_symbol;
-                let art_title = match &self.local {
+    pub fn tab_meta(&self, cx: &App) -> TabHeaderMeta {
+        match &self.key {
+            TabKey::Stock(sym) => {
+                let norm = FolioWorkspace::normalize_symbol(sym);
+                let (region, short_name, change_pct_text, change_color, tooltip_text) = self
+                    .workspace
+                    .upgrade()
+                    .map(|ws_entity| {
+                        let ws = ws_entity.read(cx);
+                        let region = ws.market_region_for(&norm);
+                        let profile = ws.profile_for(&norm);
+                        let loc_name = localized_display_name(&norm);
+                        let short_name = loc_name.map(str::to_string).filter(|n| n != &norm);
+                        let full_name = loc_name
+                            .map(str::to_string)
+                            .or_else(|| profile.map(|p| p.company_name.clone()))
+                            .unwrap_or_else(|| norm.clone());
+                        let (pct_text, pct_color) = match ws.quotes.get(&norm).and_then(|q| q.change_percent) {
+                            Some(pct) => {
+                                let text = format!("{pct:+.2}%");
+                                let color = if pct > 0.0 {
+                                    theme::market_gain_color(region)
+                                } else if pct < 0.0 {
+                                    theme::market_loss_color(region)
+                                } else {
+                                    theme::text_muted()
+                                };
+                                (Some(text), color)
+                            }
+                            None => (None, theme::text_muted()),
+                        };
+                        let tooltip = format!("{norm} · {full_name} ({})", region.label_zh());
+                        (region, short_name, pct_text, pct_color, tooltip)
+                    })
+                    .unwrap_or_else(|| {
+                        let region = MarketRegion::detect(&norm, None, None);
+                        let short_name = localized_display_name(&norm)
+                            .map(str::to_string)
+                            .filter(|n| n != &norm);
+                        (
+                            region,
+                            short_name,
+                            None,
+                            theme::text_muted(),
+                            norm.clone(),
+                        )
+                    });
+                TabHeaderMeta::Stock {
+                    symbol: norm,
+                    short_name,
+                    region_short: market_region_short(region),
+                    change_pct_text,
+                    change_color,
+                    tooltip_text,
+                }
+            }
+            TabKey::Artifact(_) => {
+                let (kind, full_title) = match &self.local {
                     TabPanelLocalState::Artifact {
                         title_hint, data, ..
-                    } => data
-                        .as_ref()
-                        .map(|(a, _)| a.title.as_str())
-                        .or(title_hint.as_deref()),
-                    _ => None,
+                    } => {
+                        if let Some((art, _)) = data {
+                            (art.kind.as_str(), art.title.clone())
+                        } else {
+                            (
+                                "research_report",
+                                title_hint
+                                    .clone()
+                                    .unwrap_or_else(|| "研究报告".to_string()),
+                            )
+                        }
+                    }
+                    _ => ("research_report", self.last_title.clone()),
                 };
-                self.key.format_title(sym, art_title)
-            })
-            .unwrap_or_else(|| self.last_title.clone());
-        (self.key.icon(), SharedString::from(title))
+                TabHeaderMeta::Report {
+                    icon: artifact_kind_icon(kind),
+                    kind_label: artifact_kind_short_label(kind),
+                    title: truncate_title(&full_title, 18),
+                    full_title,
+                }
+            }
+            TabKey::Settings => TabHeaderMeta::Settings {
+                title: "工作区设置".to_string(),
+            },
+        }
     }
 
     pub fn clear_inspected_cell(&mut self, cx: &mut Context<Self>) -> bool {
-        if let TabPanelLocalState::Financials {
-            inspected_cell,
-            quick_explain_loading,
-            quick_explain_result,
-            ..
-        } = &mut self.local
-            && inspected_cell.take().is_some()
+        if let TabPanelLocalState::Stock { financials, .. } = &mut self.local
+            && financials.inspected_cell.take().is_some()
         {
-            *quick_explain_loading = false;
-            *quick_explain_result = None;
+            financials.quick_explain_loading = false;
+            financials.quick_explain_result = None;
             cx.notify();
             return true;
         }
@@ -717,689 +919,800 @@ impl Render for WorkspaceTabPanel {
         let center_w = (win_w - ws.sidebar_occupied_width()).max(0.0);
 
         match &mut self.local {
-            TabPanelLocalState::Chart {
-                candle_style,
-                price_scale_mode,
-                sub_indicator,
-                show_sma10,
-                show_boll,
-                show_extended_hours,
-                show_side_rail,
-                side_rail_tab,
-                visible_bars,
-                pan_offset,
-                pan_drag,
-                hover_pos,
-                hovered_idx,
-                plot_bounds,
-                series_cache,
-                last_zoom_at,
-                ..
+            TabPanelLocalState::Stock {
+                symbol,
+                active_sub_tab,
+                chart,
+                financials,
             } => {
-                let region = ws.active_market_region();
-                let need_intraday_ind =
-                    ws.chart_period.is_intraday() && *sub_indicator != SubChartIndicator::Volume;
-                let cache_key = ChartSeriesCacheKey {
-                    market_rev: ws.view_sync_rev(&self.key),
-                    symbol: ws.active_symbol.clone(),
-                    period: ws.chart_period,
-                    region,
-                    show_extended_hours: *show_extended_hours,
-                    need_intraday_indicators: need_intraday_ind,
-                };
-                if series_cache.as_ref().is_none_or(|c| c.key != cache_key) {
-                    let (all_bars_vec, indicators_opt, vwap_vec) = match ws.chart_period {
-                        ChartPeriod::Intraday => {
-                            let mut pts = slice_latest_trading_days(&ws.intraday_candles, 1);
-                            if !*show_extended_hours {
-                                let reg: Vec<Candle> = pts
-                                    .iter()
-                                    .filter(|c| {
-                                        !classify_point_session(&c.date, region).is_extended()
-                                    })
-                                    .cloned()
-                                    .collect();
-                                if !reg.is_empty() {
-                                    pts = reg;
-                                }
-                            }
-                            let vw = compute_intraday_vwap(&pts);
-                            let ind = (need_intraday_ind && !pts.is_empty()).then(|| {
-                                Arc::new(calculate_technical_indicators("INTRADAY", &pts))
-                            });
-                            (pts, ind, vw)
-                        }
-                        ChartPeriod::FiveDay => {
-                            let mut pts = slice_latest_trading_days(&ws.intraday_candles, 5);
-                            if !*show_extended_hours {
-                                let reg: Vec<Candle> = pts
-                                    .iter()
-                                    .filter(|c| {
-                                        !classify_point_session(&c.date, region).is_extended()
-                                    })
-                                    .cloned()
-                                    .collect();
-                                if !reg.is_empty() {
-                                    pts = reg;
-                                }
-                            }
-                            let vw = compute_intraday_vwap(&pts);
-                            let ind = (need_intraday_ind && !pts.is_empty()).then(|| {
-                                Arc::new(calculate_technical_indicators("INTRADAY", &pts))
-                            });
-                            (pts, ind, vw)
-                        }
-                        ChartPeriod::Daily => (
-                            ws.candles.clone(),
-                            ws.indicators.clone().map(Arc::new),
-                            Vec::new(),
-                        ),
-                        ChartPeriod::Weekly => {
-                            let weekly_all = aggregate_candles_weekly(&ws.candles);
-                            let ind = (!weekly_all.is_empty()).then(|| {
-                                Arc::new(calculate_technical_indicators(
-                                    &ws.active_symbol,
-                                    &weekly_all,
-                                ))
-                            });
-                            (weekly_all, ind, Vec::new())
-                        }
-                        ChartPeriod::Monthly => {
-                            let monthly_all = aggregate_candles_monthly(&ws.candles);
-                            let ind = (!monthly_all.is_empty()).then(|| {
-                                Arc::new(calculate_technical_indicators(
-                                    &ws.active_symbol,
-                                    &monthly_all,
-                                ))
-                            });
-                            (monthly_all, ind, Vec::new())
-                        }
-                    };
-                    let bars_f64 = Arc::new(extract_candles_f64(&all_bars_vec));
-                    *series_cache = Some(ChartSeriesCache {
-                        key: cache_key,
-                        all_bars: Arc::new(all_bars_vec),
-                        bars_f64,
-                        indicators: indicators_opt,
-                        intraday_vwap: Arc::new(vwap_vec),
-                    });
-                }
-                let cached = series_cache.as_ref().expect("series cache populated");
-                let cached_all_bars = Arc::clone(&cached.all_bars);
-                let cached_bars_f64 = Arc::clone(&cached.bars_f64);
-                let cached_indicators = cached.indicators.clone();
-                let cached_vwap = Arc::clone(&cached.intraday_vwap);
-                let is_zooming =
-                    last_zoom_at.is_some_and(|t| t.elapsed() < Duration::from_millis(140));
+                let sym = symbol.clone();
+                let region = ws.market_region_for(&sym);
+                let cur_sym = ws.currency_symbol_for(&sym);
+                let stock_state = ws.symbol_state(&sym);
+                let active_sub = *active_sub_tab;
+                let company_hint = localized_display_name(&sym)
+                    .map(str::to_string)
+                    .or_else(|| ws.profile_for(&sym).map(|p| p.company_name.clone()))
+                    .unwrap_or_else(|| region.label_zh().to_string());
 
-                let ws_period = ws_entity.downgrade();
-                let ws_sma5 = ws_entity.downgrade();
-                let ws_sma20 = ws_entity.downgrade();
-                let ws_sma50 = ws_entity.downgrade();
-                let ws_retry = ws_entity.downgrade();
-                let ws_agent = ws_entity.downgrade();
-                let self_period = self_entity.downgrade();
-                let self_style = self_entity.downgrade();
-                let self_scale = self_entity.downgrade();
-                let self_preset = self_entity.downgrade();
-                let self_sub = self_entity.downgrade();
-                let self_sma10 = self_entity.downgrade();
-                let self_boll = self_entity.downgrade();
-                let self_ext = self_entity.downgrade();
-                let self_rail = self_entity.downgrade();
-                let self_rail_tab = self_entity.downgrade();
-                let self_hover = self_entity.downgrade();
-                let self_leave = self_entity.downgrade();
-                let self_zoom = self_entity.downgrade();
-                let self_step_zoom = self_entity.downgrade();
-                let self_pan_start = self_entity.downgrade();
-                let self_pan_move = self_entity.downgrade();
-                let self_pan_end = self_entity.downgrade();
-                let self_reset_vp = self_entity.downgrade();
+                let mut sub_tab_bar = div()
+                    .h(px(34.0))
+                    .w_full()
+                    .flex_shrink_0()
+                    .px_3()
+                    .bg(theme::bg_root())
+                    .border_b_1()
+                    .border_color(theme::border_subtle())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2();
 
-                render_chart_view(
-                    ChartViewProps {
-                        symbol: &ws.active_symbol,
-                        market_region: region,
-                        currency_symbol: ws.active_currency_symbol(),
-                        is_mock_mode: ws.services.finance.is_mock_mode(),
-                        last_realtime_sync_at: ws.last_realtime_sync_at.as_deref(),
-                        quote: ws.quotes.get(&ws.active_symbol),
-                        profile: ws.current_profile(),
-                        statements: ws.statements.as_ref(),
-                        candles: &ws.candles,
-                        all_bars: cached_all_bars,
-                        bars_f64: cached_bars_f64,
-                        indicators: cached_indicators,
-                        intraday_vwap: cached_vwap,
-                        is_loading_market: ws.is_loading_market,
-                        is_loading_intraday: ws.is_loading_intraday,
-                        market_error: ws.market_error.as_deref(),
-                        intraday_notice: ws.intraday_notice.as_deref(),
-                        chart_period: ws.chart_period,
-                        candle_style: *candle_style,
-                        price_scale_mode: *price_scale_mode,
-                        sub_indicator: *sub_indicator,
-                        show_sma5: ws.show_sma5,
-                        show_sma10: *show_sma10,
-                        show_sma20: ws.show_sma20,
-                        show_sma50: ws.show_sma50,
-                        show_boll: *show_boll,
-                        show_extended_hours: *show_extended_hours,
-                        show_side_rail: show_side_rail.unwrap_or(center_w >= 820.0),
-                        side_rail_tab: *side_rail_tab,
-                        visible_bars: *visible_bars,
-                        pan_offset: *pan_offset,
-                        is_panning: pan_drag.is_some(),
-                        is_zooming,
-                        hover_pos: *hover_pos,
-                        hovered_idx: *hovered_idx,
-                        plot_bounds: Arc::clone(plot_bounds),
-                    },
-                    ChartViewActions {
-                        on_select_period: Rc::new(move |period, cx| {
-                            let _ = self_period.update(cx, |panel, cx| {
-                                if let TabPanelLocalState::Chart {
-                                    last_period,
-                                    pan_offset,
-                                    pan_drag,
-                                    hover_pos,
-                                    hovered_idx,
-                                    zoom_scroll_accum,
-                                    last_zoom_at,
-                                    ..
-                                } = &mut panel.local
-                                {
-                                    *last_period = period;
-                                    *pan_offset = 0;
-                                    *pan_drag = None;
-                                    *hover_pos = None;
-                                    *hovered_idx = None;
-                                    *zoom_scroll_accum = 0.0;
-                                    *last_zoom_at = None;
-                                }
-                                cx.notify();
-                            });
-                            let _ = ws_period.update(cx, |ws, cx| {
-                                ws.set_chart_period(period, cx);
-                            });
-                        }),
-                        on_select_candle_style: Rc::new(move |style, cx| {
-                            let _ = self_style.update(cx, |panel, cx| {
-                                if let TabPanelLocalState::Chart { candle_style, .. } =
-                                    &mut panel.local
-                                {
-                                    *candle_style = style;
-                                    cx.notify();
-                                }
-                            });
-                        }),
-                        on_select_price_scale_mode: Rc::new(move |mode, cx| {
-                            let _ = self_scale.update(cx, |panel, cx| {
-                                if let TabPanelLocalState::Chart {
-                                    price_scale_mode, ..
-                                } = &mut panel.local
-                                {
-                                    *price_scale_mode = mode;
-                                    cx.notify();
-                                }
-                            });
-                        }),
-                        on_apply_range_preset: Rc::new(move |preset, cx| {
-                            let _ = self_preset.update(cx, |panel, cx| {
-                                if let TabPanelLocalState::Chart {
-                                    visible_bars,
-                                    pan_offset,
-                                    pan_drag,
-                                    hovered_idx,
-                                    hover_pos,
-                                    series_cache,
-                                    ..
-                                } = &mut panel.local
-                                {
-                                    let total_bars = series_cache
-                                        .as_ref()
-                                        .map(|c| c.all_bars.len())
-                                        .unwrap_or(0);
-                                    let target = preset
-                                        .bars()
-                                        .min(total_bars.max(MIN_VISIBLE_BARS))
-                                        .clamp(MIN_VISIBLE_BARS, MAX_VISIBLE_BARS);
-                                    *visible_bars = target;
-                                    *pan_offset = 0;
-                                    *pan_drag = None;
-                                    *hovered_idx = None;
-                                    *hover_pos = None;
-                                    cx.notify();
-                                }
-                            });
-                        }),
-                        on_select_sub_indicator: Rc::new(move |ind, cx| {
-                            let _ = self_sub.update(cx, |panel, cx| {
-                                if let TabPanelLocalState::Chart { sub_indicator, .. } =
-                                    &mut panel.local
-                                {
-                                    *sub_indicator = ind;
-                                    cx.notify();
-                                }
-                            });
-                        }),
-                        on_toggle_sma5: Box::new(move |cx| {
-                            let _ = ws_sma5.update(cx, |ws, cx| {
-                                ws.show_sma5 = !ws.show_sma5;
-                                ws.mark_market_dirty();
-                                cx.notify();
-                            });
-                        }),
-                        on_toggle_sma10: Box::new(move |cx| {
-                            let _ = self_sma10.update(cx, |panel, cx| {
-                                if let TabPanelLocalState::Chart { show_sma10, .. } =
-                                    &mut panel.local
-                                {
-                                    *show_sma10 = !*show_sma10;
-                                    cx.notify();
-                                }
-                            });
-                        }),
-                        on_toggle_sma20: Box::new(move |cx| {
-                            let _ = ws_sma20.update(cx, |ws, cx| {
-                                ws.show_sma20 = !ws.show_sma20;
-                                ws.mark_market_dirty();
-                                cx.notify();
-                            });
-                        }),
-                        on_toggle_sma50: Box::new(move |cx| {
-                            let _ = ws_sma50.update(cx, |ws, cx| {
-                                ws.show_sma50 = !ws.show_sma50;
-                                ws.mark_market_dirty();
-                                cx.notify();
-                            });
-                        }),
-                        on_toggle_boll: Box::new(move |cx| {
-                            let _ = self_boll.update(cx, |panel, cx| {
-                                if let TabPanelLocalState::Chart { show_boll, .. } =
-                                    &mut panel.local
-                                {
-                                    *show_boll = !*show_boll;
-                                    cx.notify();
-                                }
-                            });
-                        }),
-                        on_toggle_extended_hours: Box::new(move |cx| {
-                            let _ = self_ext.update(cx, |panel, cx| {
-                                if let TabPanelLocalState::Chart {
-                                    show_extended_hours,
-                                    hover_pos,
-                                    hovered_idx,
-                                    ..
-                                } = &mut panel.local
-                                {
-                                    *show_extended_hours = !*show_extended_hours;
-                                    *hover_pos = None;
-                                    *hovered_idx = None;
-                                    cx.notify();
-                                }
-                            });
-                        }),
-                        on_toggle_side_rail: Box::new(move |cx| {
-                            let _ = self_rail.update(cx, |panel, cx| {
-                                if let TabPanelLocalState::Chart { show_side_rail, .. } =
-                                    &mut panel.local
-                                {
-                                    let current = show_side_rail.unwrap_or(center_w >= 820.0);
-                                    *show_side_rail = Some(!current);
-                                    cx.notify();
-                                }
-                            });
-                        }),
-                        on_select_side_rail_tab: Rc::new(move |tab, cx| {
-                            let _ = self_rail_tab.update(cx, |panel, cx| {
-                                if let TabPanelLocalState::Chart { side_rail_tab, .. } =
-                                    &mut panel.local
-                                {
-                                    *side_rail_tab = tab;
-                                    cx.notify();
-                                }
-                            });
-                        }),
-                        on_retry: Rc::new(move |is_intraday, cx| {
-                            let _ = ws_retry.update(cx, |ws, cx| {
-                                let sym = ws.active_symbol.clone();
-                                if is_intraday {
-                                    ws.load_intraday_data(sym, true, cx);
+                let mut left_tabs = div().h_full().flex_shrink_0().flex().items_stretch().gap_1();
+                for sub in StockSubTab::ALL {
+                    let is_active = sub == active_sub;
+                    let self_sub = self_entity.downgrade();
+                    left_tabs = left_tabs.child(
+                        div()
+                            .id((
+                                SharedString::from(format!("stock-subtab-{sym}")),
+                                sub as usize,
+                            ))
+                            .h_full()
+                            .px_2p5()
+                            .whitespace_nowrap()
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_xs()
+                            .font_weight(if is_active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if is_active {
+                                theme::text_primary()
+                            } else {
+                                theme::text_secondary()
+                            })
+                            .border_b_2()
+                            .border_color(if is_active {
+                                theme::accent_primary()
+                            } else {
+                                gpui_kit::transparent_black()
+                            })
+                            .hover(|s| s.text_color(theme::text_primary()).bg(theme::bg_hover()))
+                            .active(|s| s.bg(theme::bg_active_tab()))
+                            .on_click(move |_, _, cx| {
+                                let _ = self_sub.update(cx, |panel, cx| {
+                                    panel.set_stock_sub_tab(sub, cx);
+                                });
+                            })
+                            .child(theme::icon_xs(
+                                sub.icon(),
+                                if is_active {
+                                    theme::accent_text()
                                 } else {
-                                    ws.load_symbol_data(sym, cx);
-                                }
-                            });
-                        }),
-                        on_ask_agent: Box::new(move |prompt, cx| {
-                            let _ = ws_agent.update(cx, |ws, cx| {
-                                ws.trigger_agent_prompt(
-                                    prompt,
-                                    Some("technical-analysis".to_string()),
-                                    cx,
-                                );
-                            });
-                        }),
-                        on_hover_change: Rc::new(move |idx, pos, cx| {
-                            let _ = self_hover.update(cx, |panel, cx| {
-                                if let TabPanelLocalState::Chart {
-                                    hover_pos,
-                                    hovered_idx,
-                                    ..
-                                } = &mut panel.local
-                                {
-                                    let idx_changed = *hovered_idx != Some(idx);
-                                    let y_moved = hover_pos
-                                        .map(|prev| (prev.y - pos.y).abs() >= px(2.0))
-                                        .unwrap_or(true);
-                                    if idx_changed || y_moved {
-                                        *hovered_idx = Some(idx);
-                                        *hover_pos = Some(pos);
-                                        cx.notify();
-                                    }
-                                }
-                            });
-                        }),
-                        on_hover_leave: Rc::new(move |cx| {
-                            let _ = self_leave.update(cx, |panel, cx| {
-                                if let TabPanelLocalState::Chart {
-                                    hover_pos,
-                                    hovered_idx,
-                                    pan_drag,
-                                    ..
-                                } = &mut panel.local
-                                {
-                                    let changed = hover_pos.take().is_some()
-                                        || hovered_idx.take().is_some()
-                                        || pan_drag.take().is_some();
-                                    if changed {
-                                        cx.notify();
-                                    }
-                                }
-                            });
-                        }),
-                        on_zoom: Rc::new(move |delta_y, cursor_frac_x, cx| {
-                            let _ = self_zoom.update(cx, |panel, cx| {
-                                if let TabPanelLocalState::Chart {
-                                    visible_bars,
-                                    pan_offset,
-                                    series_cache,
-                                    zoom_scroll_accum,
-                                    last_zoom_at,
-                                    ..
-                                } = &mut panel.local
-                                {
-                                    let Some(step_delta) =
-                                        accumulate_zoom_step(zoom_scroll_accum, delta_y)
-                                    else {
-                                        return;
-                                    };
-                                    let total_bars = series_cache
-                                        .as_ref()
-                                        .map(|c| c.all_bars.len())
-                                        .unwrap_or(0);
-                                    let (next_vis, next_pan) = zoom_viewport_around_cursor(
-                                        *visible_bars,
-                                        *pan_offset,
-                                        total_bars,
-                                        step_delta,
-                                        cursor_frac_x,
-                                    );
-                                    if next_vis != *visible_bars || next_pan != *pan_offset {
-                                        *visible_bars = next_vis;
-                                        *pan_offset = next_pan;
-                                        *last_zoom_at = Some(Instant::now());
-                                        cx.notify();
-                                    }
-                                }
-                            });
-                        }),
-                        on_step_zoom: Rc::new(move |zoom_in, cx| {
-                            let _ = self_step_zoom.update(cx, |panel, cx| {
-                                if let TabPanelLocalState::Chart {
-                                    visible_bars,
-                                    pan_offset,
-                                    series_cache,
-                                    last_zoom_at,
-                                    ..
-                                } = &mut panel.local
-                                {
-                                    let total_bars = series_cache
-                                        .as_ref()
-                                        .map(|c| c.all_bars.len())
-                                        .unwrap_or(0);
-                                    let delta = if zoom_in { 10.0 } else { -10.0 };
-                                    let (next_vis, next_pan) = zoom_viewport_around_cursor(
-                                        *visible_bars,
-                                        *pan_offset,
-                                        total_bars,
-                                        delta,
-                                        0.85,
-                                    );
-                                    if next_vis != *visible_bars || next_pan != *pan_offset {
-                                        *visible_bars = next_vis;
-                                        *pan_offset = next_pan;
-                                        *last_zoom_at = Some(Instant::now());
-                                        cx.notify();
-                                    }
-                                }
-                            });
-                        }),
-                        on_pan_start: Rc::new(move |mouse_x, cx| {
-                            let _ = self_pan_start.update(cx, |panel, cx| {
-                                if let TabPanelLocalState::Chart {
-                                    pan_offset,
-                                    pan_drag,
-                                    ..
-                                } = &mut panel.local
-                                {
-                                    *pan_drag = Some((mouse_x, *pan_offset));
-                                    cx.notify();
-                                }
-                            });
-                        }),
-                        on_pan_move: Rc::new(move |mouse_x, plot_w, cx| {
-                            let _ = self_pan_move.update(cx, |panel, cx| {
-                                if let TabPanelLocalState::Chart {
-                                    visible_bars,
-                                    pan_offset,
-                                    pan_drag: Some((start_x, start_pan)),
-                                    hovered_idx,
-                                    series_cache,
-                                    ..
-                                } = &mut panel.local
-                                {
-                                    let total_bars = series_cache
-                                        .as_ref()
-                                        .map(|c| c.all_bars.len())
-                                        .unwrap_or(0);
-                                    let take_n = (*visible_bars)
-                                        .clamp(MIN_VISIBLE_BARS, MAX_VISIBLE_BARS)
-                                        .min(total_bars.max(1));
-                                    let max_pan = total_bars.saturating_sub(take_n) as isize;
-                                    let dx = mouse_x - *start_x;
-                                    let delta_bars =
-                                        (dx / plot_w.max(120.0) * (take_n as f32)).round() as isize;
-                                    let next = ((*start_pan as isize) + delta_bars)
-                                        .clamp(0, max_pan)
-                                        as usize;
-                                    if next != *pan_offset {
-                                        *pan_offset = next;
-                                        *hovered_idx = None;
-                                        cx.notify();
-                                    }
-                                }
-                            });
-                        }),
-                        on_pan_end: Rc::new(move |cx| {
-                            let _ = self_pan_end.update(cx, |panel, cx| {
-                                if let TabPanelLocalState::Chart { pan_drag, .. } = &mut panel.local
-                                    && pan_drag.take().is_some()
-                                {
-                                    cx.notify();
-                                }
-                            });
-                        }),
-                        on_reset_viewport: Rc::new(move |cx| {
-                            let _ = self_reset_vp.update(cx, |panel, cx| {
-                                if let TabPanelLocalState::Chart {
-                                    visible_bars,
-                                    pan_offset,
-                                    pan_drag,
-                                    hovered_idx,
-                                    hover_pos,
-                                    ..
-                                } = &mut panel.local
-                                {
-                                    *visible_bars = 90;
-                                    *pan_offset = 0;
-                                    *pan_drag = None;
-                                    *hovered_idx = None;
-                                    *hover_pos = None;
-                                    cx.notify();
-                                }
-                            });
-                        }),
-                    },
-                )
-                .into_any_element()
-            }
-            TabPanelLocalState::Financials {
-                sub_tab,
-                inspected_cell,
-                quick_explain_loading,
-                quick_explain_result,
-                ..
-            } => {
-                let s_tab = self_entity.downgrade();
-                let s_inspect = self_entity.downgrade();
-                let s_clear = self_entity.downgrade();
-                let s_quick = self_entity.downgrade();
-                let ws_retry = ws_entity.downgrade();
-                let ws_agent = ws_entity.downgrade();
+                                    theme::text_muted()
+                                },
+                            ))
+                            .child(sub.label()),
+                    );
+                }
 
-                render_financials_view(
-                    &ws.active_symbol,
-                    ws.statements.as_ref(),
-                    ws.is_loading_fundamentals,
-                    ws.fundamentals_error.as_deref(),
-                    *sub_tab,
-                    inspected_cell.as_ref(),
-                    FinancialsQuickExplainProps {
-                        loading: *quick_explain_loading,
-                        result: quick_explain_result.as_ref(),
-                        on_quick_explain: Box::new(move |cell, cx| {
-                            let _ = s_quick.update(cx, |panel, cx| {
-                                panel.quick_explain_financial_cell(cell, cx);
-                            });
-                        }),
-                    },
-                    move |tab, cx| {
-                        let _ = s_tab.update(cx, |panel, cx| {
-                            if let TabPanelLocalState::Financials { sub_tab, .. } = &mut panel.local
-                            {
-                                *sub_tab = tab;
-                                cx.notify();
-                            }
-                        });
-                    },
-                    move |cell, cx| {
-                        let _ = s_inspect.update(cx, |panel, cx| {
-                            if let TabPanelLocalState::Financials {
-                                inspected_cell,
-                                quick_explain_loading,
-                                quick_explain_result,
-                                ..
-                            } = &mut panel.local
-                            {
-                                *inspected_cell = Some(cell);
-                                *quick_explain_loading = false;
-                                *quick_explain_result = None;
-                                cx.notify();
-                            }
-                        });
-                    },
-                    move |cx| {
-                        let _ = s_clear.update(cx, |panel, cx| {
-                            panel.clear_inspected_cell(cx);
-                        });
-                    },
-                    move |cx| {
-                        let _ = ws_retry.update(cx, |ws, cx| {
-                            let sym = ws.active_symbol.clone();
-                            ws.load_symbol_data(sym, cx);
-                        });
-                    },
-                    move |prompt, cx| {
-                        let _ = ws_agent.update(cx, |ws, cx| {
-                            ws.trigger_agent_prompt(
-                                prompt,
-                                Some("fundamental-analysis".to_string()),
-                                cx,
-                            );
-                        });
-                    },
-                )
-                .into_any_element()
-            }
-            TabPanelLocalState::Valuation => {
-                let ws_wacc = ws_entity.downgrade();
-                let ws_growth = ws_entity.downgrade();
-                let ws_peers = ws_entity.downgrade();
-                let ws_retry = ws_entity.downgrade();
-                let ws_agent = ws_entity.downgrade();
+                sub_tab_bar = sub_tab_bar.child(left_tabs).child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(theme::mono_font())
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text_secondary())
+                                .child(sym.clone()),
+                        )
+                        .child(div().truncate().child(company_hint)),
+                );
 
-                render_valuation_view(
-                    &ws.active_symbol,
-                    ws.active_currency_symbol(),
-                    ws.wacc_pct,
-                    ws.growth_pct,
-                    ws.terminal_pct,
-                    ws.dcf_result.as_ref(),
-                    ws.is_loading_fundamentals,
-                    ws.is_loading_peers,
-                    ws.fundamentals_error.as_deref(),
-                    &ws.peers,
-                    move |delta, cx| {
-                        let _ = ws_wacc.update(cx, |ws, cx| {
-                            ws.wacc_pct = (ws.wacc_pct + delta).clamp(4.0, 20.0);
-                            ws.recalculate_dcf(cx);
-                        });
-                    },
-                    move |delta, cx| {
-                        let _ = ws_growth.update(cx, |ws, cx| {
-                            ws.growth_pct = (ws.growth_pct + delta).clamp(-10.0, 45.0);
-                            ws.recalculate_dcf(cx);
-                        });
-                    },
-                    move |cx| {
-                        let _ = ws_peers.update(cx, |ws, cx| {
-                            ws.compare_active_peers(cx);
-                        });
-                    },
-                    move |cx| {
-                        let _ = ws_retry.update(cx, |ws, cx| {
-                            let sym = ws.active_symbol.clone();
-                            ws.load_symbol_data(sym, cx);
-                        });
-                    },
-                    move |prompt, cx| {
-                        let _ = ws_agent.update(cx, |ws, cx| {
-                            ws.trigger_agent_prompt(prompt, Some("dcf-valuation".to_string()), cx);
-                        });
-                    },
-                )
-                .into_any_element()
+                let body_el = match active_sub {
+                    StockSubTab::Chart => {
+                        let chart_period = stock_state
+                            .map(|s| s.chart_period)
+                            .unwrap_or(ChartPeriod::Daily);
+                        let empty_candles: &[Candle] = &[];
+                        let candles = stock_state
+                            .map(|s| s.candles.as_slice())
+                            .unwrap_or(empty_candles);
+                        let intraday_candles = stock_state
+                            .map(|s| s.intraday_candles.as_slice())
+                            .unwrap_or(empty_candles);
+                        let indicators = stock_state.and_then(|s| s.indicators.as_ref());
+                        let is_loading_market =
+                            stock_state.is_none_or(|s| s.is_loading_market);
+                        let is_loading_intraday =
+                            stock_state.is_some_and(|s| s.is_loading_intraday);
+                        let market_error = stock_state.and_then(|s| s.market_error.as_deref());
+                        let intraday_notice =
+                            stock_state.and_then(|s| s.intraday_notice.as_deref());
+                        let last_realtime_sync_at =
+                            stock_state.and_then(|s| s.last_realtime_sync_at.as_deref());
+                        let statements = stock_state.and_then(|s| s.statements.as_ref());
+                        let show_sma5 = stock_state.is_none_or(|s| s.show_sma5);
+                        let show_sma20 = stock_state.is_none_or(|s| s.show_sma20);
+                        let show_sma50 = stock_state.is_none_or(|s| s.show_sma50);
+
+                        let need_intraday_ind = chart_period.is_intraday()
+                            && chart.sub_indicator != SubChartIndicator::Volume;
+                        let cache_key = ChartSeriesCacheKey {
+                            market_rev: ws.view_sync_rev(&self.key),
+                            symbol: sym.clone(),
+                            period: chart_period,
+                            region,
+                            show_extended_hours: chart.show_extended_hours,
+                            need_intraday_indicators: need_intraday_ind,
+                        };
+                        if chart.series_cache.as_ref().is_none_or(|c| c.key != cache_key) {
+                            let (all_bars_vec, indicators_opt, vwap_vec) = match chart_period {
+                                ChartPeriod::Intraday => {
+                                    let mut pts = slice_latest_trading_days(intraday_candles, 1);
+                                    if !chart.show_extended_hours {
+                                        let reg: Vec<Candle> = pts
+                                            .iter()
+                                            .filter(|c| {
+                                                !classify_point_session(&c.date, region)
+                                                    .is_extended()
+                                            })
+                                            .cloned()
+                                            .collect();
+                                        if !reg.is_empty() {
+                                            pts = reg;
+                                        }
+                                    }
+                                    let vw = compute_intraday_vwap(&pts);
+                                    let ind = (need_intraday_ind && !pts.is_empty()).then(|| {
+                                        Arc::new(calculate_technical_indicators("INTRADAY", &pts))
+                                    });
+                                    (pts, ind, vw)
+                                }
+                                ChartPeriod::FiveDay => {
+                                    let mut pts = slice_latest_trading_days(intraday_candles, 5);
+                                    if !chart.show_extended_hours {
+                                        let reg: Vec<Candle> = pts
+                                            .iter()
+                                            .filter(|c| {
+                                                !classify_point_session(&c.date, region)
+                                                    .is_extended()
+                                            })
+                                            .cloned()
+                                            .collect();
+                                        if !reg.is_empty() {
+                                            pts = reg;
+                                        }
+                                    }
+                                    let vw = compute_intraday_vwap(&pts);
+                                    let ind = (need_intraday_ind && !pts.is_empty()).then(|| {
+                                        Arc::new(calculate_technical_indicators("INTRADAY", &pts))
+                                    });
+                                    (pts, ind, vw)
+                                }
+                                ChartPeriod::Daily => (
+                                    candles.to_vec(),
+                                    indicators.cloned().map(Arc::new),
+                                    Vec::new(),
+                                ),
+                                ChartPeriod::Weekly => {
+                                    let weekly_all = aggregate_candles_weekly(candles);
+                                    let ind = (!weekly_all.is_empty()).then(|| {
+                                        Arc::new(calculate_technical_indicators(&sym, &weekly_all))
+                                    });
+                                    (weekly_all, ind, Vec::new())
+                                }
+                                ChartPeriod::Monthly => {
+                                    let monthly_all = aggregate_candles_monthly(candles);
+                                    let ind = (!monthly_all.is_empty()).then(|| {
+                                        Arc::new(calculate_technical_indicators(&sym, &monthly_all))
+                                    });
+                                    (monthly_all, ind, Vec::new())
+                                }
+                            };
+                            let bars_f64 = Arc::new(extract_candles_f64(&all_bars_vec));
+                            chart.series_cache = Some(ChartSeriesCache {
+                                key: cache_key,
+                                all_bars: Arc::new(all_bars_vec),
+                                bars_f64,
+                                indicators: indicators_opt,
+                                intraday_vwap: Arc::new(vwap_vec),
+                            });
+                        }
+                        let cached = chart.series_cache.as_ref().expect("series cache populated");
+                        let cached_all_bars = Arc::clone(&cached.all_bars);
+                        let cached_bars_f64 = Arc::clone(&cached.bars_f64);
+                        let cached_indicators = cached.indicators.clone();
+                        let cached_vwap = Arc::clone(&cached.intraday_vwap);
+                        let is_zooming = chart
+                            .last_zoom_at
+                            .is_some_and(|t| t.elapsed() < Duration::from_millis(140));
+
+                        let ws_period = ws_entity.downgrade();
+                        let ws_sma5 = ws_entity.downgrade();
+                        let ws_sma20 = ws_entity.downgrade();
+                        let ws_sma50 = ws_entity.downgrade();
+                        let ws_retry = ws_entity.downgrade();
+                        let ws_agent = ws_entity.downgrade();
+                        let sym_period = sym.clone();
+                        let sym_sma5 = sym.clone();
+                        let sym_sma20 = sym.clone();
+                        let sym_sma50 = sym.clone();
+                        let sym_retry = sym.clone();
+                        let self_period = self_entity.downgrade();
+                        let self_style = self_entity.downgrade();
+                        let self_scale = self_entity.downgrade();
+                        let self_preset = self_entity.downgrade();
+                        let self_sub = self_entity.downgrade();
+                        let self_sma10 = self_entity.downgrade();
+                        let self_boll = self_entity.downgrade();
+                        let self_ext = self_entity.downgrade();
+                        let self_rail = self_entity.downgrade();
+                        let self_rail_tab = self_entity.downgrade();
+                        let self_hover = self_entity.downgrade();
+                        let self_leave = self_entity.downgrade();
+                        let self_zoom = self_entity.downgrade();
+                        let self_step_zoom = self_entity.downgrade();
+                        let self_pan_start = self_entity.downgrade();
+                        let self_pan_move = self_entity.downgrade();
+                        let self_pan_end = self_entity.downgrade();
+                        let self_reset_vp = self_entity.downgrade();
+
+                        render_chart_view(
+                            ChartViewProps {
+                                symbol: &sym,
+                                market_region: region,
+                                currency_symbol: cur_sym,
+                                is_mock_mode: ws.services.finance.is_mock_mode(),
+                                last_realtime_sync_at,
+                                quote: ws.quotes.get(&sym),
+                                profile: ws.profile_for(&sym),
+                                statements,
+                                candles,
+                                all_bars: cached_all_bars,
+                                bars_f64: cached_bars_f64,
+                                indicators: cached_indicators,
+                                intraday_vwap: cached_vwap,
+                                is_loading_market,
+                                is_loading_intraday,
+                                market_error,
+                                intraday_notice,
+                                chart_period,
+                                candle_style: chart.candle_style,
+                                price_scale_mode: chart.price_scale_mode,
+                                sub_indicator: chart.sub_indicator,
+                                show_sma5,
+                                show_sma10: chart.show_sma10,
+                                show_sma20,
+                                show_sma50,
+                                show_boll: chart.show_boll,
+                                show_extended_hours: chart.show_extended_hours,
+                                show_side_rail: chart.show_side_rail.unwrap_or(center_w >= 820.0),
+                                side_rail_tab: chart.side_rail_tab,
+                                visible_bars: chart.visible_bars,
+                                pan_offset: chart.pan_offset,
+                                is_panning: chart.pan_drag.is_some(),
+                                is_zooming,
+                                hover_pos: chart.hover_pos,
+                                hovered_idx: chart.hovered_idx,
+                                plot_bounds: Arc::clone(&chart.plot_bounds),
+                            },
+                            ChartViewActions {
+                                on_select_period: Rc::new(move |period, cx| {
+                                    let _ = self_period.update(cx, |panel, cx| {
+                                        if let TabPanelLocalState::Stock { chart, .. } =
+                                            &mut panel.local
+                                        {
+                                            chart.last_period = period;
+                                            chart.pan_offset = 0;
+                                            chart.pan_drag = None;
+                                            chart.hover_pos = None;
+                                            chart.hovered_idx = None;
+                                            chart.zoom_scroll_accum = 0.0;
+                                            chart.last_zoom_at = None;
+                                        }
+                                        cx.notify();
+                                    });
+                                    let s = sym_period.clone();
+                                    let _ = ws_period.update(cx, |ws, cx| {
+                                        ws.set_chart_period_for(&s, period, cx);
+                                    });
+                                }),
+                                on_select_candle_style: Rc::new(move |style, cx| {
+                                    let _ = self_style.update(cx, |panel, cx| {
+                                        if let TabPanelLocalState::Stock { chart, .. } =
+                                            &mut panel.local
+                                        {
+                                            chart.candle_style = style;
+                                            cx.notify();
+                                        }
+                                    });
+                                }),
+                                on_select_price_scale_mode: Rc::new(move |mode, cx| {
+                                    let _ = self_scale.update(cx, |panel, cx| {
+                                        if let TabPanelLocalState::Stock { chart, .. } =
+                                            &mut panel.local
+                                        {
+                                            chart.price_scale_mode = mode;
+                                            cx.notify();
+                                        }
+                                    });
+                                }),
+                                on_apply_range_preset: Rc::new(move |preset, cx| {
+                                    let _ = self_preset.update(cx, |panel, cx| {
+                                        if let TabPanelLocalState::Stock { chart, .. } =
+                                            &mut panel.local
+                                        {
+                                            let total_bars = chart
+                                                .series_cache
+                                                .as_ref()
+                                                .map(|c| c.all_bars.len())
+                                                .unwrap_or(0);
+                                            let target = preset
+                                                .bars()
+                                                .min(total_bars.max(MIN_VISIBLE_BARS))
+                                                .clamp(MIN_VISIBLE_BARS, MAX_VISIBLE_BARS);
+                                            chart.visible_bars = target;
+                                            chart.pan_offset = 0;
+                                            chart.pan_drag = None;
+                                            chart.hovered_idx = None;
+                                            chart.hover_pos = None;
+                                            cx.notify();
+                                        }
+                                    });
+                                }),
+                                on_select_sub_indicator: Rc::new(move |ind, cx| {
+                                    let _ = self_sub.update(cx, |panel, cx| {
+                                        if let TabPanelLocalState::Stock { chart, .. } =
+                                            &mut panel.local
+                                        {
+                                            chart.sub_indicator = ind;
+                                            cx.notify();
+                                        }
+                                    });
+                                }),
+                                on_toggle_sma5: Box::new(move |cx| {
+                                    let s = sym_sma5.clone();
+                                    let _ = ws_sma5.update(cx, |ws, cx| {
+                                        ws.toggle_sma_for(&s, 5, cx);
+                                    });
+                                }),
+                                on_toggle_sma10: Box::new(move |cx| {
+                                    let _ = self_sma10.update(cx, |panel, cx| {
+                                        if let TabPanelLocalState::Stock { chart, .. } =
+                                            &mut panel.local
+                                        {
+                                            chart.show_sma10 = !chart.show_sma10;
+                                            cx.notify();
+                                        }
+                                    });
+                                }),
+                                on_toggle_sma20: Box::new(move |cx| {
+                                    let s = sym_sma20.clone();
+                                    let _ = ws_sma20.update(cx, |ws, cx| {
+                                        ws.toggle_sma_for(&s, 20, cx);
+                                    });
+                                }),
+                                on_toggle_sma50: Box::new(move |cx| {
+                                    let s = sym_sma50.clone();
+                                    let _ = ws_sma50.update(cx, |ws, cx| {
+                                        ws.toggle_sma_for(&s, 50, cx);
+                                    });
+                                }),
+                                on_toggle_boll: Box::new(move |cx| {
+                                    let _ = self_boll.update(cx, |panel, cx| {
+                                        if let TabPanelLocalState::Stock { chart, .. } =
+                                            &mut panel.local
+                                        {
+                                            chart.show_boll = !chart.show_boll;
+                                            cx.notify();
+                                        }
+                                    });
+                                }),
+                                on_toggle_extended_hours: Box::new(move |cx| {
+                                    let _ = self_ext.update(cx, |panel, cx| {
+                                        if let TabPanelLocalState::Stock { chart, .. } =
+                                            &mut panel.local
+                                        {
+                                            chart.show_extended_hours = !chart.show_extended_hours;
+                                            chart.hover_pos = None;
+                                            chart.hovered_idx = None;
+                                            cx.notify();
+                                        }
+                                    });
+                                }),
+                                on_toggle_side_rail: Box::new(move |cx| {
+                                    let _ = self_rail.update(cx, |panel, cx| {
+                                        if let TabPanelLocalState::Stock { chart, .. } =
+                                            &mut panel.local
+                                        {
+                                            let current =
+                                                chart.show_side_rail.unwrap_or(center_w >= 820.0);
+                                            chart.show_side_rail = Some(!current);
+                                            cx.notify();
+                                        }
+                                    });
+                                }),
+                                on_select_side_rail_tab: Rc::new(move |tab, cx| {
+                                    let _ = self_rail_tab.update(cx, |panel, cx| {
+                                        if let TabPanelLocalState::Stock { chart, .. } =
+                                            &mut panel.local
+                                        {
+                                            chart.side_rail_tab = tab;
+                                            cx.notify();
+                                        }
+                                    });
+                                }),
+                                on_retry: Rc::new(move |is_intraday, cx| {
+                                    let s = sym_retry.clone();
+                                    let _ = ws_retry.update(cx, |ws, cx| {
+                                        if is_intraday {
+                                            ws.load_intraday_data(s, true, cx);
+                                        } else {
+                                            ws.load_symbol_data(s, cx);
+                                        }
+                                    });
+                                }),
+                                on_ask_agent: Box::new(move |prompt, cx| {
+                                    let _ = ws_agent.update(cx, |ws, cx| {
+                                        ws.trigger_agent_prompt(
+                                            prompt,
+                                            Some("technical-analysis".to_string()),
+                                            cx,
+                                        );
+                                    });
+                                }),
+                                on_hover_change: Rc::new(move |idx, pos, cx| {
+                                    let _ = self_hover.update(cx, |panel, cx| {
+                                        if let TabPanelLocalState::Stock { chart, .. } =
+                                            &mut panel.local
+                                        {
+                                            let idx_changed = chart.hovered_idx != Some(idx);
+                                            let y_moved = chart
+                                                .hover_pos
+                                                .map(|prev| (prev.y - pos.y).abs() >= px(2.0))
+                                                .unwrap_or(true);
+                                            if idx_changed || y_moved {
+                                                chart.hovered_idx = Some(idx);
+                                                chart.hover_pos = Some(pos);
+                                                cx.notify();
+                                            }
+                                        }
+                                    });
+                                }),
+                                on_hover_leave: Rc::new(move |cx| {
+                                    let _ = self_leave.update(cx, |panel, cx| {
+                                        if let TabPanelLocalState::Stock { chart, .. } =
+                                            &mut panel.local
+                                        {
+                                            let changed = chart.hover_pos.take().is_some()
+                                                || chart.hovered_idx.take().is_some()
+                                                || chart.pan_drag.take().is_some();
+                                            if changed {
+                                                cx.notify();
+                                            }
+                                        }
+                                    });
+                                }),
+                                on_zoom: Rc::new(move |delta_y, cursor_frac_x, cx| {
+                                    let _ = self_zoom.update(cx, |panel, cx| {
+                                        if let TabPanelLocalState::Stock { chart, .. } =
+                                            &mut panel.local
+                                        {
+                                            let Some(step_delta) = accumulate_zoom_step(
+                                                &mut chart.zoom_scroll_accum,
+                                                delta_y,
+                                            ) else {
+                                                return;
+                                            };
+                                            let total_bars = chart
+                                                .series_cache
+                                                .as_ref()
+                                                .map(|c| c.all_bars.len())
+                                                .unwrap_or(0);
+                                            let (next_vis, next_pan) = zoom_viewport_around_cursor(
+                                                chart.visible_bars,
+                                                chart.pan_offset,
+                                                total_bars,
+                                                step_delta,
+                                                cursor_frac_x,
+                                            );
+                                            if next_vis != chart.visible_bars
+                                                || next_pan != chart.pan_offset
+                                            {
+                                                chart.visible_bars = next_vis;
+                                                chart.pan_offset = next_pan;
+                                                chart.last_zoom_at = Some(Instant::now());
+                                                cx.notify();
+                                            }
+                                        }
+                                    });
+                                }),
+                                on_step_zoom: Rc::new(move |zoom_in, cx| {
+                                    let _ = self_step_zoom.update(cx, |panel, cx| {
+                                        if let TabPanelLocalState::Stock { chart, .. } =
+                                            &mut panel.local
+                                        {
+                                            let total_bars = chart
+                                                .series_cache
+                                                .as_ref()
+                                                .map(|c| c.all_bars.len())
+                                                .unwrap_or(0);
+                                            let delta = if zoom_in { 10.0 } else { -10.0 };
+                                            let (next_vis, next_pan) = zoom_viewport_around_cursor(
+                                                chart.visible_bars,
+                                                chart.pan_offset,
+                                                total_bars,
+                                                delta,
+                                                0.85,
+                                            );
+                                            if next_vis != chart.visible_bars
+                                                || next_pan != chart.pan_offset
+                                            {
+                                                chart.visible_bars = next_vis;
+                                                chart.pan_offset = next_pan;
+                                                chart.last_zoom_at = Some(Instant::now());
+                                                cx.notify();
+                                            }
+                                        }
+                                    });
+                                }),
+                                on_pan_start: Rc::new(move |mouse_x, cx| {
+                                    let _ = self_pan_start.update(cx, |panel, cx| {
+                                        if let TabPanelLocalState::Stock { chart, .. } =
+                                            &mut panel.local
+                                        {
+                                            chart.pan_drag = Some((mouse_x, chart.pan_offset));
+                                            cx.notify();
+                                        }
+                                    });
+                                }),
+                                on_pan_move: Rc::new(move |mouse_x, plot_w, cx| {
+                                    let _ = self_pan_move.update(cx, |panel, cx| {
+                                        if let TabPanelLocalState::Stock { chart, .. } =
+                                            &mut panel.local
+                                            && let Some((start_x, start_pan)) = chart.pan_drag
+                                        {
+                                            let total_bars = chart
+                                                .series_cache
+                                                .as_ref()
+                                                .map(|c| c.all_bars.len())
+                                                .unwrap_or(0);
+                                            let take_n = chart
+                                                .visible_bars
+                                                .clamp(MIN_VISIBLE_BARS, MAX_VISIBLE_BARS)
+                                                .min(total_bars.max(1));
+                                            let max_pan =
+                                                total_bars.saturating_sub(take_n) as isize;
+                                            let dx = mouse_x - start_x;
+                                            let delta_bars =
+                                                (dx / plot_w.max(120.0) * (take_n as f32)).round()
+                                                    as isize;
+                                            let next = ((start_pan as isize) + delta_bars)
+                                                .clamp(0, max_pan)
+                                                as usize;
+                                            if next != chart.pan_offset {
+                                                chart.pan_offset = next;
+                                                chart.hovered_idx = None;
+                                                cx.notify();
+                                            }
+                                        }
+                                    });
+                                }),
+                                on_pan_end: Rc::new(move |cx| {
+                                    let _ = self_pan_end.update(cx, |panel, cx| {
+                                        if let TabPanelLocalState::Stock { chart, .. } =
+                                            &mut panel.local
+                                            && chart.pan_drag.take().is_some()
+                                        {
+                                            cx.notify();
+                                        }
+                                    });
+                                }),
+                                on_reset_viewport: Rc::new(move |cx| {
+                                    let _ = self_reset_vp.update(cx, |panel, cx| {
+                                        if let TabPanelLocalState::Stock { chart, .. } =
+                                            &mut panel.local
+                                        {
+                                            chart.visible_bars = 90;
+                                            chart.pan_offset = 0;
+                                            chart.pan_drag = None;
+                                            chart.hovered_idx = None;
+                                            chart.hover_pos = None;
+                                            cx.notify();
+                                        }
+                                    });
+                                }),
+                            },
+                        )
+                        .into_any_element()
+                    }
+                    StockSubTab::Financials => {
+                        let s_tab = self_entity.downgrade();
+                        let s_inspect = self_entity.downgrade();
+                        let s_clear = self_entity.downgrade();
+                        let s_quick = self_entity.downgrade();
+                        let ws_retry = ws_entity.downgrade();
+                        let ws_agent = ws_entity.downgrade();
+                        let sym_retry = sym.clone();
+                        let statements = stock_state.and_then(|s| s.statements.as_ref());
+                        let is_loading_fundamentals =
+                            stock_state.is_none_or(|s| s.is_loading_fundamentals);
+                        let fundamentals_error =
+                            stock_state.and_then(|s| s.fundamentals_error.as_deref());
+
+                        render_financials_view(
+                            &sym,
+                            statements,
+                            is_loading_fundamentals,
+                            fundamentals_error,
+                            financials.sub_tab,
+                            financials.inspected_cell.as_ref(),
+                            FinancialsQuickExplainProps {
+                                loading: financials.quick_explain_loading,
+                                result: financials.quick_explain_result.as_ref(),
+                                on_quick_explain: Box::new(move |cell, cx| {
+                                    let _ = s_quick.update(cx, |panel, cx| {
+                                        panel.quick_explain_financial_cell(cell, cx);
+                                    });
+                                }),
+                            },
+                            move |tab, cx| {
+                                let _ = s_tab.update(cx, |panel, cx| {
+                                    if let TabPanelLocalState::Stock { financials, .. } =
+                                        &mut panel.local
+                                    {
+                                        financials.sub_tab = tab;
+                                        cx.notify();
+                                    }
+                                });
+                            },
+                            move |cell, cx| {
+                                let _ = s_inspect.update(cx, |panel, cx| {
+                                    if let TabPanelLocalState::Stock { financials, .. } =
+                                        &mut panel.local
+                                    {
+                                        financials.inspected_cell = Some(cell);
+                                        financials.quick_explain_loading = false;
+                                        financials.quick_explain_result = None;
+                                        cx.notify();
+                                    }
+                                });
+                            },
+                            move |cx| {
+                                let _ = s_clear.update(cx, |panel, cx| {
+                                    panel.clear_inspected_cell(cx);
+                                });
+                            },
+                            move |cx| {
+                                let s = sym_retry.clone();
+                                let _ = ws_retry.update(cx, |ws, cx| {
+                                    ws.load_symbol_data(s, cx);
+                                });
+                            },
+                            move |prompt, cx| {
+                                let _ = ws_agent.update(cx, |ws, cx| {
+                                    ws.trigger_agent_prompt(
+                                        prompt,
+                                        Some("fundamental-analysis".to_string()),
+                                        cx,
+                                    );
+                                });
+                            },
+                        )
+                        .into_any_element()
+                    }
+                    StockSubTab::Valuation => {
+                        let ws_wacc = ws_entity.downgrade();
+                        let ws_growth = ws_entity.downgrade();
+                        let ws_peers = ws_entity.downgrade();
+                        let ws_retry = ws_entity.downgrade();
+                        let ws_agent = ws_entity.downgrade();
+                        let sym_wacc = sym.clone();
+                        let sym_growth = sym.clone();
+                        let sym_peers = sym.clone();
+                        let sym_retry = sym.clone();
+                        let wacc_pct = stock_state.map(|s| s.wacc_pct).unwrap_or(9.5);
+                        let growth_pct = stock_state.map(|s| s.growth_pct).unwrap_or(14.0);
+                        let terminal_pct = stock_state.map(|s| s.terminal_pct).unwrap_or(3.0);
+                        let dcf_result = stock_state.and_then(|s| s.dcf_result.as_ref());
+                        let is_loading_fundamentals =
+                            stock_state.is_none_or(|s| s.is_loading_fundamentals);
+                        let fundamentals_error =
+                            stock_state.and_then(|s| s.fundamentals_error.as_deref());
+
+                        render_valuation_view(
+                            &sym,
+                            cur_sym,
+                            wacc_pct,
+                            growth_pct,
+                            terminal_pct,
+                            dcf_result,
+                            is_loading_fundamentals,
+                            ws.is_loading_peers,
+                            fundamentals_error,
+                            &ws.peers,
+                            move |delta, cx| {
+                                let s = sym_wacc.clone();
+                                let _ = ws_wacc.update(cx, |ws, cx| {
+                                    let st = ws.symbol_state_mut(&s);
+                                    st.wacc_pct = (st.wacc_pct + delta).clamp(4.0, 20.0);
+                                    ws.recalculate_dcf_for(&s, cx);
+                                });
+                            },
+                            move |delta, cx| {
+                                let s = sym_growth.clone();
+                                let _ = ws_growth.update(cx, |ws, cx| {
+                                    let st = ws.symbol_state_mut(&s);
+                                    st.growth_pct = (st.growth_pct + delta).clamp(-10.0, 45.0);
+                                    ws.recalculate_dcf_for(&s, cx);
+                                });
+                            },
+                            move |cx| {
+                                let s = sym_peers.clone();
+                                let _ = ws_peers.update(cx, |ws, cx| {
+                                    ws.compare_active_peers_for(&s, cx);
+                                });
+                            },
+                            move |cx| {
+                                let s = sym_retry.clone();
+                                let _ = ws_retry.update(cx, |ws, cx| {
+                                    ws.load_symbol_data(s, cx);
+                                });
+                            },
+                            move |prompt, cx| {
+                                let _ = ws_agent.update(cx, |ws, cx| {
+                                    ws.trigger_agent_prompt(
+                                        prompt,
+                                        Some("dcf-valuation".to_string()),
+                                        cx,
+                                    );
+                                });
+                            },
+                        )
+                        .into_any_element()
+                    }
+                };
+
+                let body_el = theme::tab_switch_transition(
+                    SharedString::from(format!("stock-subtab-body-{sym}-{active_sub:?}")),
+                    body_el,
+                );
+
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .bg(theme::bg_root())
+                    .child(sub_tab_bar)
+                    .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(body_el))
+                    .into_any_element()
             }
             TabPanelLocalState::Artifact {
                 data,
+                supporting_artifacts,
+                active_supporting_id,
+                active_sub_tab,
                 is_loading,
                 selected_evidence_id,
                 explanations,
                 explaining_evidence_id,
                 batch_explaining,
                 action_notice,
+                json_view,
+                series_hover,
                 ..
             } => {
                 if *is_loading && data.is_none() {
@@ -1440,12 +1753,21 @@ impl Render for WorkspaceTabPanel {
                 let s_exp = self_entity.downgrade();
                 let s_batch = self_entity.downgrade();
                 let s_export = self_entity.downgrade();
+                let s_json = self_entity.downgrade();
+                let s_series = self_entity.downgrade();
+                let s_sup = self_entity.downgrade();
+                let s_sub_tab = self_entity.downgrade();
                 let ws_jump = ws_entity.downgrade();
                 let ws_agent = ws_entity.downgrade();
 
                 render_artifact_view(
                     ArtifactViewProps {
                         artifact: art_ref,
+                        supporting_artifacts,
+                        active_supporting_id: active_supporting_id.as_deref(),
+                        active_sub_tab: *active_sub_tab,
+                        json_view,
+                        series_hover,
                         evidences: evs_slice,
                         selected_evidence_id: selected_evidence_id.as_deref(),
                         explanations,
@@ -1490,6 +1812,45 @@ impl Render for WorkspaceTabPanel {
                         on_ask_agent: Rc::new(Box::new(move |prompt, cx| {
                             let _ = ws_agent.update(cx, |ws, cx| {
                                 ws.trigger_agent_prompt(prompt, None, cx);
+                            });
+                        })),
+                        on_json_action: Rc::new(Box::new(move |action: JsonViewAction, cx| {
+                            let _ = s_json.update(cx, |panel, cx| {
+                                if let TabPanelLocalState::Artifact { json_view, .. } =
+                                    &mut panel.local
+                                {
+                                    json_view.apply(action);
+                                    cx.notify();
+                                }
+                            });
+                        })),
+                        on_series_hover: Rc::new(Box::new(move |ev, cx| {
+                            let _ = s_series.update(cx, |panel, cx| {
+                                if let TabPanelLocalState::Artifact { series_hover, .. } =
+                                    &mut panel.local
+                                    && series_hover.apply(ev)
+                                {
+                                    cx.notify();
+                                }
+                            });
+                        })),
+                        on_select_supporting: Rc::new(Box::new(move |sup_id, cx| {
+                            let _ = s_sup.update(cx, |panel, cx| {
+                                panel.select_supporting_artifact(sup_id, cx);
+                            });
+                        })),
+                        on_select_sub_tab: Rc::new(Box::new(move |tab, cx| {
+                            let _ = s_sub_tab.update(cx, |panel, cx| {
+                                if let TabPanelLocalState::Artifact {
+                                    active_sub_tab,
+                                    series_hover,
+                                    ..
+                                } = &mut panel.local
+                                {
+                                    *active_sub_tab = tab;
+                                    series_hover.clear();
+                                    cx.notify();
+                                }
                             });
                         })),
                     },
@@ -1739,23 +2100,21 @@ mod tests {
 
     #[test]
     fn tab_key_symbol_binding_and_title_formatting() {
-        assert!(TabKey::Chart.is_symbol_bound());
-        assert!(TabKey::Financials.is_symbol_bound());
-        assert!(TabKey::Valuation.is_symbol_bound());
+        let nvda = TabKey::Stock("NVDA".to_string());
+        assert!(nvda.is_symbol_bound());
+        assert_eq!(nvda.symbol(), Some("NVDA"));
         assert!(!TabKey::Artifact("a1".to_string()).is_symbol_bound());
         assert!(!TabKey::Settings.is_symbol_bound());
 
-        assert_eq!(TabKey::Chart.format_title("NVDA", None), "行情图表");
-        assert_eq!(TabKey::Financials.format_title("0700.HK", None), "财务报表");
-        assert_eq!(
-            TabKey::Valuation.format_title("600519.SS", None),
-            "DCF 与估值"
-        );
-        assert_eq!(TabKey::Settings.format_title("NVDA", None), "工作区设置");
+        assert_eq!(nvda.format_title(None), "NVDA");
+        assert_eq!(TabKey::Settings.format_title(None), "工作区设置");
+        assert_eq!(StockSubTab::Chart.label(), "行情图表");
+        assert_eq!(StockSubTab::Financials.label(), "财务报表");
+        assert_eq!(StockSubTab::Valuation.label(), "DCF 与估值");
 
         let long_title = "英伟达 2026 财年第四季度业绩拆解与竞争壁垒备忘录";
-        let formatted = TabKey::Artifact("a1".to_string()).format_title("NVDA", Some(long_title));
+        let formatted = TabKey::Artifact("a1".to_string()).format_title(Some(long_title));
         assert!(formatted.ends_with("..."));
-        assert_eq!(formatted.chars().count(), 19);
+        assert_eq!(formatted.chars().count(), 21);
     }
 }

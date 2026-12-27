@@ -1,7 +1,9 @@
 mod agent_panel;
+mod agent_view;
 mod charts;
 mod market_cache;
 mod math_render;
+mod report_table;
 mod services;
 mod settings;
 mod theme;
@@ -425,7 +427,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::AllAssets)
+        .with_assets(theme::FolioAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             theme::apply_folio_theme(ThemeMode::Dark, cx);

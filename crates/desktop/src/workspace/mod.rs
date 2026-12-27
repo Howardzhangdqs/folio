@@ -2,6 +2,8 @@ pub mod artifact_view;
 pub mod chart_view;
 pub mod dock_renderer;
 pub mod financials_view;
+pub mod json_table;
+pub mod json_view;
 pub mod panels;
 pub mod valuation_view;
 
@@ -21,8 +23,9 @@ use gpui_kit::{
     component::input::{InputEvent, InputState},
     component::scroll::ScrollableElement,
     component::spinner::Spinner,
+    component::switch::Switch,
     component::tooltip::Tooltip,
-    component::{Sizable as _, Size, TitleBar},
+    component::{Side, Sizable as _, Size, TitleBar},
     div,
     prelude::FluentBuilder as _,
     px,
@@ -35,11 +38,16 @@ const RIGHT_SIDEBAR_DEFAULT_W: f32 = 460.0;
 const RIGHT_SIDEBAR_MIN_W: f32 = 300.0;
 const RIGHT_SIDEBAR_MAX_W: f32 = 760.0;
 const CENTER_PANE_MIN_W: f32 = 360.0;
+const AGENT_VIEW_CHAT_DEFAULT_W: f32 = 560.0;
+const AGENT_VIEW_CHAT_MIN_W: f32 = 360.0;
+const AGENT_VIEW_CHAT_MAX_W: f32 = 820.0;
+const AGENT_STAGE_MIN_W: f32 = 420.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveResizeSide {
     Left,
     Right,
+    AgentViewSplit,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -72,16 +80,77 @@ use folio_storage::{
 };
 
 use crate::agent_panel::{
-    AgentPanelActions, AgentPanelViewProps, AssistantTurnState, ChatAutoScroll, ChatEntry,
-    TimelineSegment, ToolCardItem, format_compact_bytes, render_agent_panel,
-    replay_session_events_to_entries,
+    AgentPanelActions, AgentPanelLayoutMode, AgentPanelViewProps, AssistantTurnState,
+    ChatAutoScroll, ChatEntry, TimelineSegment, ToolCardItem, format_compact_bytes,
+    render_agent_panel, replay_session_events_to_entries,
+};
+use crate::agent_view::{
+    AgentStageActions, AgentStageKind, AgentStageState, AgentStageViewProps, StageChartSnapshot,
+    render_agent_stage,
 };
 use crate::charts::candlestick::ChartPeriod;
-use crate::services::{AppServices, UpsertLlmProfileInput, WatchlistFastNote};
+use crate::services::{
+    AppServices, ReportBundleSummary, UpsertLlmProfileInput, WatchlistFastNote,
+};
 use crate::settings::SettingsCategory;
 use crate::theme;
 use dock_renderer::FolioDockRenderer;
-use panels::{TabKey, WorkspaceTabPanel};
+use panels::{StockSubTab, TabKey, WorkspaceTabPanel};
+
+type PanelEntry = (TabKey, Entity<WorkspaceTabPanel>);
+type OpenPanelsPartition = (Vec<PanelEntry>, Vec<PanelEntry>, Option<PanelEntry>);
+
+pub(crate) struct SymbolWorkspaceState {
+    pub(crate) candles: Vec<Candle>,
+    pub(crate) intraday_candles: Vec<Candle>,
+    pub(crate) indicators: Option<TechnicalIndicatorsSnapshot>,
+    pub(crate) is_loading_market: bool,
+    pub(crate) is_loading_intraday: bool,
+    pub(crate) is_loading_fundamentals: bool,
+    pub(crate) market_error: Option<String>,
+    pub(crate) intraday_notice: Option<String>,
+    pub(crate) fundamentals_error: Option<String>,
+    pub(crate) last_realtime_sync_at: Option<String>,
+    pub(crate) chart_period: ChartPeriod,
+    pub(crate) show_sma5: bool,
+    pub(crate) show_sma20: bool,
+    pub(crate) show_sma50: bool,
+    pub(crate) statements: Option<FinancialStatements>,
+    pub(crate) wacc_pct: f64,
+    pub(crate) growth_pct: f64,
+    pub(crate) terminal_pct: f64,
+    pub(crate) dcf_result: Option<DcfResult>,
+    pub(crate) market_rev: u64,
+    pub(crate) fundamentals_rev: u64,
+}
+
+impl Default for SymbolWorkspaceState {
+    fn default() -> Self {
+        Self {
+            candles: Vec::new(),
+            intraday_candles: Vec::new(),
+            indicators: None,
+            is_loading_market: false,
+            is_loading_intraday: false,
+            is_loading_fundamentals: false,
+            market_error: None,
+            intraday_notice: None,
+            fundamentals_error: None,
+            last_realtime_sync_at: None,
+            chart_period: ChartPeriod::Daily,
+            show_sma5: true,
+            show_sma20: true,
+            show_sma50: true,
+            statements: None,
+            wacc_pct: 9.5,
+            growth_pct: 14.0,
+            terminal_pct: 3.0,
+            dcf_result: None,
+            market_rev: 1,
+            fundamentals_rev: 1,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SidebarSection {
@@ -124,8 +193,7 @@ pub struct FolioWorkspace {
     open_panels: HashMap<TabKey, Entity<WorkspaceTabPanel>>,
     visible_panel_keys: HashMap<TabKey, PanelId>,
     show_layout_popover: bool,
-    market_rev: u64,
-    fundamentals_rev: u64,
+    peers_rev: u64,
     settings_rev: u64,
     sidebar_section: SidebarSection,
     market_filter: MarketFilter,
@@ -137,38 +205,28 @@ pub struct FolioWorkspace {
     right_sidebar_width: f32,
     sidebar_resize_drag: Option<SidebarResizeDrag>,
 
+    // Agent View (full-width dual-pane Agent workbench)
+    agent_view_mode: bool,
+    agent_view_anim_seq: usize,
+    agent_view_include_stock_context: bool,
+    agent_stage: AgentStageState,
+    agent_view_chat_width: f32,
+    agent_stepper_scroll_handle: ScrollHandle,
+
     // Market & Fundamental data
     watchlist: Vec<WatchlistItemRecord>,
     pub(crate) quotes: HashMap<String, Quote>,
     profiles: HashMap<String, CompanyProfile>,
-    active_profile: Option<CompanyProfile>,
-    pub(crate) candles: Vec<Candle>,
-    pub(crate) intraday_candles: Vec<Candle>,
-    pub(crate) indicators: Option<TechnicalIndicatorsSnapshot>,
-    pub(crate) is_loading_market: bool,
-    pub(crate) is_loading_intraday: bool,
-    pub(crate) is_loading_fundamentals: bool,
+    pub(crate) symbol_states: HashMap<String, SymbolWorkspaceState>,
     pub(crate) is_loading_peers: bool,
-    pub(crate) market_error: Option<String>,
-    pub(crate) intraday_notice: Option<String>,
-    pub(crate) fundamentals_error: Option<String>,
-    pub(crate) last_realtime_sync_at: Option<String>,
     pub(crate) market_cache_stats: MarketCacheStats,
-    pub(crate) chart_period: ChartPeriod,
-    pub(crate) show_sma5: bool,
-    pub(crate) show_sma20: bool,
-    pub(crate) show_sma50: bool,
-    pub(crate) statements: Option<FinancialStatements>,
-
-    // Valuation & Peers
-    pub(crate) wacc_pct: f64,
-    pub(crate) growth_pct: f64,
-    pub(crate) terminal_pct: f64,
-    pub(crate) dcf_result: Option<DcfResult>,
     pub(crate) peers: Vec<PeerComparisonRow>,
 
     // Artifacts & Watchlist fast insights
     recent_artifacts: Vec<ArtifactRecord>,
+    report_bundles: Vec<ReportBundleSummary>,
+    ungrouped_artifacts: Vec<ArtifactRecord>,
+    show_ungrouped_artifacts: bool,
     workspace_files: Vec<WorkspaceFileRecord>,
     watchlist_notes: HashMap<String, WatchlistFastNote>,
     watchlist_scanning: bool,
@@ -182,6 +240,7 @@ pub struct FolioWorkspace {
     recent_sessions: Vec<SessionRecord>,
     show_model_picker: bool,
     show_history_drawer: bool,
+    show_usage_popover: bool,
     pub(crate) skills: Vec<ResearchSkill>,
     selected_skill: Option<String>,
     include_active_context: bool,
@@ -201,6 +260,7 @@ pub struct FolioWorkspace {
     agent_prompt_input: Entity<InputState>,
     agent_scroll_handle: ScrollHandle,
     agent_auto_scroll: ChatAutoScroll,
+    thinking_scroll_handles: HashMap<(usize, usize), ScrollHandle>,
     pending_approvals: Vec<ApprovalRequest>,
 
     // Settings
@@ -308,22 +368,10 @@ impl FolioWorkspace {
 
         let active_symbol = "NVDA".to_string();
         let ws_entity = cx.entity().clone();
-        let chart_panel = cx.new(|cx| {
-            WorkspaceTabPanel::new(TabKey::Chart, &active_symbol, None, &ws_entity, None, cx)
-        });
-        let financials_panel = cx.new(|cx| {
+        let stock_key = TabKey::Stock(active_symbol.clone());
+        let stock_panel = cx.new(|cx| {
             WorkspaceTabPanel::new(
-                TabKey::Financials,
-                &active_symbol,
-                None,
-                &ws_entity,
-                None,
-                cx,
-            )
-        });
-        let valuation_panel = cx.new(|cx| {
-            WorkspaceTabPanel::new(
-                TabKey::Valuation,
+                stock_key.clone(),
                 &active_symbol,
                 None,
                 &ws_entity,
@@ -333,22 +381,26 @@ impl FolioWorkspace {
         });
 
         let mut open_panels = HashMap::new();
-        open_panels.insert(TabKey::Chart, chart_panel.clone());
-        open_panels.insert(TabKey::Financials, financials_panel.clone());
-        open_panels.insert(TabKey::Valuation, valuation_panel.clone());
+        open_panels.insert(stock_key.clone(), stock_panel.clone());
 
         let mut visible_panel_keys = HashMap::new();
-        visible_panel_keys.insert(TabKey::Chart, PanelId::from(chart_panel.entity_id()));
+        visible_panel_keys.insert(stock_key, PanelId::from(stock_panel.entity_id()));
+
+        let mut symbol_states = HashMap::new();
+        symbol_states.insert(
+            active_symbol.clone(),
+            SymbolWorkspaceState {
+                is_loading_market: true,
+                is_loading_fundamentals: true,
+                ..SymbolWorkspaceState::default()
+            },
+        );
 
         let center_dock = cx.new(|dock_cx| {
             let dock_weak = dock_cx.weak_entity();
             let mut area = DockArea::new("folio-center-dock", Some(1), window, dock_cx)
                 .with_renderer(Rc::new(FolioDockRenderer::new(dock_weak)));
-            let layout = DockLayout::tabs()
-                .panel(chart_panel)
-                .panel(financials_panel)
-                .panel(valuation_panel)
-                .active_index(0);
+            let layout = DockLayout::tabs().panel(stock_panel).active_index(0);
             area.set_center(layout, window, dock_cx);
             area
         });
@@ -361,8 +413,7 @@ impl FolioWorkspace {
             open_panels,
             visible_panel_keys,
             show_layout_popover: false,
-            market_rev: 1,
-            fundamentals_rev: 1,
+            peers_rev: 1,
             settings_rev: 1,
             sidebar_section: SidebarSection::Watchlist,
             market_filter: MarketFilter::All,
@@ -373,33 +424,23 @@ impl FolioWorkspace {
             right_sidebar_anim_seq: 0,
             right_sidebar_width: RIGHT_SIDEBAR_DEFAULT_W,
             sidebar_resize_drag: None,
+            agent_view_mode: false,
+            agent_view_anim_seq: 0,
+            agent_view_include_stock_context: false,
+            agent_stage: AgentStageState::new(),
+            agent_view_chat_width: AGENT_VIEW_CHAT_DEFAULT_W,
+            agent_stepper_scroll_handle: ScrollHandle::new(),
             watchlist: Vec::new(),
             quotes: HashMap::new(),
             profiles: HashMap::new(),
-            active_profile: None,
-            candles: Vec::new(),
-            intraday_candles: Vec::new(),
-            indicators: None,
-            is_loading_market: true,
-            is_loading_intraday: false,
-            is_loading_fundamentals: true,
+            symbol_states,
             is_loading_peers: false,
-            market_error: None,
-            intraday_notice: None,
-            fundamentals_error: None,
-            last_realtime_sync_at: None,
             market_cache_stats: MarketCacheStats::default(),
-            chart_period: ChartPeriod::Daily,
-            show_sma5: true,
-            show_sma20: true,
-            show_sma50: true,
-            statements: None,
-            wacc_pct: 9.5,
-            growth_pct: 14.0,
-            terminal_pct: 3.0,
-            dcf_result: None,
             peers: Vec::new(),
             recent_artifacts: Vec::new(),
+            report_bundles: Vec::new(),
+            ungrouped_artifacts: Vec::new(),
+            show_ungrouped_artifacts: false,
             watchlist_notes: HashMap::new(),
             watchlist_scanning: false,
             watchlist_add_input,
@@ -408,6 +449,7 @@ impl FolioWorkspace {
             recent_sessions: Vec::new(),
             show_model_picker: false,
             show_history_drawer: false,
+            show_usage_popover: false,
             skills,
             selected_skill: None,
             include_active_context: true,
@@ -427,6 +469,7 @@ impl FolioWorkspace {
             agent_prompt_input,
             agent_scroll_handle: ScrollHandle::new(),
             agent_auto_scroll: ChatAutoScroll::new(),
+            thinking_scroll_handles: HashMap::new(),
             pending_approvals: Vec::new(),
             workspace_files: Vec::new(),
             settings_category: SettingsCategory::General,
@@ -514,32 +557,47 @@ impl FolioWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.agent_stage.apply_workspace_command(&cmd);
         match cmd {
             WorkspaceCommand::OpenChart { symbol, indicators } => {
-                if self.follow_agent_trace {
-                    self.show_sma5 = indicators.iter().any(|i| i.eq_ignore_ascii_case("SMA5"));
-                    self.show_sma20 = indicators.iter().any(|i| i.eq_ignore_ascii_case("SMA20"));
-                    self.show_sma50 = indicators.iter().any(|i| i.eq_ignore_ascii_case("SMA50"));
-                    self.mark_market_dirty();
-                    self.switch_active_symbol(symbol, cx);
-                    self.open_or_focus_tab(TabKey::Chart, window, cx);
+                let norm = Self::normalize_symbol(&symbol);
+                if !norm.is_empty() {
+                    if self.agent_view_mode {
+                        self.ensure_symbol_loaded(&norm, cx);
+                    } else if self.follow_agent_trace {
+                        let st = self.symbol_state_mut(&norm);
+                        st.show_sma5 = indicators.iter().any(|i| i.eq_ignore_ascii_case("SMA5"));
+                        st.show_sma20 = indicators.iter().any(|i| i.eq_ignore_ascii_case("SMA20"));
+                        st.show_sma50 = indicators.iter().any(|i| i.eq_ignore_ascii_case("SMA50"));
+                        self.mark_symbol_market_dirty(&norm);
+                        self.open_stock_tab(norm, Some(StockSubTab::Chart), window, cx);
+                    }
                 }
             }
             WorkspaceCommand::OpenArtifact { artifact_id, .. } => {
                 self.load_recent_artifacts(cx);
-                if self.follow_agent_trace {
+                if self.agent_stage.needs_artifact_load(&artifact_id) {
+                    let hint = self.lookup_artifact_title_hint(&artifact_id);
+                    self.load_stage_artifact(artifact_id.clone(), hint, false, cx);
+                }
+                if !self.agent_view_mode && self.follow_agent_trace {
                     self.open_artifact(artifact_id, window, cx);
                 }
             }
             WorkspaceCommand::OpenFinancials { symbol } => {
-                if self.follow_agent_trace {
-                    self.switch_active_symbol(symbol, cx);
-                    self.open_or_focus_tab(TabKey::Financials, window, cx);
+                if !self.agent_view_mode && self.follow_agent_trace {
+                    let norm = Self::normalize_symbol(&symbol);
+                    if !norm.is_empty() {
+                        self.open_stock_tab(norm, Some(StockSubTab::Financials), window, cx);
+                    }
                 }
             }
             WorkspaceCommand::RefreshWatchlist => {
                 self.load_watchlist_and_quotes(cx);
             }
+        }
+        if self.agent_stage.is_follow_live() {
+            self.scroll_stepper_to_active();
         }
     }
 
@@ -649,11 +707,14 @@ impl FolioWorkspace {
                         cx.notify();
                     }
                     WatchlistMsg::Quote(sym, q) => {
-                        let is_active = sym.eq_ignore_ascii_case(&ws.active_symbol);
-                        ws.quotes.insert(sym, *q);
+                        let norm = Self::normalize_symbol(&sym);
+                        let is_active = norm == ws.active_symbol;
+                        ws.quotes.insert(norm.clone(), *q);
+                        if ws.symbol_states.contains_key(&norm) {
+                            ws.mark_symbol_market_dirty(&norm);
+                        }
                         if is_active {
                             ws.sync_theme_for_active_symbol(cx);
-                            ws.mark_market_dirty();
                         }
                         cx.notify();
                     }
@@ -664,6 +725,20 @@ impl FolioWorkspace {
             }
         })
         .detach();
+    }
+
+    pub(crate) fn normalize_symbol(raw: &str) -> String {
+        raw.trim().to_uppercase()
+    }
+
+    pub(crate) fn symbol_state(&self, sym: &str) -> Option<&SymbolWorkspaceState> {
+        let norm = Self::normalize_symbol(sym);
+        self.symbol_states.get(&norm)
+    }
+
+    pub(crate) fn symbol_state_mut(&mut self, sym: &str) -> &mut SymbolWorkspaceState {
+        let norm = Self::normalize_symbol(sym);
+        self.symbol_states.entry(norm).or_default()
     }
 
     pub(crate) fn load_symbol_data(&mut self, symbol: String, cx: &mut Context<Self>) {
@@ -684,21 +759,30 @@ impl FolioWorkspace {
             },
         }
 
-        self.is_loading_market = true;
-        self.is_loading_fundamentals = true;
-        self.market_error = None;
-        self.fundamentals_error = None;
-        self.mark_market_dirty();
-        self.mark_fundamentals_dirty();
+        let norm = Self::normalize_symbol(&symbol);
+        if norm.is_empty() {
+            return;
+        }
+        let (wacc, growth, term) = {
+            let st = self.symbol_state_mut(&norm);
+            st.is_loading_market = true;
+            st.is_loading_fundamentals = true;
+            st.market_error = None;
+            st.fundamentals_error = None;
+            (
+                st.wacc_pct / 100.0,
+                st.growth_pct / 100.0,
+                st.terminal_pct / 100.0,
+            )
+        };
+        self.mark_symbol_market_dirty(&norm);
+        self.mark_symbol_fundamentals_dirty(&norm);
 
         let services = Arc::clone(&self.services);
-        let wacc = self.wacc_pct / 100.0;
-        let growth = self.growth_pct / 100.0;
-        let term = self.terminal_pct / 100.0;
         let (tx, mut rx) = mpsc::unbounded_channel::<SymbolLoadMsg>();
 
         self.services.runtime.spawn(async move {
-            let sym = Symbol::new(&symbol);
+            let sym = Symbol::new(&norm);
             let cancel = CancellationToken::new();
 
             // 阶段 1：并发拉取实时报价、公司档案与 K 线行情，立即渲染图表与顶栏
@@ -735,7 +819,7 @@ impl FolioWorkspace {
             };
 
             let _ = tx.send(SymbolLoadMsg::MarketStage {
-                symbol: symbol.clone(),
+                symbol: norm.clone(),
                 quote: Box::new(quote.clone()),
                 profile: Box::new(profile),
                 candles,
@@ -775,7 +859,7 @@ impl FolioWorkspace {
             });
 
             let _ = tx.send(SymbolLoadMsg::FundamentalStage {
-                symbol,
+                symbol: norm,
                 statements: Box::new(statements),
                 dcf: Box::new(dcf),
                 error: fund_err,
@@ -792,28 +876,35 @@ impl FolioWorkspace {
                         candles,
                         indicators,
                         error,
-                    } if ws.active_symbol == symbol => {
+                    } => {
+                        let norm = Self::normalize_symbol(&symbol);
                         if let Some(q) = *quote {
-                            ws.quotes.insert(symbol.clone(), q);
+                            ws.quotes.insert(norm.clone(), q);
                         }
-                        if let Some(p) = profile.as_ref() {
-                            ws.profiles.insert(p.symbol.clone(), p.clone());
+                        if let Some(p) = *profile {
+                            ws.profiles.insert(Self::normalize_symbol(&p.symbol), p);
                         }
-                        ws.active_profile = *profile;
-                        ws.candles = candles;
-                        ws.indicators = *indicators;
-                        ws.is_loading_market = false;
-                        ws.market_error = error;
-                        if !ws.candles.is_empty() && !ws.services.finance.is_mock_mode() {
-                            ws.last_realtime_sync_at =
-                                Some(chrono::Local::now().format("%H:%M:%S").to_string());
+                        let is_mock = ws.services.finance.is_mock_mode();
+                        let need_intraday = {
+                            let st = ws.symbol_state_mut(&norm);
+                            st.candles = candles;
+                            st.indicators = *indicators;
+                            st.is_loading_market = false;
+                            st.market_error = error;
+                            if !st.candles.is_empty() && !is_mock {
+                                st.last_realtime_sync_at =
+                                    Some(chrono::Local::now().format("%H:%M:%S").to_string());
+                            }
+                            st.chart_period.is_intraday() && st.intraday_candles.is_empty()
+                        };
+                        if norm == ws.active_symbol {
+                            ws.sync_theme_for_active_symbol(cx);
                         }
-                        ws.sync_theme_for_active_symbol(cx);
                         ws.refresh_market_cache_stats(cx);
-                        if ws.chart_period.is_intraday() && ws.intraday_candles.is_empty() {
-                            ws.load_intraday_data(symbol, false, cx);
+                        if need_intraday {
+                            ws.load_intraday_data(norm.clone(), false, cx);
                         }
-                        ws.mark_market_dirty();
+                        ws.mark_symbol_market_dirty(&norm);
                         cx.notify();
                     }
                     SymbolLoadMsg::FundamentalStage {
@@ -821,15 +912,16 @@ impl FolioWorkspace {
                         statements,
                         dcf,
                         error,
-                    } if ws.active_symbol == symbol => {
-                        ws.statements = *statements;
-                        ws.dcf_result = *dcf;
-                        ws.is_loading_fundamentals = false;
-                        ws.fundamentals_error = error;
-                        ws.mark_fundamentals_dirty();
+                    } => {
+                        let norm = Self::normalize_symbol(&symbol);
+                        let st = ws.symbol_state_mut(&norm);
+                        st.statements = *statements;
+                        st.dcf_result = *dcf;
+                        st.is_loading_fundamentals = false;
+                        st.fundamentals_error = error;
+                        ws.mark_symbol_fundamentals_dirty(&norm);
                         cx.notify();
                     }
-                    _ => {}
                 });
                 if res.is_err() {
                     break;
@@ -839,38 +931,47 @@ impl FolioWorkspace {
         .detach();
     }
 
-    pub(crate) fn recalculate_dcf(&mut self, cx: &mut Context<Self>) {
-        if let Some(s) = &self.statements {
-            let quote = self.quotes.get(&self.active_symbol);
+    pub(crate) fn recalculate_dcf_for(&mut self, symbol: &str, cx: &mut Context<Self>) {
+        let norm = Self::normalize_symbol(symbol);
+        let quote = self.quotes.get(&norm).cloned();
+        let updated = if let Some(st) = self.symbol_states.get_mut(&norm)
+            && let Some(s) = &st.statements
+        {
             let mut input = default_dcf_input_from_fundamentals(
-                &self.active_symbol,
-                quote,
+                &norm,
+                quote.as_ref(),
                 s.income_statements.first(),
                 s.balance_sheets.first(),
                 s.cash_flows.first(),
             );
-            input.wacc = self.wacc_pct / 100.0;
-            input.growth_rate_yr1_to_5 = self.growth_pct / 100.0;
-            input.terminal_growth_rate = self.terminal_pct / 100.0;
-            self.dcf_result = calculate_dcf(&input).ok();
-            self.mark_fundamentals_dirty();
+            input.wacc = st.wacc_pct / 100.0;
+            input.growth_rate_yr1_to_5 = st.growth_pct / 100.0;
+            input.terminal_growth_rate = st.terminal_pct / 100.0;
+            st.dcf_result = calculate_dcf(&input).ok();
+            true
+        } else {
+            false
+        };
+        if updated {
+            self.mark_symbol_fundamentals_dirty(&norm);
             cx.notify();
         }
     }
 
-    pub(crate) fn compare_active_peers(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn compare_active_peers_for(&mut self, symbol: &str, cx: &mut Context<Self>) {
+        let norm = Self::normalize_symbol(symbol);
         self.is_loading_peers = true;
-        self.mark_fundamentals_dirty();
+        self.mark_peers_dirty();
         cx.notify();
         let services = Arc::clone(&self.services);
         let mut symbols: Vec<String> = self
             .watchlist
             .iter()
-            .map(|w| w.symbol.clone())
+            .map(|w| Self::normalize_symbol(&w.symbol))
             .take(5)
             .collect();
-        if !symbols.contains(&self.active_symbol) {
-            symbols.insert(0, self.active_symbol.clone());
+        if !norm.is_empty() && !symbols.contains(&norm) {
+            symbols.insert(0, norm);
         }
         let (tx, rx) = oneshot::channel();
 
@@ -921,7 +1022,7 @@ impl FolioWorkspace {
                 let _ = this.update(cx, |ws, cx| {
                     ws.peers = rows;
                     ws.is_loading_peers = false;
-                    ws.mark_fundamentals_dirty();
+                    ws.mark_peers_dirty();
                     cx.notify();
                 });
             }
@@ -933,13 +1034,15 @@ impl FolioWorkspace {
         let services = Arc::clone(&self.services);
         let (tx, rx) = oneshot::channel();
         self.services.runtime.spawn(async move {
-            let list = services.load_recent_artifacts().await;
-            let _ = tx.send(list);
+            let result = services.load_report_bundles().await;
+            let _ = tx.send(result);
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(list) = rx.await {
+            if let Ok((bundles, ungrouped, raw)) = rx.await {
                 let _ = this.update(cx, |ws, cx| {
-                    ws.recent_artifacts = list;
+                    ws.report_bundles = bundles;
+                    ws.ungrouped_artifacts = ungrouped;
+                    ws.recent_artifacts = raw;
                     cx.notify();
                 });
             }
@@ -1054,12 +1157,18 @@ impl FolioWorkspace {
         .detach();
     }
 
-    pub(crate) fn mark_market_dirty(&mut self) {
-        self.market_rev = self.market_rev.wrapping_add(1);
+    pub(crate) fn mark_symbol_market_dirty(&mut self, sym: &str) {
+        let st = self.symbol_state_mut(sym);
+        st.market_rev = st.market_rev.wrapping_add(1);
     }
 
-    pub(crate) fn mark_fundamentals_dirty(&mut self) {
-        self.fundamentals_rev = self.fundamentals_rev.wrapping_add(1);
+    pub(crate) fn mark_symbol_fundamentals_dirty(&mut self, sym: &str) {
+        let st = self.symbol_state_mut(sym);
+        st.fundamentals_rev = st.fundamentals_rev.wrapping_add(1);
+    }
+
+    fn mark_peers_dirty(&mut self) {
+        self.peers_rev = self.peers_rev.wrapping_add(1);
     }
 
     pub(crate) fn mark_settings_dirty(&mut self) {
@@ -1068,26 +1177,77 @@ impl FolioWorkspace {
 
     pub(crate) fn view_sync_rev(&self, key: &TabKey) -> u64 {
         match key {
-            TabKey::Chart => self.market_rev.wrapping_add(self.fundamentals_rev),
-            TabKey::Financials | TabKey::Valuation => {
-                self.fundamentals_rev.wrapping_add(self.market_rev)
-            }
+            TabKey::Stock(sym) => self
+                .symbol_state(sym)
+                .map(|st| {
+                    st.market_rev
+                        .wrapping_add(st.fundamentals_rev)
+                        .wrapping_add(self.peers_rev)
+                })
+                .unwrap_or(self.peers_rev),
             TabKey::Settings => self.settings_rev,
             TabKey::Artifact(_) => 0,
         }
     }
 
-    pub(crate) fn set_chart_period(&mut self, period: ChartPeriod, cx: &mut Context<Self>) {
-        self.chart_period = period;
-        if period.is_intraday() && self.intraday_candles.is_empty() {
-            self.load_intraday_data(self.active_symbol.clone(), false, cx);
+    pub(crate) fn set_chart_period_for(
+        &mut self,
+        symbol: &str,
+        period: ChartPeriod,
+        cx: &mut Context<Self>,
+    ) {
+        let norm = Self::normalize_symbol(symbol);
+        let need_intraday = {
+            let st = self.symbol_state_mut(&norm);
+            st.chart_period = period;
+            period.is_intraday() && st.intraday_candles.is_empty()
+        };
+        if need_intraday {
+            self.load_intraday_data(norm.clone(), false, cx);
         }
-        self.mark_market_dirty();
+        self.mark_symbol_market_dirty(&norm);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_sma_for(&mut self, symbol: &str, which: u8, cx: &mut Context<Self>) {
+        let norm = Self::normalize_symbol(symbol);
+        {
+            let st = self.symbol_state_mut(&norm);
+            match which {
+                5 => st.show_sma5 = !st.show_sma5,
+                20 => st.show_sma20 = !st.show_sma20,
+                50 => st.show_sma50 = !st.show_sma50,
+                _ => return,
+            }
+        }
+        self.mark_symbol_market_dirty(&norm);
         cx.notify();
     }
 
     fn is_chart_visible(&self) -> bool {
-        self.visible_panel_keys.contains_key(&TabKey::Chart)
+        self.visible_panel_keys
+            .keys()
+            .any(|k| matches!(k, TabKey::Stock(_)))
+    }
+
+    fn ensure_symbol_loaded(&mut self, sym: &str, cx: &mut Context<Self>) {
+        let norm = Self::normalize_symbol(sym);
+        if norm.is_empty() {
+            return;
+        }
+        let needs_load = match self.symbol_states.get(&norm) {
+            None => true,
+            Some(st) => {
+                !st.is_loading_market
+                    && !st.is_loading_fundamentals
+                    && st.candles.is_empty()
+                    && st.statements.is_none()
+                    && st.market_error.is_none()
+            }
+        };
+        if needs_load {
+            self.load_symbol_data(norm, cx);
+        }
     }
 
     pub(crate) fn on_panel_active_changed(
@@ -1099,6 +1259,17 @@ impl FolioWorkspace {
     ) {
         if active {
             self.visible_panel_keys.insert(key.clone(), panel_id);
+            if let TabKey::Stock(sym) = key {
+                let norm = Self::normalize_symbol(sym);
+                if !norm.is_empty() {
+                    let changed = self.active_symbol != norm;
+                    if changed {
+                        self.active_symbol = norm.clone();
+                        self.sync_theme_for_active_symbol(cx);
+                    }
+                    self.ensure_symbol_loaded(&norm, cx);
+                }
+            }
         } else if self.visible_panel_keys.get(key) == Some(&panel_id) {
             self.visible_panel_keys.remove(key);
         }
@@ -1120,6 +1291,16 @@ impl FolioWorkspace {
         }
         if self.visible_panel_keys.get(key) == Some(&panel_id) {
             self.visible_panel_keys.remove(key);
+        }
+        if let TabKey::Stock(removed_sym) = key
+            && Self::normalize_symbol(removed_sym) == self.active_symbol
+            && let Some(next_sym) = self.visible_panel_keys.keys().find_map(|k| match k {
+                TabKey::Stock(s) => Some(s.clone()),
+                _ => None,
+            })
+        {
+            self.active_symbol = next_sym;
+            self.sync_theme_for_active_symbol(cx);
         }
         cx.notify();
     }
@@ -1145,8 +1326,11 @@ impl FolioWorkspace {
         });
         let services = matches!(key, TabKey::Artifact(_)).then(|| Arc::clone(&self.services));
         let ws_entity = cx.entity().clone();
-        let sym = self.active_symbol.clone();
         let key_clone = key.clone();
+        let sym = key
+            .symbol()
+            .map(str::to_string)
+            .unwrap_or_else(|| self.active_symbol.clone());
         let panel =
             cx.new(|cx| WorkspaceTabPanel::new(key_clone, &sym, hint, &ws_entity, services, cx));
         self.open_panels.insert(key, panel.clone());
@@ -1180,7 +1364,23 @@ impl FolioWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_or_focus_tab(TabKey::Artifact(artifact_id), window, cx);
+        self.open_report_with_supporting(artifact_id, None, window, cx);
+    }
+
+    pub(crate) fn open_report_with_supporting(
+        &mut self,
+        report_id: String,
+        supporting_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = TabKey::Artifact(report_id);
+        self.open_or_focus_tab(key.clone(), window, cx);
+        if let Some(panel) = self.open_panels.get(&key).cloned() {
+            panel.update(cx, |p, cx| {
+                p.select_supporting_artifact(supporting_id, cx);
+            });
+        }
     }
 
     pub(crate) fn open_settings(
@@ -1196,6 +1396,32 @@ impl FolioWorkspace {
         self.open_or_focus_tab(TabKey::Settings, window, cx);
     }
 
+    pub(crate) fn open_stock_tab(
+        &mut self,
+        sym: String,
+        sub_tab: Option<StockSubTab>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let norm = Self::normalize_symbol(&sym);
+        if norm.is_empty() {
+            return;
+        }
+        self.active_symbol = norm.clone();
+        self.sync_theme_for_active_symbol(cx);
+        self.ensure_symbol_loaded(&norm, cx);
+
+        let key = TabKey::Stock(norm);
+        self.open_or_focus_tab(key.clone(), window, cx);
+        if let Some(sub) = sub_tab
+            && let Some(panel) = self.open_panels.get(&key).cloned()
+        {
+            panel.update(cx, |p, cx| {
+                p.set_stock_sub_tab(sub, cx);
+            });
+        }
+    }
+
     pub(crate) fn jump_to_evidence_source(
         &mut self,
         symbol: String,
@@ -1203,10 +1429,14 @@ impl FolioWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let norm = symbol.trim().to_uppercase();
-        if !norm.is_empty() && norm != self.active_symbol {
-            self.switch_active_symbol(norm, cx);
-        }
+        let target_sym = {
+            let norm = Self::normalize_symbol(&symbol);
+            if norm.is_empty() {
+                self.active_symbol.clone()
+            } else {
+                norm
+            }
+        };
 
         let ep = endpoint.to_ascii_lowercase();
         if ep.contains("income")
@@ -1227,78 +1457,132 @@ impl FolioWorkspace {
             } else {
                 financials_view::StatementSubTab::Income
             };
-            self.open_or_focus_tab(TabKey::Financials, window, cx);
-            if let Some(panel) = self.open_panels.get(&TabKey::Financials).cloned() {
+            let key = TabKey::Stock(target_sym.clone());
+            self.open_stock_tab(target_sym, Some(StockSubTab::Financials), window, cx);
+            if let Some(panel) = self.open_panels.get(&key).cloned() {
                 panel.update(cx, |p, cx| {
                     p.set_financials_sub_tab(sub, cx);
                 });
             }
         } else if ep.contains("dcf") || ep.contains("valuation") {
-            self.open_or_focus_tab(TabKey::Valuation, window, cx);
+            self.open_stock_tab(target_sym, Some(StockSubTab::Valuation), window, cx);
         } else {
-            self.open_or_focus_tab(TabKey::Chart, window, cx);
+            self.open_stock_tab(target_sym, Some(StockSubTab::Chart), window, cx);
         }
     }
 
-    fn collect_open_artifacts_sorted(&self) -> Vec<(TabKey, Entity<WorkspaceTabPanel>)> {
-        let mut arts: Vec<(String, TabKey, Entity<WorkspaceTabPanel>)> = self
-            .open_panels
-            .iter()
-            .filter_map(|(k, v)| match k {
-                TabKey::Artifact(id) => Some((id.clone(), k.clone(), v.clone())),
-                _ => None,
-            })
-            .collect();
+    fn collect_open_panels_sorted(&self) -> OpenPanelsPartition {
+        let mut stocks: Vec<(String, TabKey, Entity<WorkspaceTabPanel>)> = Vec::new();
+        let mut arts: Vec<(String, TabKey, Entity<WorkspaceTabPanel>)> = Vec::new();
+        let mut settings: Option<(TabKey, Entity<WorkspaceTabPanel>)> = None;
+        for (k, v) in &self.open_panels {
+            match k {
+                TabKey::Stock(sym) => stocks.push((sym.clone(), k.clone(), v.clone())),
+                TabKey::Artifact(id) => arts.push((id.clone(), k.clone(), v.clone())),
+                TabKey::Settings => settings = Some((k.clone(), v.clone())),
+            }
+        }
+        stocks.sort_by(|a, b| a.0.cmp(&b.0));
         arts.sort_by(|a, b| a.0.cmp(&b.0));
-        arts.into_iter().map(|(_, k, v)| (k, v)).collect()
+        (
+            stocks.into_iter().map(|(_, k, v)| (k, v)).collect(),
+            arts.into_iter().map(|(_, k, v)| (k, v)).collect(),
+            settings,
+        )
     }
 
     fn reset_center_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_layout_popover = false;
-        let chart = self.ensure_panel_entity(TabKey::Chart, None, cx);
-        let fin = self.ensure_panel_entity(TabKey::Financials, None, cx);
-        let val = self.ensure_panel_entity(TabKey::Valuation, None, cx);
-        let arts = self.collect_open_artifacts_sorted();
+        let active_key = TabKey::Stock(self.active_symbol.clone());
+        let active_panel = self.ensure_panel_entity(active_key.clone(), None, cx);
+        let (stocks, arts, settings) = self.collect_open_panels_sorted();
 
-        let chart_id = PanelId::from(chart.entity_id());
-        let mut tabs = DockLayout::tabs()
-            .panel(chart)
-            .panel(fin)
-            .panel(val)
-            .active_index(0);
+        let active_id = PanelId::from(active_panel.entity_id());
+        let mut tabs = DockLayout::tabs().panel(active_panel).active_index(0);
+        for (k, panel) in stocks {
+            if k != active_key {
+                tabs = tabs.panel(panel);
+            }
+        }
         for (_, art_panel) in arts {
             tabs = tabs.panel(art_panel);
+        }
+        if let Some((_, settings_panel)) = settings {
+            tabs = tabs.panel(settings_panel);
         }
         self.center_dock.update(cx, |area, cx| {
             area.set_center(tabs, window, cx);
         });
         self.visible_panel_keys.clear();
-        self.visible_panel_keys.insert(TabKey::Chart, chart_id);
+        self.visible_panel_keys.insert(active_key, active_id);
         cx.notify();
     }
 
     fn apply_split_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_layout_popover = false;
-        let chart = self.ensure_panel_entity(TabKey::Chart, None, cx);
-        let fin = self.ensure_panel_entity(TabKey::Financials, None, cx);
-        let val = self.ensure_panel_entity(TabKey::Valuation, None, cx);
-        let arts = self.collect_open_artifacts_sorted();
+        let active_key = TabKey::Stock(self.active_symbol.clone());
+        let active_panel = self.ensure_panel_entity(active_key.clone(), None, cx);
+        let (stocks, arts, settings) = self.collect_open_panels_sorted();
 
-        let chart_id = PanelId::from(chart.entity_id());
-        let fin_id = PanelId::from(fin.entity_id());
-
-        let left = DockLayout::tabs().panel(chart).active_index(0);
-        let mut right = DockLayout::tabs().panel(fin).panel(val).active_index(0);
-        for (_, art_panel) in arts {
-            right = right.panel(art_panel);
+        let mut right_items: Vec<(TabKey, Entity<WorkspaceTabPanel>)> = Vec::new();
+        for (k, p) in stocks {
+            if k != active_key {
+                right_items.push((k, p));
+            }
         }
+        right_items.extend(arts);
+        if let Some(s) = settings {
+            right_items.push(s);
+        }
+
+        // 若当前仅打开 1 个大 Tab，自动再打开另一只自选股或最新一份报告用于双栏对比
+        if right_items.is_empty() {
+            if let Some(other_sym) = self
+                .watchlist
+                .iter()
+                .map(|w| Self::normalize_symbol(&w.symbol))
+                .find(|s| s != &self.active_symbol)
+            {
+                self.ensure_symbol_loaded(&other_sym, cx);
+                let other_key = TabKey::Stock(other_sym);
+                let other_panel = self.ensure_panel_entity(other_key.clone(), None, cx);
+                right_items.push((other_key, other_panel));
+            } else if let Some(first_bundle) = self.report_bundles.first() {
+                let art_key = TabKey::Artifact(first_bundle.primary.id.clone());
+                let art_panel = self.ensure_panel_entity(
+                    art_key.clone(),
+                    Some(first_bundle.primary.title.clone()),
+                    cx,
+                );
+                right_items.push((art_key, art_panel));
+            }
+        }
+
+        if right_items.is_empty() {
+            self.reset_center_layout(window, cx);
+            return;
+        }
+
+        let left_id = PanelId::from(active_panel.entity_id());
+        let (right_first_key, right_first_panel) = &right_items[0];
+        let right_first_key = right_first_key.clone();
+        let right_first_id = PanelId::from(right_first_panel.entity_id());
+
+        let left = DockLayout::tabs().panel(active_panel).active_index(0);
+        let mut right = DockLayout::tabs();
+        for (_, p) in right_items {
+            right = right.panel(p);
+        }
+        right = right.active_index(0);
+
         let split = DockLayout::h_split().child(left, None).child(right, None);
         self.center_dock.update(cx, |area, cx| {
             area.set_center(split, window, cx);
         });
         self.visible_panel_keys.clear();
-        self.visible_panel_keys.insert(TabKey::Chart, chart_id);
-        self.visible_panel_keys.insert(TabKey::Financials, fin_id);
+        self.visible_panel_keys.insert(active_key, left_id);
+        self.visible_panel_keys
+            .insert(right_first_key, right_first_id);
         cx.notify();
     }
 
@@ -1376,20 +1660,23 @@ impl FolioWorkspace {
         .detach();
     }
 
-    pub(crate) fn current_profile(&self) -> Option<&CompanyProfile> {
-        self.active_profile
-            .as_ref()
-            .filter(|p| p.symbol.eq_ignore_ascii_case(&self.active_symbol))
-            .or_else(|| self.profiles.get(&self.active_symbol))
+    pub(crate) fn profile_for(&self, sym: &str) -> Option<&CompanyProfile> {
+        let norm = Self::normalize_symbol(sym);
+        self.profiles.get(&norm)
     }
 
-    pub(crate) fn active_market_region(&self) -> MarketRegion {
-        let profile = self.current_profile();
-        let quote = self.quotes.get(&self.active_symbol);
+    pub(crate) fn current_profile(&self) -> Option<&CompanyProfile> {
+        self.profile_for(&self.active_symbol)
+    }
+
+    pub(crate) fn market_region_for(&self, sym: &str) -> MarketRegion {
+        let norm = Self::normalize_symbol(sym);
+        let profile = self.profiles.get(&norm);
+        let quote = self.quotes.get(&norm);
         let watchlist_ex = self
             .watchlist
             .iter()
-            .find(|w| w.symbol.eq_ignore_ascii_case(&self.active_symbol))
+            .find(|w| w.symbol.eq_ignore_ascii_case(&norm))
             .and_then(|w| w.exchange.as_deref());
         let exchange = profile
             .and_then(|p| p.exchange.as_deref())
@@ -1399,24 +1686,30 @@ impl FolioWorkspace {
             .map(|p| p.currency.as_str())
             .filter(|s| !s.is_empty())
             .or_else(|| quote.map(|q| q.currency.as_str()).filter(|s| !s.is_empty()));
-        MarketRegion::detect(&self.active_symbol, exchange, currency)
+        MarketRegion::detect(&norm, exchange, currency)
     }
 
-    pub(crate) fn active_currency_symbol(&self) -> &'static str {
+    pub(crate) fn active_market_region(&self) -> MarketRegion {
+        self.market_region_for(&self.active_symbol)
+    }
+
+    pub(crate) fn currency_symbol_for(&self, sym: &str) -> &'static str {
+        let norm = Self::normalize_symbol(sym);
         if let Some(cur) = self
-            .current_profile()
+            .profiles
+            .get(&norm)
             .map(|p| p.currency.as_str())
             .filter(|s| !s.is_empty())
             .or_else(|| {
                 self.quotes
-                    .get(&self.active_symbol)
+                    .get(&norm)
                     .map(|q| q.currency.as_str())
                     .filter(|s| !s.is_empty())
             })
         {
             return currency_symbol(cur);
         }
-        self.active_market_region().default_currency_symbol()
+        self.market_region_for(&norm).default_currency_symbol()
     }
 
     pub(crate) fn sidebar_occupied_width(&self) -> f32 {
@@ -1438,35 +1731,25 @@ impl FolioWorkspace {
     }
 
     fn switch_active_symbol(&mut self, sym: String, cx: &mut Context<Self>) {
-        if !self.active_symbol.eq_ignore_ascii_case(&sym) {
-            self.active_symbol = sym.clone();
-            self.active_profile = self.profiles.get(&sym).cloned();
-            self.candles.clear();
-            self.intraday_candles.clear();
-            self.is_loading_intraday = false;
-            self.intraday_notice = None;
-            self.indicators = None;
-            self.statements = None;
-            self.dcf_result = None;
-            self.last_realtime_sync_at = None;
+        let norm = Self::normalize_symbol(&sym);
+        if norm.is_empty() {
+            return;
+        }
+        if self.active_symbol != norm {
+            self.active_symbol = norm.clone();
             self.sync_theme_for_active_symbol(cx);
-            self.mark_market_dirty();
-            self.mark_fundamentals_dirty();
-            self.load_symbol_data(sym.clone(), cx);
-            if self.chart_period.is_intraday() {
-                self.load_intraday_data(sym, false, cx);
-            }
+        }
+        self.ensure_symbol_loaded(&norm, cx);
+        let need_intraday = self
+            .symbol_state(&norm)
+            .is_some_and(|st| st.chart_period.is_intraday() && st.intraday_candles.is_empty());
+        if need_intraday {
+            self.load_intraday_data(norm, false, cx);
         }
     }
 
     fn select_symbol(&mut self, sym: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.switch_active_symbol(sym, cx);
-        let has_visible_symbol_view = self.visible_panel_keys.keys().any(|k| k.is_symbol_bound());
-        if !has_visible_symbol_view {
-            self.open_or_focus_tab(TabKey::Chart, window, cx);
-        } else {
-            cx.notify();
-        }
+        self.open_stock_tab(sym, None, window, cx);
     }
 
     fn clear_agent_chat(&mut self, cx: &mut Context<Self>) {
@@ -1483,6 +1766,7 @@ impl FolioWorkspace {
         self.active_session_id = None;
         self.show_history_drawer = false;
         self.show_model_picker = false;
+        self.show_usage_popover = false;
         self.kernel_snapshot = self.services.kernel_snapshot(&self.active_conversation_id);
         self.show_kernel_popover = false;
         self.agent_entries.clear();
@@ -1491,6 +1775,9 @@ impl FolioWorkspace {
         self.last_agent_prompt = None;
         self.selected_skill = None;
         self.pending_approvals.clear();
+        self.agent_usage = TokenUsage::default();
+        self.thinking_scroll_handles.clear();
+        self.agent_stage.reset();
         self.force_scroll_agent_to_bottom();
         cx.notify();
     }
@@ -1536,7 +1823,7 @@ impl FolioWorkspace {
         if let Some(sk) = skill_override {
             self.selected_skill = Some(sk);
         }
-        if !self.show_agent_panel {
+        if !self.agent_view_mode && !self.show_agent_panel {
             self.show_agent_panel = true;
             self.right_sidebar_anim_seq = self.right_sidebar_anim_seq.wrapping_add(1).max(1);
         }
@@ -1586,6 +1873,7 @@ impl FolioWorkspace {
         self.agent_plan = None;
         self.agent_plan_expanded = false;
         self.pending_approvals.clear();
+        self.agent_stage.on_new_turn(turn_id, &trimmed);
         self.force_scroll_agent_to_bottom();
 
         let cancel = CancellationToken::new();
@@ -1593,7 +1881,12 @@ impl FolioWorkspace {
 
         let services = Arc::clone(&self.services);
         let conversation_id = self.active_conversation_id.clone();
-        let active_sym = if self.include_active_context {
+        let include_ctx = if self.agent_view_mode {
+            self.agent_view_include_stock_context
+        } else {
+            self.include_active_context
+        };
+        let active_sym = if include_ctx {
             Some(self.active_symbol.clone())
         } else {
             None
@@ -1638,6 +1931,7 @@ impl FolioWorkspace {
             };
             let _ = this.update(cx, |ws, cx| {
                 ws.agent_running = false;
+                ws.agent_stage.is_running = false;
                 ws.agent_cancel = None;
                 if let Some(turn) = ws.active_assistant_turn_mut() {
                     turn.is_running = false;
@@ -1750,6 +2044,7 @@ impl FolioWorkspace {
             if let Ok(events) = rx.await {
                 let _ = this.update(cx, |ws, cx| {
                     ws.agent_entries = replay_session_events_to_entries(&session, &events);
+                    ws.thinking_scroll_handles.clear();
                     ws.active_session_id = Some(session.id.clone());
                     ws.show_history_drawer = false;
                     ws.agent_plan = None;
@@ -1760,14 +2055,31 @@ impl FolioWorkspace {
                             None
                         }
                     });
-                    ws.agent_usage = TokenUsage {
+                    let replayed_usage = events.iter().rev().find_map(|row| {
+                        let evt = serde_json::from_str::<AgentEvent>(&row.payload_json).ok()?;
+                        match evt {
+                            AgentEvent::UsageUpdated(u) => Some(u),
+                            _ => None,
+                        }
+                    });
+                    ws.agent_usage = replayed_usage.unwrap_or(TokenUsage {
                         input_tokens: 0,
                         output_tokens: 0,
+                        cached_input_tokens: 0,
+                        cache_creation_input_tokens: 0,
                         total_tokens: session.tokens_used.max(0) as u64,
                         tool_calls_used: session.tool_calls_used.max(0) as u32,
-                    };
-                    if let Some(sym) = session.symbol.clone() {
+                    });
+                    if !ws.agent_view_mode
+                        && let Some(sym) = session.symbol.clone()
+                    {
                         ws.switch_active_symbol(sym, cx);
+                    }
+                    ws.agent_stage.replay_session_events(&session, &events);
+                    ws.scroll_stepper_to_active();
+                    if let Some(aid) = ws.agent_stage.active_artifact_id().map(str::to_string) {
+                        let hint = ws.lookup_artifact_title_hint(&aid);
+                        ws.load_stage_artifact(aid, hint, false, cx);
                     }
                     ws.force_scroll_agent_to_bottom();
                     cx.notify();
@@ -1852,21 +2164,153 @@ impl FolioWorkspace {
         })
     }
 
-    fn finalize_turn_segments(turn: &mut AssistantTurnState) {
+    fn collapse_unfinished_thinking(turn: &mut AssistantTurnState) {
         for seg in &mut turn.segments {
-            match seg {
-                TimelineSegment::Thinking {
-                    collapsed,
-                    finished,
-                    ..
-                } => {
-                    *finished = true;
-                    *collapsed = true;
+            if let TimelineSegment::Thinking {
+                collapsed,
+                finished,
+                ..
+            } = seg
+                && !*finished
+            {
+                *finished = true;
+                *collapsed = true;
+            }
+        }
+    }
+
+    fn collapse_finished_tool_groups(turn: &mut AssistantTurnState) {
+        for seg in &mut turn.segments {
+            if let TimelineSegment::ToolGroup {
+                calls, expanded, ..
+            } = seg
+                && calls.iter().all(|c| c.succeeded.is_some())
+            {
+                *expanded = false;
+            }
+        }
+    }
+
+    fn apply_reasoning_delta_to_turn(
+        turn: &mut AssistantTurnState,
+        seg_id: usize,
+        delta: String,
+    ) -> (usize, usize) {
+        Self::drop_trailing_status(turn);
+        Self::collapse_finished_tool_groups(turn);
+        for seg in &mut turn.segments {
+            if let TimelineSegment::Text { streaming, .. } = seg {
+                *streaming = false;
+            }
+        }
+        let active_seg_id = if let Some(TimelineSegment::Thinking {
+            id,
+            text,
+            finished: false,
+            ..
+        }) = turn.segments.last_mut()
+        {
+            text.push_str(&delta);
+            *id
+        } else {
+            turn.segments.push(TimelineSegment::Thinking {
+                id: seg_id,
+                text: delta,
+                collapsed: false,
+                finished: false,
+            });
+            seg_id
+        };
+        (turn.turn_id, active_seg_id)
+    }
+
+    fn apply_text_delta_to_turn(turn: &mut AssistantTurnState, seg_id: usize, delta: String) {
+        Self::drop_trailing_status(turn);
+        Self::collapse_unfinished_thinking(turn);
+        Self::collapse_finished_tool_groups(turn);
+        if let Some(TimelineSegment::Text {
+            text,
+            streaming: true,
+            ..
+        }) = turn.segments.last_mut()
+        {
+            text.push_str(&delta);
+        } else {
+            turn.segments.push(TimelineSegment::Text {
+                id: seg_id,
+                text: delta,
+                streaming: true,
+            });
+        }
+    }
+
+    fn apply_tool_call_started_to_turn(
+        turn: &mut AssistantTurnState,
+        seg_id: usize,
+        card: ToolCardItem,
+    ) {
+        Self::drop_trailing_status(turn);
+        Self::collapse_unfinished_thinking(turn);
+        Self::collapse_finished_tool_groups(turn);
+        for seg in &mut turn.segments {
+            if let TimelineSegment::Text { streaming, .. } = seg {
+                *streaming = false;
+            }
+        }
+        if let Some(TimelineSegment::ToolGroup {
+            calls, expanded, ..
+        }) = turn.segments.last_mut()
+        {
+            calls.push(card);
+            *expanded = true;
+        } else {
+            turn.segments.push(TimelineSegment::ToolGroup {
+                id: seg_id,
+                calls: vec![card],
+                expanded: true,
+            });
+        }
+    }
+
+    fn apply_tool_call_completed_to_turn(
+        turn: &mut AssistantTurnState,
+        call_id: &str,
+        succeeded: bool,
+        summary: String,
+        duration_ms: u64,
+    ) {
+        let mut summary_opt = Some(summary);
+        for seg in turn.segments.iter_mut().rev() {
+            if let TimelineSegment::ToolGroup {
+                calls, expanded, ..
+            } = seg
+            {
+                let mut found = false;
+                for card in calls.iter_mut().rev() {
+                    if card.call_id == call_id {
+                        card.succeeded = Some(succeeded);
+                        card.status_text = summary_opt.take().unwrap_or_default();
+                        card.duration_ms = Some(duration_ms);
+                        found = true;
+                        break;
+                    }
                 }
-                TimelineSegment::Text { streaming, .. } => {
-                    *streaming = false;
+                if found {
+                    if calls.iter().all(|c| c.succeeded.is_some()) {
+                        *expanded = false;
+                    }
+                    break;
                 }
-                TimelineSegment::ToolGroup { .. } | TimelineSegment::Status { .. } => {}
+            }
+        }
+    }
+
+    fn finalize_turn_segments(turn: &mut AssistantTurnState) {
+        Self::collapse_unfinished_thinking(turn);
+        Self::collapse_finished_tool_groups(turn);
+        for seg in &mut turn.segments {
+            if let TimelineSegment::Text { streaming, .. } = seg {
+                *streaming = false;
             }
         }
     }
@@ -1878,6 +2322,7 @@ impl FolioWorkspace {
     }
 
     fn apply_agent_event(&mut self, evt: AgentEvent, cx: &mut Context<Self>) {
+        self.agent_stage.apply_agent_event(&evt);
         match evt {
             AgentEvent::RunStarted { session_id, .. } => {
                 self.active_session_id = Some(session_id);
@@ -1890,27 +2335,12 @@ impl FolioWorkspace {
                     return;
                 }
                 let seg_id = self.alloc_seg_id();
-                if let Some(turn) = self.active_assistant_turn_mut() {
-                    Self::drop_trailing_status(turn);
-                    if let Some(TimelineSegment::Text { streaming, .. }) = turn.segments.last_mut()
-                    {
-                        *streaming = false;
-                    }
-                    if let Some(TimelineSegment::Thinking {
-                        text,
-                        finished: false,
-                        ..
-                    }) = turn.segments.last_mut()
-                    {
-                        text.push_str(&delta);
-                    } else {
-                        turn.segments.push(TimelineSegment::Thinking {
-                            id: seg_id,
-                            text: delta,
-                            collapsed: false,
-                            finished: false,
-                        });
-                    }
+                let key = self
+                    .active_assistant_turn_mut()
+                    .map(|turn| Self::apply_reasoning_delta_to_turn(turn, seg_id, delta));
+                if let Some(k) = key {
+                    let handle = self.thinking_scroll_handles.entry(k).or_default();
+                    handle.scroll_to_bottom();
                 }
             }
             AgentEvent::TextDelta(delta) => {
@@ -1919,31 +2349,7 @@ impl FolioWorkspace {
                 }
                 let seg_id = self.alloc_seg_id();
                 if let Some(turn) = self.active_assistant_turn_mut() {
-                    Self::drop_trailing_status(turn);
-                    if let Some(TimelineSegment::Thinking {
-                        collapsed,
-                        finished,
-                        ..
-                    }) = turn.segments.last_mut()
-                        && !*finished
-                    {
-                        *finished = true;
-                        *collapsed = true;
-                    }
-                    if let Some(TimelineSegment::Text {
-                        text,
-                        streaming: true,
-                        ..
-                    }) = turn.segments.last_mut()
-                    {
-                        text.push_str(&delta);
-                    } else {
-                        turn.segments.push(TimelineSegment::Text {
-                            id: seg_id,
-                            text: delta,
-                            streaming: true,
-                        });
-                    }
+                    Self::apply_text_delta_to_turn(turn, seg_id, delta);
                 }
             }
             AgentEvent::ToolCallStarted(tc) => {
@@ -1958,33 +2364,7 @@ impl FolioWorkspace {
                     duration_ms: None,
                 };
                 if let Some(turn) = self.active_assistant_turn_mut() {
-                    Self::drop_trailing_status(turn);
-                    if let Some(last) = turn.segments.last_mut() {
-                        match last {
-                            TimelineSegment::Thinking {
-                                collapsed,
-                                finished,
-                                ..
-                            } => {
-                                *finished = true;
-                                *collapsed = true;
-                            }
-                            TimelineSegment::Text { streaming, .. } => {
-                                *streaming = false;
-                            }
-                            TimelineSegment::ToolGroup { .. } | TimelineSegment::Status { .. } => {}
-                        }
-                    }
-                    if let Some(TimelineSegment::ToolGroup { calls, .. }) = turn.segments.last_mut()
-                    {
-                        calls.push(card);
-                    } else {
-                        turn.segments.push(TimelineSegment::ToolGroup {
-                            id: seg_id,
-                            calls: vec![card],
-                            expanded: true,
-                        });
-                    }
+                    Self::apply_tool_call_started_to_turn(turn, seg_id, card);
                 }
             }
             AgentEvent::ToolCallCompleted(tr) => {
@@ -1993,24 +2373,22 @@ impl FolioWorkspace {
                         self.services.kernel_snapshot(&self.active_conversation_id);
                 }
                 if let Some(turn) = self.active_assistant_turn_mut() {
-                    'outer: for seg in turn.segments.iter_mut().rev() {
-                        if let TimelineSegment::ToolGroup { calls, .. } = seg {
-                            for card in calls.iter_mut().rev() {
-                                if card.call_id == tr.call_id {
-                                    card.succeeded = Some(tr.succeeded);
-                                    card.status_text = tr.summary;
-                                    card.duration_ms = Some(tr.duration_ms);
-                                    break 'outer;
-                                }
-                            }
-                        }
-                    }
+                    Self::apply_tool_call_completed_to_turn(
+                        turn,
+                        &tr.call_id,
+                        tr.succeeded,
+                        tr.summary,
+                        tr.duration_ms,
+                    );
                 }
             }
             AgentEvent::ArtifactCreated(art) => {
+                let art_id = art.id.clone();
+                let art_title = art.title.clone();
                 if let Some(turn) = self.active_assistant_turn_mut() {
                     turn.artifacts.push(art);
                 }
+                self.load_stage_artifact(art_id, art_title, false, cx);
             }
             AgentEvent::ApprovalRequested(req) => {
                 self.pending_approvals.push(req);
@@ -2099,6 +2477,9 @@ impl FolioWorkspace {
                     turn.cancelled = true;
                 }
             }
+        }
+        if self.agent_stage.is_follow_live() {
+            self.scroll_stepper_to_active();
         }
         self.pin_agent_scroll_if_following();
         cx.notify();
@@ -2853,13 +3234,20 @@ impl FolioWorkspace {
         force: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.is_loading_intraday && !force {
+        let norm = Self::normalize_symbol(&symbol);
+        if norm.is_empty() {
             return;
         }
-        self.is_loading_intraday = true;
-        self.mark_market_dirty();
+        {
+            let st = self.symbol_state_mut(&norm);
+            if st.is_loading_intraday && !force {
+                return;
+            }
+            st.is_loading_intraday = true;
+        }
+        self.mark_symbol_market_dirty(&norm);
         let services = Arc::clone(&self.services);
-        let req_sym = symbol.clone();
+        let req_sym = norm.clone();
         let (tx, rx) = oneshot::channel();
 
         self.services.runtime.spawn(async move {
@@ -2882,61 +3270,47 @@ impl FolioWorkspace {
             let _ = tx.send(res);
         });
 
-        let expected_sym = symbol;
+        let expected_sym = norm;
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.await {
                 let _ = this.update(cx, |ws, cx| {
-                    if !ws.active_symbol.eq_ignore_ascii_case(&expected_sym) {
-                        return;
-                    }
-                    ws.is_loading_intraday = false;
+                    let quote_opt = ws.quotes.get(&expected_sym).cloned();
+                    let region = ws.market_region_for(&expected_sym);
+                    let st = ws.symbol_state_mut(&expected_sym);
+                    st.is_loading_intraday = false;
                     match res {
                         Ok(mut pts) if !pts.is_empty() => {
-                            if let Some(q) = ws.quotes.get(&expected_sym) {
+                            if let Some(q) = quote_opt.as_ref() {
                                 crate::market_cache::merge_quote_into_intraday(&mut pts, q);
                             }
-                            ws.intraday_candles = pts;
-                            ws.intraday_notice = None;
+                            st.intraday_candles = pts;
+                            st.intraday_notice = None;
                         }
                         Ok(_) => {
-                            let region = MarketRegion::detect(
-                                &expected_sym,
-                                ws.quotes
-                                    .get(&expected_sym)
-                                    .and_then(|q| q.exchange.as_deref()),
-                                None,
-                            );
                             let synth = synthesize_intraday_for_market(
-                                &ws.candles,
-                                ws.quotes.get(&expected_sym),
+                                &st.candles,
+                                quote_opt.as_ref(),
                                 5,
                                 region,
                             );
-                            ws.intraday_candles = synth;
-                            ws.intraday_notice =
+                            st.intraday_candles = synth;
+                            st.intraday_notice =
                                 Some("暂未返回 5 分钟序列，已按日线平滑展示".into());
                         }
                         Err(_) => {
-                            let region = MarketRegion::detect(
-                                &expected_sym,
-                                ws.quotes
-                                    .get(&expected_sym)
-                                    .and_then(|q| q.exchange.as_deref()),
-                                None,
-                            );
                             let synth = synthesize_intraday_for_market(
-                                &ws.candles,
-                                ws.quotes.get(&expected_sym),
+                                &st.candles,
+                                quote_opt.as_ref(),
                                 5,
                                 region,
                             );
-                            ws.intraday_candles = synth;
-                            ws.intraday_notice = Some(
+                            st.intraday_candles = synth;
+                            st.intraday_notice = Some(
                                 "当前数据源未开通 5 分钟线，已按实时报价与日线近似展示".into(),
                             );
                         }
                     }
-                    ws.mark_market_dirty();
+                    ws.mark_symbol_market_dirty(&expected_sym);
                     cx.notify();
                 });
             }
@@ -2974,19 +3348,23 @@ impl FolioWorkspace {
     }
 
     fn poll_realtime_kline(&mut self, tick_seq: u64, cx: &mut Context<Self>) {
-        if self.services.finance.is_mock_mode()
-            || !self.is_chart_visible()
-            || self.is_loading_market
-        {
+        if self.services.finance.is_mock_mode() || !self.is_chart_visible() {
             return;
         }
         let symbol = self.active_symbol.clone();
+        if self
+            .symbol_state(&symbol)
+            .is_some_and(|st| st.is_loading_market)
+        {
+            return;
+        }
         let sync_candles = tick_seq.is_multiple_of(10);
         let services = Arc::clone(&self.services);
         let (tx, rx) = oneshot::channel::<(Option<Quote>, Option<Vec<Candle>>)>();
 
+        let req_sym = symbol.clone();
         self.services.runtime.spawn(async move {
-            let sym = Symbol::new(&symbol);
+            let sym = Symbol::new(&req_sym);
             let cancel = CancellationToken::new();
             let quote = services
                 .finance
@@ -3015,48 +3393,57 @@ impl FolioWorkspace {
             let _ = tx.send((quote, synced_candles));
         });
 
-        let expected_symbol = self.active_symbol.clone();
+        let expected_symbol = symbol;
         cx.spawn(async move |this, cx| {
             if let Ok((quote_opt, candles_opt)) = rx.await {
                 let _ = this.update(cx, |ws, cx| {
-                    if ws.active_symbol != expected_symbol || ws.is_loading_market {
+                    if ws
+                        .symbol_state(&expected_symbol)
+                        .is_some_and(|st| st.is_loading_market)
+                    {
                         return;
                     }
                     let mut ui_changed = false;
                     let mut candles_updated = false;
-                    if let Some(new_candles) = candles_opt
-                        && !new_candles.is_empty()
-                    {
-                        ws.candles = new_candles;
-                        ui_changed = true;
-                        candles_updated = true;
-                    }
-                    if let Some(q) = quote_opt {
+                    if let Some(q) = quote_opt.as_ref() {
                         ws.quotes.insert(expected_symbol.clone(), q.clone());
-                        if crate::market_cache::merge_quote_into_candles(&mut ws.candles, &q) {
+                    }
+                    let need_intraday = {
+                        let st = ws.symbol_state_mut(&expected_symbol);
+                        if let Some(new_candles) = candles_opt
+                            && !new_candles.is_empty()
+                        {
+                            st.candles = new_candles;
+                            ui_changed = true;
                             candles_updated = true;
                         }
-                        if !ws.intraday_candles.is_empty() {
-                            let _ = crate::market_cache::merge_quote_into_intraday(
-                                &mut ws.intraday_candles,
-                                &q,
-                            );
+                        if let Some(q) = quote_opt {
+                            if crate::market_cache::merge_quote_into_candles(&mut st.candles, &q) {
+                                candles_updated = true;
+                            }
+                            if !st.intraday_candles.is_empty() {
+                                let _ = crate::market_cache::merge_quote_into_intraday(
+                                    &mut st.intraday_candles,
+                                    &q,
+                                );
+                            }
+                            st.last_realtime_sync_at =
+                                Some(chrono::Local::now().format("%H:%M:%S").to_string());
+                            ui_changed = true;
                         }
-                        ws.last_realtime_sync_at =
-                            Some(chrono::Local::now().format("%H:%M:%S").to_string());
-                        ui_changed = true;
-                    }
-                    if candles_updated && !ws.candles.is_empty() {
-                        ws.indicators = Some(calculate_technical_indicators(
-                            &expected_symbol,
-                            &ws.candles,
-                        ));
-                    }
-                    if sync_candles && ws.chart_period.is_intraday() {
+                        if candles_updated && !st.candles.is_empty() {
+                            st.indicators = Some(calculate_technical_indicators(
+                                &expected_symbol,
+                                &st.candles,
+                            ));
+                        }
+                        sync_candles && st.chart_period.is_intraday()
+                    };
+                    if need_intraday {
                         ws.load_intraday_data(expected_symbol.clone(), true, cx);
                     }
                     if ui_changed {
-                        ws.mark_market_dirty();
+                        ws.mark_symbol_market_dirty(&expected_symbol);
                         cx.notify();
                     }
                 });
@@ -3075,12 +3462,15 @@ impl FolioWorkspace {
             },
         }
 
-        let need_full_fundamentals = self.statements.is_none();
         let active_sym = self.active_symbol.clone();
+        let need_full_fundamentals = self
+            .symbol_state(&active_sym)
+            .is_none_or(|st| st.statements.is_none());
         let watchlist_syms: Vec<String> = self.watchlist.iter().map(|w| w.symbol.clone()).collect();
         let services = Arc::clone(&self.services);
         let (tx, mut rx) = mpsc::unbounded_channel::<RefreshMsg>();
 
+        let req_active = active_sym.clone();
         self.services.runtime.spawn(async move {
             for sym_str in watchlist_syms {
                 let svc = Arc::clone(&services);
@@ -3096,7 +3486,7 @@ impl FolioWorkspace {
                 });
             }
 
-            let sym = Symbol::new(&active_sym);
+            let sym = Symbol::new(&req_active);
             let cancel = CancellationToken::new();
             let (q_res, c_res) = tokio::join!(
                 services.finance.force_refresh_quote(&sym, cancel.clone()),
@@ -3113,7 +3503,7 @@ impl FolioWorkspace {
                 )
             );
             let _ = tx.send(RefreshMsg::ActiveUpdated {
-                symbol: active_sym,
+                symbol: req_active,
                 quote: Box::new(q_res.ok()),
                 candles: c_res.ok(),
             });
@@ -3123,11 +3513,14 @@ impl FolioWorkspace {
             while let Some(msg) = rx.recv().await {
                 let res = this.update(cx, |ws, cx| match msg {
                     RefreshMsg::WatchlistQuote(sym, q) => {
-                        let is_active = sym.eq_ignore_ascii_case(&ws.active_symbol);
-                        ws.quotes.insert(sym, *q);
+                        let norm = Self::normalize_symbol(&sym);
+                        let is_active = norm == ws.active_symbol;
+                        ws.quotes.insert(norm.clone(), *q);
+                        if ws.symbol_states.contains_key(&norm) {
+                            ws.mark_symbol_market_dirty(&norm);
+                        }
                         if is_active {
                             ws.sync_theme_for_active_symbol(cx);
-                            ws.mark_market_dirty();
                         }
                         cx.notify();
                     }
@@ -3135,40 +3528,50 @@ impl FolioWorkspace {
                         symbol,
                         quote,
                         candles,
-                    } if ws.active_symbol == symbol => {
-                        if let Some(new_c) = candles
-                            && !new_c.is_empty()
-                        {
-                            ws.candles = new_c;
+                    } => {
+                        let norm = Self::normalize_symbol(&symbol);
+                        let is_mock = ws.services.finance.is_mock_mode();
+                        let quote_val = *quote;
+                        if let Some(q) = quote_val.as_ref() {
+                            ws.quotes.insert(norm.clone(), q.clone());
                         }
-                        if let Some(q) = *quote {
-                            ws.quotes.insert(symbol.clone(), q.clone());
-                            crate::market_cache::merge_quote_into_candles(&mut ws.candles, &q);
-                            if !ws.intraday_candles.is_empty() {
-                                crate::market_cache::merge_quote_into_intraday(
-                                    &mut ws.intraday_candles,
-                                    &q,
-                                );
+                        let need_intraday = {
+                            let st = ws.symbol_state_mut(&norm);
+                            if let Some(new_c) = candles
+                                && !new_c.is_empty()
+                            {
+                                st.candles = new_c;
                             }
+                            if let Some(q) = quote_val.as_ref() {
+                                crate::market_cache::merge_quote_into_candles(&mut st.candles, q);
+                                if !st.intraday_candles.is_empty() {
+                                    crate::market_cache::merge_quote_into_intraday(
+                                        &mut st.intraday_candles,
+                                        q,
+                                    );
+                                }
+                            }
+                            if !st.candles.is_empty() {
+                                st.indicators =
+                                    Some(calculate_technical_indicators(&norm, &st.candles));
+                            }
+                            if !is_mock {
+                                st.last_realtime_sync_at =
+                                    Some(chrono::Local::now().format("%H:%M:%S").to_string());
+                            }
+                            st.is_loading_market = false;
+                            st.chart_period.is_intraday() || !st.intraday_candles.is_empty()
+                        };
+                        if quote_val.is_some() && norm == ws.active_symbol {
                             ws.sync_theme_for_active_symbol(cx);
                         }
-                        if !ws.candles.is_empty() {
-                            ws.indicators =
-                                Some(calculate_technical_indicators(&symbol, &ws.candles));
+                        if need_intraday {
+                            ws.load_intraday_data(norm.clone(), true, cx);
                         }
-                        if ws.chart_period.is_intraday() || !ws.intraday_candles.is_empty() {
-                            ws.load_intraday_data(symbol.clone(), true, cx);
-                        }
-                        if !ws.services.finance.is_mock_mode() {
-                            ws.last_realtime_sync_at =
-                                Some(chrono::Local::now().format("%H:%M:%S").to_string());
-                        }
-                        ws.is_loading_market = false;
                         ws.refresh_market_cache_stats(cx);
-                        ws.mark_market_dirty();
+                        ws.mark_symbol_market_dirty(&norm);
                         cx.notify();
                     }
-                    _ => {}
                 });
                 if res.is_err() {
                     break;
@@ -3178,7 +3581,7 @@ impl FolioWorkspace {
         .detach();
 
         if need_full_fundamentals {
-            self.load_symbol_data(self.active_symbol.clone(), cx);
+            self.load_symbol_data(active_sym, cx);
         }
     }
 
@@ -3286,8 +3689,262 @@ impl FolioWorkspace {
     ) {
         self.pending_approvals
             .retain(|req| req.approval_id != approval_id);
+        self.agent_stage
+            .mark_approval_resolved(&approval_id, decision);
         self.services.resolve_approval(&approval_id, decision);
         cx.notify();
+    }
+
+    fn lookup_artifact_title_hint(&self, artifact_id: &str) -> String {
+        if let Some(art) = self.recent_artifacts.iter().find(|a| a.id == artifact_id) {
+            return art.title.clone();
+        }
+        if let Some(art) = self
+            .agent_stage
+            .turn_artifacts
+            .iter()
+            .find(|a| a.id == artifact_id)
+        {
+            return art.title.clone();
+        }
+        if let Some(step) = self
+            .agent_stage
+            .steps()
+            .iter()
+            .find(|s| s.artifact_id() == Some(artifact_id))
+        {
+            return step.title.clone();
+        }
+        "研究产物".to_string()
+    }
+
+    fn set_agent_view_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.agent_view_mode != enabled {
+            self.agent_view_mode = enabled;
+            self.agent_view_anim_seq = self.agent_view_anim_seq.wrapping_add(1).max(1);
+        }
+        theme::set_agent_view_accent(enabled, cx);
+        self.show_usage_popover = false;
+        if enabled {
+            self.show_layout_popover = false;
+            self.show_kernel_popover = false;
+            self.scroll_stepper_to_active();
+        }
+        self.sidebar_resize_drag = None;
+        cx.notify();
+    }
+
+    fn scroll_stepper_to_active(&self) {
+        let Some(target_id) = self.agent_stage.active_step().map(|s| s.id.as_str()) else {
+            return;
+        };
+        if let Some(idx) = self
+            .agent_stage
+            .steps()
+            .iter()
+            .position(|s| s.id == target_id)
+        {
+            self.agent_stepper_scroll_handle.scroll_to_item(idx);
+        }
+    }
+
+    fn focus_and_load_stage_artifact(
+        &mut self,
+        artifact_id: String,
+        title_hint: String,
+        kind: String,
+        symbol: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.agent_stage
+            .focus_artifact(&artifact_id, &title_hint, &kind, symbol.as_deref());
+        self.scroll_stepper_to_active();
+        self.load_stage_artifact(artifact_id, title_hint, false, cx);
+        cx.notify();
+    }
+
+    fn load_stage_artifact(
+        &mut self,
+        artifact_id: String,
+        title_hint: String,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !force && !self.agent_stage.needs_artifact_load(&artifact_id) {
+            return;
+        }
+        self.agent_stage
+            .set_artifact_loading(artifact_id.clone(), title_hint);
+        cx.notify();
+
+        let services = Arc::clone(&self.services);
+        let aid = artifact_id.clone();
+        let (tx, rx) = oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let bundle = services.load_artifact_bundle(&aid).await;
+            let _ = tx.send(bundle);
+        });
+        cx.spawn(async move |this, cx| {
+            let bundle_opt = rx.await.ok().flatten();
+            let _ = this.update(cx, |ws, cx| {
+                match bundle_opt {
+                    Some(bundle) => {
+                        ws.agent_stage.upsert_loaded_artifact(
+                            bundle.artifact,
+                            bundle.supporting_artifacts,
+                            bundle.evidences,
+                            bundle.explanations,
+                        );
+                    }
+                    None => {
+                        ws.agent_stage.mark_artifact_failed(
+                            artifact_id,
+                            "未在本地数据库中找到该研究产物记录。",
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn explain_stage_evidence(
+        &mut self,
+        evidence_id: String,
+        force_refresh: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.agent_stage.artifact_explaining_evidence_id.is_some() {
+            return;
+        }
+        let Some(active_art_id) = self.agent_stage.active_artifact_id().map(str::to_string) else {
+            return;
+        };
+        let target_artifact_id = match self.agent_stage.get_loaded_artifact(&active_art_id) {
+            Some(crate::agent_view::LoadedStageArtifact::Ready { evidences, .. }) => evidences
+                .iter()
+                .find(|e| e.id == evidence_id)
+                .map(|e| e.artifact_id.clone())
+                .unwrap_or_else(|| active_art_id.clone()),
+            _ => active_art_id.clone(),
+        };
+        let batch = self.agent_stage.artifact_batch_explaining;
+        self.agent_stage
+            .set_artifact_explaining(Some(evidence_id.clone()), batch);
+        self.agent_stage.set_artifact_action_notice(None);
+        cx.notify();
+
+        let services = Arc::clone(&self.services);
+        let (tx, rx) = oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let res = services
+                .explain_artifact_evidence(&target_artifact_id, &evidence_id, force_refresh)
+                .await;
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let res = match rx.await {
+                Ok(r) => r,
+                Err(_) => Err("证据解读后台任务意外中断".to_string()),
+            };
+            let _ = this.update(cx, |ws, cx| {
+                let batch = ws.agent_stage.artifact_batch_explaining;
+                ws.agent_stage.set_artifact_explaining(None, batch);
+                match res {
+                    Ok(rec) => {
+                        ws.agent_stage
+                            .upsert_artifact_explanation(&active_art_id, rec);
+                    }
+                    Err(err) => {
+                        ws.agent_stage
+                            .set_artifact_action_notice(Some(format!("证据快速解读失败: {err}")));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn batch_explain_stage_evidences(&mut self, cx: &mut Context<Self>) {
+        if self.agent_stage.artifact_batch_explaining {
+            return;
+        }
+        let Some(active_art_id) = self.agent_stage.active_artifact_id().map(str::to_string) else {
+            return;
+        };
+        let single = self.agent_stage.artifact_explaining_evidence_id.clone();
+        self.agent_stage.set_artifact_explaining(single, true);
+        self.agent_stage.set_artifact_action_notice(Some(
+            "正在调用轻量高速模型并发审计并解读所有证据...".to_string(),
+        ));
+        cx.notify();
+
+        let services = Arc::clone(&self.services);
+        let aid = active_art_id.clone();
+        let (tx, rx) = oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let res = services.batch_explain_artifact_evidences(&aid).await;
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let res = match rx.await {
+                Ok(r) => r,
+                Err(_) => Err("批量解读后台任务意外中断".to_string()),
+            };
+            let _ = this.update(cx, |ws, cx| {
+                let single = ws.agent_stage.artifact_explaining_evidence_id.clone();
+                ws.agent_stage.set_artifact_explaining(single, false);
+                match res {
+                    Ok(recs) => {
+                        let count = recs.len();
+                        for rec in recs {
+                            ws.agent_stage
+                                .upsert_artifact_explanation(&active_art_id, rec);
+                        }
+                        ws.agent_stage.set_artifact_action_notice(Some(format!(
+                            "已完成全部 {count} 条证据链核验与解读。"
+                        )));
+                    }
+                    Err(err) => {
+                        ws.agent_stage
+                            .set_artifact_action_notice(Some(format!("批量解读失败: {err}")));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn export_stage_artifact_markdown(&mut self, cx: &mut Context<Self>) {
+        let Some(active_art_id) = self.agent_stage.active_artifact_id().map(str::to_string) else {
+            return;
+        };
+        self.agent_stage.set_artifact_action_notice(Some(
+            "正在导出 Markdown 报告与完整证据链附录...".to_string(),
+        ));
+        cx.notify();
+
+        let services = Arc::clone(&self.services);
+        let (tx, rx) = oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let res = services.export_artifact_markdown(&active_art_id).await;
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |ws, cx| {
+                    ws.agent_stage.set_artifact_action_notice(Some(match res {
+                        Ok(path) => format!("已导出研究报告至: {}", path.display()),
+                        Err(err) => format!("导出失败: {err}"),
+                    }));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 }
 
@@ -3300,6 +3957,22 @@ impl Render for FolioWorkspace {
         self.agent_auto_scroll
             .sync(scroll_offset_y, scroll_max_offset_y);
         self.pin_agent_scroll_if_following();
+        for entry in &self.agent_entries {
+            if let ChatEntry::AssistantTurn(turn) = entry {
+                for seg in &turn.segments {
+                    if let TimelineSegment::Thinking {
+                        id,
+                        finished: false,
+                        collapsed: false,
+                        ..
+                    } = seg
+                        && let Some(handle) = self.thinking_scroll_handles.get(&(turn.turn_id, *id))
+                    {
+                        handle.scroll_to_bottom();
+                    }
+                }
+            }
+        }
         let show_jump_to_bottom = self
             .agent_auto_scroll
             .should_show_jump_to_bottom(scroll_offset_y, scroll_max_offset_y);
@@ -3371,11 +4044,40 @@ impl Render for FolioWorkspace {
         let e_cancel = entity.clone();
         let e_art = entity.clone();
         let e_ap = entity.clone();
+        let e_sel_tc = entity.clone();
+        let e_hover_usage = entity.clone();
         let e_wheel = entity.clone();
         let e_jump = entity.clone();
 
-        let right_panel_inner = render_agent_panel(
+        let layout_mode = if self.agent_view_mode {
+            AgentPanelLayoutMode::AgentView
+        } else {
+            AgentPanelLayoutMode::Sidebar
+        };
+        let panel_include_ctx = if self.agent_view_mode {
+            self.agent_view_include_stock_context
+        } else {
+            self.include_active_context
+        };
+        let active_stage_call_id = if self.agent_view_mode {
+            self.agent_stage.active_tool_call_id()
+        } else {
+            None
+        };
+        let on_select_tool_call = self.agent_view_mode.then(|| {
+            std::rc::Rc::new(Box::new(move |call_id: String, cx: &mut gpui_kit::App| {
+                e_sel_tc.update(cx, |ws, cx| {
+                    if ws.agent_stage.select_tool_call(&call_id) {
+                        ws.scroll_stepper_to_active();
+                        cx.notify();
+                    }
+                });
+            }) as Box<dyn Fn(String, &mut gpui_kit::App)>)
+        });
+
+        let agent_panel_inner = render_agent_panel(
             AgentPanelViewProps {
+                layout_mode,
                 active_symbol: &self.active_symbol,
                 provider_label: &provider_label,
                 llm_profiles: &self.llm_profiles,
@@ -3384,6 +4086,7 @@ impl Render for FolioWorkspace {
                 fast_model_label: &fast_model_label,
                 show_model_picker: self.show_model_picker,
                 show_history_drawer: self.show_history_drawer,
+                show_usage_popover: self.show_usage_popover,
                 recent_sessions: &self.recent_sessions,
                 active_session_id: self.active_session_id.as_deref(),
                 is_running: self.agent_running,
@@ -3392,17 +4095,24 @@ impl Render for FolioWorkspace {
                 entries: &self.agent_entries,
                 usage: &self.agent_usage,
                 prompt_input: &self.agent_prompt_input,
-                include_active_context: self.include_active_context,
+                include_active_context: panel_include_ctx,
                 follow_agent_trace: self.follow_agent_trace,
                 workspace_files: &self.workspace_files,
                 pending_approvals: &self.pending_approvals,
                 scroll_handle: &self.agent_scroll_handle,
+                thinking_scroll_handles: &self.thinking_scroll_handles,
                 show_jump_to_bottom,
+                active_stage_call_id,
             },
             AgentPanelActions {
                 on_toggle_context: Box::new(move |cx| {
                     e_ctx.update(cx, |ws, cx| {
-                        ws.include_active_context = !ws.include_active_context;
+                        if ws.agent_view_mode {
+                            ws.agent_view_include_stock_context =
+                                !ws.agent_view_include_stock_context;
+                        } else {
+                            ws.include_active_context = !ws.include_active_context;
+                        }
                         cx.notify();
                     });
                 }),
@@ -3479,6 +4189,7 @@ impl Render for FolioWorkspace {
                 on_open_model_settings: Box::new(move |window, cx| {
                     e_open_model_set.update(cx, |ws, cx| {
                         ws.show_model_picker = false;
+                        ws.set_agent_view_mode(false, cx);
                         ws.open_settings(Some(SettingsCategory::AiProviders), window, cx);
                     });
                 }),
@@ -3512,11 +4223,41 @@ impl Render for FolioWorkspace {
                     e_cancel.update(cx, |ws, cx| ws.cancel_agent_run(cx));
                 }),
                 on_open_artifact: std::rc::Rc::new(Box::new(move |aid, window, cx| {
-                    e_art.update(cx, |ws, cx| ws.open_artifact(aid, window, cx));
+                    e_art.update(cx, |ws, cx| {
+                        if ws.agent_view_mode {
+                            let (title, kind, symbol) = ws
+                                .recent_artifacts
+                                .iter()
+                                .find(|a| a.id == aid)
+                                .map(|a| (a.title.clone(), a.kind.clone(), a.symbol.clone()))
+                                .or_else(|| {
+                                    ws.agent_stage
+                                        .turn_artifacts
+                                        .iter()
+                                        .find(|a| a.id == aid)
+                                        .map(|a| (a.title.clone(), a.kind.clone(), a.symbol.clone()))
+                                })
+                                .unwrap_or_else(|| {
+                                    ("研究产物".to_string(), "research_report".to_string(), None)
+                                });
+                            ws.focus_and_load_stage_artifact(aid, title, kind, symbol, cx);
+                        } else {
+                            ws.open_artifact(aid, window, cx);
+                        }
+                    });
                 })),
                 on_resolve_approval: std::rc::Rc::new(Box::new(move |aid, decision, cx| {
                     e_ap.update(cx, |ws, cx| ws.resolve_pending_approval(aid, decision, cx));
                 })),
+                on_select_tool_call,
+                on_hover_usage: Box::new(move |hovered, cx| {
+                    e_hover_usage.update(cx, |ws, cx| {
+                        if ws.show_usage_popover != hovered {
+                            ws.show_usage_popover = hovered;
+                            cx.notify();
+                        }
+                    });
+                }),
                 on_scroll_wheel: Box::new(move |evt, window, cx| {
                     let delta_y = f32::from(evt.delta.pixel_delta(window.line_height()).y);
                     e_wheel.update(cx, |ws, cx| {
@@ -3540,130 +4281,428 @@ impl Render for FolioWorkspace {
             },
         );
 
-        let right_panel_el = theme::sidebar_transition(
-            ("right-sidebar-anim", self.right_sidebar_anim_seq),
-            self.show_agent_panel,
-            self.right_sidebar_anim_seq,
-            self.right_sidebar_width,
-            right_panel_inner,
-        );
-
-        let left_dragging = self
-            .sidebar_resize_drag
-            .is_some_and(|d| d.side == ActiveResizeSide::Left);
-        let right_dragging = self
-            .sidebar_resize_drag
-            .is_some_and(|d| d.side == ActiveResizeSide::Right);
-
-        let e_drag_left = entity.clone();
-        let left_resize_handle = div()
-            .id("resize-left-sidebar")
-            .w(px(5.0))
-            .h_full()
-            .flex_shrink_0()
-            .cursor_col_resize()
-            .flex()
-            .items_center()
-            .justify_center()
-            .group("left-sash")
-            .tooltip(|window, cx| {
-                Tooltip::new("左右拖拽调整宽度，双击恢复默认宽度").build(window, cx)
-            })
-            .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, _, cx| {
-                e_drag_left.update(cx, |ws, cx| {
-                    ws.left_sidebar_anim_seq = 0;
-                    if ev.click_count >= 2 {
-                        ws.left_sidebar_width = LEFT_SIDEBAR_DEFAULT_W;
-                        ws.sidebar_resize_drag = None;
-                    } else {
-                        ws.sidebar_resize_drag = Some(SidebarResizeDrag {
-                            side: ActiveResizeSide::Left,
-                            start_mouse_x: f32::from(ev.position.x),
-                            start_width: ws.left_sidebar_width,
-                        });
-                    }
-                    cx.notify();
-                });
-            })
-            .child(
-                div()
-                    .w(px(2.0))
-                    .h_full()
-                    .bg(if left_dragging {
-                        theme::border_focus()
-                    } else {
-                        gpui_kit::transparent_black()
-                    })
-                    .group_hover("left-sash", |s| s.bg(theme::border_focus())),
-            );
-
-        let e_drag_right = entity.clone();
-        let right_resize_handle = div()
-            .id("resize-right-sidebar")
-            .w(px(5.0))
-            .h_full()
-            .flex_shrink_0()
-            .cursor_col_resize()
-            .flex()
-            .items_center()
-            .justify_center()
-            .group("right-sash")
-            .tooltip(|window, cx| {
-                Tooltip::new("左右拖拽调整宽度，双击恢复默认宽度").build(window, cx)
-            })
-            .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, _, cx| {
-                e_drag_right.update(cx, |ws, cx| {
-                    ws.right_sidebar_anim_seq = 0;
-                    if ev.click_count >= 2 {
-                        ws.right_sidebar_width = RIGHT_SIDEBAR_DEFAULT_W;
-                        ws.sidebar_resize_drag = None;
-                    } else {
-                        ws.sidebar_resize_drag = Some(SidebarResizeDrag {
-                            side: ActiveResizeSide::Right,
-                            start_mouse_x: f32::from(ev.position.x),
-                            start_width: ws.right_sidebar_width,
-                        });
-                    }
-                    cx.notify();
-                });
-            })
-            .child(
-                div()
-                    .w(px(2.0))
-                    .h_full()
-                    .bg(if right_dragging {
-                        theme::border_focus()
-                    } else {
-                        gpui_kit::transparent_black()
-                    })
-                    .group_hover("right-sash", |s| s.bg(theme::border_focus())),
-            );
-
         // 5. 底部状态栏（含可点击 Python 内核状态指示与配额浮层）
         let status_bar = self.render_status_bar(&entity);
 
-        let mut workspace_row = div()
-            .size_full()
-            .min_h_0()
-            .overflow_hidden()
-            .flex()
-            .child(left_sidebar_el);
-        if self.show_left_sidebar {
-            workspace_row = workspace_row.child(left_resize_handle);
-        }
-        workspace_row = workspace_row.child(center_pane);
-        if self.show_agent_panel {
-            workspace_row = workspace_row.child(right_resize_handle);
-        }
-        workspace_row = workspace_row.child(right_panel_el);
+        let workspace_row = if self.agent_view_mode {
+            let split_dragging = self
+                .sidebar_resize_drag
+                .is_some_and(|d| d.side == ActiveResizeSide::AgentViewSplit);
+
+            let e_drag_split = entity.clone();
+            let split_resize_handle = div()
+                .id("resize-agent-view-split")
+                .w(px(5.0))
+                .h_full()
+                .flex_shrink_0()
+                .cursor_col_resize()
+                .flex()
+                .items_center()
+                .justify_center()
+                .group("agent-view-sash")
+                .tooltip(|window, cx| {
+                    Tooltip::new("左右拖拽调整对话栏宽度，双击恢复默认宽度").build(window, cx)
+                })
+                .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, _, cx| {
+                    e_drag_split.update(cx, |ws, cx| {
+                        if ev.click_count >= 2 {
+                            ws.agent_view_chat_width = AGENT_VIEW_CHAT_DEFAULT_W;
+                            ws.sidebar_resize_drag = None;
+                        } else {
+                            ws.sidebar_resize_drag = Some(SidebarResizeDrag {
+                                side: ActiveResizeSide::AgentViewSplit,
+                                start_mouse_x: f32::from(ev.position.x),
+                                start_width: ws.agent_view_chat_width,
+                            });
+                        }
+                        cx.notify();
+                    });
+                })
+                .child(
+                    div()
+                        .w(px(2.0))
+                        .h_full()
+                        .bg(if split_dragging {
+                            theme::border_focus()
+                        } else {
+                            theme::border_subtle()
+                        })
+                        .group_hover("agent-view-sash", |s| s.bg(theme::border_focus())),
+                );
+
+            let chart_snapshot = self.agent_stage.active_chart_symbol().map(|sym| {
+                let norm = Self::normalize_symbol(sym);
+                let st = self.symbol_states.get(&norm);
+                StageChartSnapshot {
+                    symbol: sym,
+                    quote: self.quotes.get(&norm),
+                    indicators: st.and_then(|s| s.indicators.as_ref()),
+                    candles: st.map(|s| s.candles.as_slice()).unwrap_or(&[]),
+                }
+            });
+
+            let e_st_step = entity.clone();
+            let e_st_live = entity.clone();
+            let e_st_term = entity.clone();
+            let e_st_art = entity.clone();
+            let e_st_retry_art = entity.clone();
+            let e_st_session = entity.clone();
+            let e_st_skill = entity.clone();
+            let e_st_tool_json = entity.clone();
+            let e_st_tool_args_json = entity.clone();
+            let e_st_ap = entity.clone();
+
+            let e_av_sel_ev = entity.clone();
+            let e_av_exp_ev = entity.clone();
+            let e_av_batch = entity.clone();
+            let e_av_jump = entity.clone();
+            let e_av_export = entity.clone();
+            let e_av_ask = entity.clone();
+            let e_av_json = entity.clone();
+            let e_av_hover = entity.clone();
+            let e_av_sup = entity.clone();
+            let e_av_subtab = entity.clone();
+
+            let stage_active_symbol = self
+                .agent_view_include_stock_context
+                .then_some(self.active_symbol.as_str());
+
+            let stage_el = render_agent_stage(
+                AgentStageViewProps {
+                    stage: &self.agent_stage,
+                    is_running: self.agent_running,
+                    active_symbol: stage_active_symbol,
+                    provider_label: &provider_label,
+                    active_primary_model,
+                    fast_model_label: &fast_model_label,
+                    budget_tool_calls_limit: self.agent_budget.max_tool_calls,
+                    budget_tokens_limit: self.agent_budget.max_total_tokens,
+                    kernel_state: Some(&self.kernel_snapshot),
+                    workspace_files: &self.workspace_files,
+                    skills: &self.skills,
+                    recent_sessions: &self.recent_sessions,
+                    recent_artifacts: &self.recent_artifacts,
+                    chart_snapshot,
+                    stepper_scroll_handle: &self.agent_stepper_scroll_handle,
+                },
+                AgentStageActions {
+                    on_select_step: std::rc::Rc::new(Box::new(move |step_id, cx| {
+                        e_st_step.update(cx, |ws, cx| {
+                            if ws.agent_stage.select_step(&step_id) {
+                                ws.scroll_stepper_to_active();
+                                if let Some(aid) =
+                                    ws.agent_stage.active_artifact_id().map(str::to_string)
+                                    && ws.agent_stage.needs_artifact_load(&aid)
+                                {
+                                    let hint = ws.lookup_artifact_title_hint(&aid);
+                                    ws.load_stage_artifact(aid, hint, false, cx);
+                                }
+                                cx.notify();
+                            }
+                        });
+                    })),
+                    on_resume_live: Box::new(move |cx| {
+                        e_st_live.update(cx, |ws, cx| {
+                            ws.agent_stage.resume_live();
+                            ws.scroll_stepper_to_active();
+                            if let Some(aid) =
+                                ws.agent_stage.active_artifact_id().map(str::to_string)
+                                && ws.agent_stage.needs_artifact_load(&aid)
+                            {
+                                let hint = ws.lookup_artifact_title_hint(&aid);
+                                ws.load_stage_artifact(aid, hint, false, cx);
+                            }
+                            cx.notify();
+                        });
+                    }),
+                    on_open_in_terminal: Some(std::rc::Rc::new(Box::new(
+                        move |target, window, cx| {
+                            e_st_term.update(cx, |ws, cx| {
+                                let artifact_to_open = ws.agent_stage.active_step().and_then(|s| {
+                                    if let AgentStageKind::Artifact { artifact_id, .. } = &s.kind {
+                                        Some(artifact_id.clone())
+                                    } else {
+                                        None
+                                    }
+                                });
+                                ws.set_agent_view_mode(false, cx);
+                                ws.show_layout_popover = false;
+                                if let Some(aid) = artifact_to_open {
+                                    ws.open_artifact(aid, window, cx);
+                                } else {
+                                    ws.open_stock_tab(target, Some(StockSubTab::Chart), window, cx);
+                                }
+                            });
+                        },
+                    ))),
+                    on_open_artifact: std::rc::Rc::new(Box::new(
+                        move |aid, title, kind, sym, cx| {
+                            e_st_art.update(cx, |ws, cx| {
+                                ws.focus_and_load_stage_artifact(aid, title, kind, sym, cx);
+                            });
+                        },
+                    )),
+                    on_retry_artifact: std::rc::Rc::new(Box::new(move |aid, cx| {
+                        e_st_retry_art.update(cx, |ws, cx| {
+                            let hint = ws.lookup_artifact_title_hint(&aid);
+                            ws.load_stage_artifact(aid, hint, true, cx);
+                        });
+                    })),
+                    on_select_session: std::rc::Rc::new(Box::new(move |sid, cx| {
+                        e_st_session.update(cx, |ws, cx| {
+                            ws.restore_history_session(sid, cx);
+                        });
+                    })),
+                    on_trigger_skill: std::rc::Rc::new(Box::new(move |skill_id, prompt, cx| {
+                        e_st_skill.update(cx, |ws, cx| {
+                            ws.trigger_agent_prompt(prompt, Some(skill_id), cx);
+                        });
+                    })),
+                    on_tool_json_action: std::rc::Rc::new(Box::new(
+                        move |step_id, action, cx| {
+                            e_st_tool_json.update(cx, |ws, cx| {
+                                if ws.agent_stage.handle_tool_json_action(&step_id, action) {
+                                    cx.notify();
+                                }
+                            });
+                        },
+                    )),
+                    on_tool_args_json_action: std::rc::Rc::new(Box::new(
+                        move |step_id, action, cx| {
+                            e_st_tool_args_json.update(cx, |ws, cx| {
+                                if ws
+                                    .agent_stage
+                                    .handle_tool_args_json_action(&step_id, action)
+                                {
+                                    cx.notify();
+                                }
+                            });
+                        },
+                    )),
+                    on_resolve_approval: std::rc::Rc::new(Box::new(move |aid, decision, cx| {
+                        e_st_ap.update(cx, |ws, cx| {
+                            ws.resolve_pending_approval(aid, decision, cx);
+                        });
+                    })),
+                    artifact_actions: artifact_view::ArtifactViewActions {
+                        on_select_evidence: std::rc::Rc::new(Box::new(move |ev_id, cx| {
+                            e_av_sel_ev.update(cx, |ws, cx| {
+                                ws.agent_stage.select_artifact_evidence(ev_id);
+                                cx.notify();
+                            });
+                        })),
+                        on_explain_evidence: std::rc::Rc::new(Box::new(
+                            move |ev_id, force, cx| {
+                                e_av_exp_ev.update(cx, |ws, cx| {
+                                    ws.explain_stage_evidence(ev_id, force, cx);
+                                });
+                            },
+                        )),
+                        on_batch_explain: Box::new(move |cx| {
+                            e_av_batch.update(cx, |ws, cx| {
+                                ws.batch_explain_stage_evidences(cx);
+                            });
+                        }),
+                        on_jump_to_source: std::rc::Rc::new(Box::new(
+                            move |sym, endpoint, window, cx| {
+                                e_av_jump.update(cx, |ws, cx| {
+                                    ws.set_agent_view_mode(false, cx);
+                                    ws.jump_to_evidence_source(sym, endpoint, window, cx);
+                                });
+                            },
+                        )),
+                        on_export_markdown: Box::new(move |cx| {
+                            e_av_export.update(cx, |ws, cx| {
+                                ws.export_stage_artifact_markdown(cx);
+                            });
+                        }),
+                        on_ask_agent: std::rc::Rc::new(Box::new(move |prompt, cx| {
+                            e_av_ask.update(cx, |ws, cx| {
+                                ws.trigger_agent_prompt(prompt, None, cx);
+                            });
+                        })),
+                        on_json_action: std::rc::Rc::new(Box::new(move |action, cx| {
+                            e_av_json.update(cx, |ws, cx| {
+                                ws.agent_stage.handle_artifact_json_action(action);
+                                cx.notify();
+                            });
+                        })),
+                        on_series_hover: std::rc::Rc::new(Box::new(move |ev, cx| {
+                            e_av_hover.update(cx, |ws, cx| {
+                                if ws.agent_stage.handle_artifact_series_hover(ev) {
+                                    cx.notify();
+                                }
+                            });
+                        })),
+                        on_select_supporting: std::rc::Rc::new(Box::new(move |sup_id, cx| {
+                            e_av_sup.update(cx, |ws, cx| {
+                                ws.agent_stage.select_artifact_supporting(sup_id);
+                                cx.notify();
+                            });
+                        })),
+                        on_select_sub_tab: std::rc::Rc::new(Box::new(move |tab, cx| {
+                            e_av_subtab.update(cx, |ws, cx| {
+                                ws.agent_stage.set_artifact_sub_tab(tab);
+                                cx.notify();
+                            });
+                        })),
+                    },
+                },
+            );
+
+            div()
+                .size_full()
+                .min_h_0()
+                .overflow_hidden()
+                .flex()
+                .child(
+                    div()
+                        .w(px(self.agent_view_chat_width))
+                        .flex_shrink_0()
+                        .h_full()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .bg(theme::bg_root())
+                        .child(agent_panel_inner),
+                )
+                .child(split_resize_handle)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .bg(theme::bg_root())
+                        .child(stage_el),
+                )
+        } else {
+            let right_panel_el = theme::sidebar_transition(
+                ("right-sidebar-anim", self.right_sidebar_anim_seq),
+                self.show_agent_panel,
+                self.right_sidebar_anim_seq,
+                self.right_sidebar_width,
+                agent_panel_inner,
+            );
+
+            let left_dragging = self
+                .sidebar_resize_drag
+                .is_some_and(|d| d.side == ActiveResizeSide::Left);
+            let right_dragging = self
+                .sidebar_resize_drag
+                .is_some_and(|d| d.side == ActiveResizeSide::Right);
+
+            let e_drag_left = entity.clone();
+            let left_resize_handle = div()
+                .id("resize-left-sidebar")
+                .w(px(5.0))
+                .h_full()
+                .flex_shrink_0()
+                .cursor_col_resize()
+                .flex()
+                .items_center()
+                .justify_center()
+                .group("left-sash")
+                .tooltip(|window, cx| {
+                    Tooltip::new("左右拖拽调整宽度，双击恢复默认宽度").build(window, cx)
+                })
+                .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, _, cx| {
+                    e_drag_left.update(cx, |ws, cx| {
+                        ws.left_sidebar_anim_seq = 0;
+                        if ev.click_count >= 2 {
+                            ws.left_sidebar_width = LEFT_SIDEBAR_DEFAULT_W;
+                            ws.sidebar_resize_drag = None;
+                        } else {
+                            ws.sidebar_resize_drag = Some(SidebarResizeDrag {
+                                side: ActiveResizeSide::Left,
+                                start_mouse_x: f32::from(ev.position.x),
+                                start_width: ws.left_sidebar_width,
+                            });
+                        }
+                        cx.notify();
+                    });
+                })
+                .child(
+                    div()
+                        .w(px(2.0))
+                        .h_full()
+                        .bg(if left_dragging {
+                            theme::border_focus()
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
+                        .group_hover("left-sash", |s| s.bg(theme::border_focus())),
+                );
+
+            let e_drag_right = entity.clone();
+            let right_resize_handle = div()
+                .id("resize-right-sidebar")
+                .w(px(5.0))
+                .h_full()
+                .flex_shrink_0()
+                .cursor_col_resize()
+                .flex()
+                .items_center()
+                .justify_center()
+                .group("right-sash")
+                .tooltip(|window, cx| {
+                    Tooltip::new("左右拖拽调整宽度，双击恢复默认宽度").build(window, cx)
+                })
+                .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, _, cx| {
+                    e_drag_right.update(cx, |ws, cx| {
+                        ws.right_sidebar_anim_seq = 0;
+                        if ev.click_count >= 2 {
+                            ws.right_sidebar_width = RIGHT_SIDEBAR_DEFAULT_W;
+                            ws.sidebar_resize_drag = None;
+                        } else {
+                            ws.sidebar_resize_drag = Some(SidebarResizeDrag {
+                                side: ActiveResizeSide::Right,
+                                start_mouse_x: f32::from(ev.position.x),
+                                start_width: ws.right_sidebar_width,
+                            });
+                        }
+                        cx.notify();
+                    });
+                })
+                .child(
+                    div()
+                        .w(px(2.0))
+                        .h_full()
+                        .bg(if right_dragging {
+                            theme::border_focus()
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
+                        .group_hover("right-sash", |s| s.bg(theme::border_focus())),
+                );
+
+            let mut row = div()
+                .size_full()
+                .min_h_0()
+                .overflow_hidden()
+                .flex()
+                .child(left_sidebar_el);
+            if self.show_left_sidebar {
+                row = row.child(left_resize_handle);
+            }
+            row = row.child(center_pane);
+            if self.show_agent_panel {
+                row = row.child(right_resize_handle);
+            }
+            row.child(right_panel_el)
+        };
 
         let mut workspace_shell = div()
             .relative()
             .flex_1()
             .min_h_0()
             .overflow_hidden()
-            .child(workspace_row);
-        if self.show_layout_popover || self.show_kernel_popover {
+            .child(theme::mode_switch_transition(
+                ("workspace-mode-anim", self.agent_view_anim_seq),
+                self.agent_view_anim_seq,
+                workspace_row,
+            ));
+        if (!self.agent_view_mode && self.show_layout_popover) || self.show_kernel_popover {
             let e_dismiss = entity.clone();
             workspace_shell = workspace_shell.child(
                 div()
@@ -3679,8 +4718,8 @@ impl Render for FolioWorkspace {
                     }),
             );
         }
-        if self.show_layout_popover {
-            workspace_shell = workspace_shell.child(self.render_layout_popover(&entity));
+        if !self.agent_view_mode && self.show_layout_popover {
+            workspace_shell = workspace_shell.child(self.render_layout_popover(&entity, cx));
         }
 
         let e_esc = entity.clone();
@@ -3747,6 +4786,18 @@ impl Render for FolioWorkspace {
                                 cx.notify();
                             }
                         }
+                        ActiveResizeSide::AgentViewSplit => {
+                            let max_w = AGENT_VIEW_CHAT_MAX_W.min(
+                                (win_w - AGENT_STAGE_MIN_W - 5.0).max(AGENT_VIEW_CHAT_MIN_W),
+                            );
+                            let next = (drag.start_width + dx)
+                                .round()
+                                .clamp(AGENT_VIEW_CHAT_MIN_W, max_w);
+                            if (ws.agent_view_chat_width - next).abs() >= 2.0 {
+                                ws.agent_view_chat_width = next;
+                                cx.notify();
+                            }
+                        }
                     }
                 });
             })
@@ -3769,13 +4820,18 @@ impl Render for FolioWorkspace {
                         } else if ws.show_model_picker {
                             ws.show_model_picker = false;
                             cx.notify();
+                        } else if ws.show_usage_popover {
+                            ws.show_usage_popover = false;
+                            cx.notify();
                         } else if ws.show_history_drawer {
                             ws.show_history_drawer = false;
                             cx.notify();
-                        } else if let Some(fin_panel) =
-                            ws.open_panels.get(&TabKey::Financials).cloned()
+                        } else if let Some(stock_panel) = ws
+                            .open_panels
+                            .get(&TabKey::Stock(ws.active_symbol.clone()))
+                            .cloned()
                         {
-                            fin_panel.update(cx, |panel, cx| {
+                            stock_panel.update(cx, |panel, cx| {
                                 panel.clear_inspected_cell(cx);
                             });
                         }
@@ -3846,13 +4902,539 @@ impl FolioWorkspace {
             (!parts.is_empty()).then(|| parts.join(" · "))
         });
 
+        let active_model_short = self
+            .active_llm_cfg
+            .as_ref()
+            .map(|c| c.model.as_str())
+            .unwrap_or("folio-mock-analyst-v1")
+            .to_string();
+        let agent_center_title = self
+            .agent_stage
+            .session_title
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.agent_plan
+                    .as_ref()
+                    .map(|p| p.goal.as_str())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or("Agent 工作台")
+            .to_string();
+        let agent_step_badge = self
+            .agent_stage
+            .active_step()
+            .map(|step| format!("步骤 {} · {}", step.index, step.short_label));
+
         let e_left = entity.clone();
         let e_views = entity.clone();
         let e_refresh = entity.clone();
         let e_theme = entity.clone();
         let e_settings = entity.clone();
         let e_agent = entity.clone();
-        let settings_open = self.visible_panel_keys.contains_key(&TabKey::Settings);
+        let e_mode_switch = entity.clone();
+        let settings_open =
+            !self.agent_view_mode && self.visible_panel_keys.contains_key(&TabKey::Settings);
+
+        let left_group = if self.agent_view_mode {
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap_2p5()
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme::text_primary())
+                                .child("Folio"),
+                        ),
+                )
+                .child(
+                    div()
+                        .px_2p5()
+                        .py_1()
+                        .rounded_lg()
+                        .bg(theme::bg_surface())
+                        .border_1()
+                        .border_color(theme::border_subtle())
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_xs()
+                        .child(if self.agent_running {
+                            Spinner::new()
+                                .with_size(Size::XSmall)
+                                .color(theme::accent_text())
+                                .into_any_element()
+                        } else {
+                            theme::icon_xs(IconName::Cpu, theme::accent_text()).into_any_element()
+                        })
+                        .child(
+                            div()
+                                .max_w(px(220.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .font_family(theme::mono_font())
+                                .text_color(theme::text_secondary())
+                                .truncate()
+                                .child(active_model_short),
+                        ),
+                )
+        } else {
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap_2p5()
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                })
+                .child(
+                    div()
+                        .id("top-toggle-left")
+                        .size(px(28.0))
+                        .rounded_lg()
+                        .cursor_pointer()
+                        .bg(if self.show_left_sidebar {
+                            theme::accent_bg()
+                        } else {
+                            theme::bg_surface()
+                        })
+                        .border_1()
+                        .border_color(if self.show_left_sidebar {
+                            theme::border_focus()
+                        } else {
+                            theme::border_subtle()
+                        })
+                        .hover(|s| s.bg(theme::bg_hover()))
+                        .active(|s| s.bg(theme::bg_active_tab()))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_click(move |_, _, cx| {
+                            e_left.update(cx, |ws, cx| {
+                                ws.show_left_sidebar = !ws.show_left_sidebar;
+                                ws.left_sidebar_anim_seq =
+                                    ws.left_sidebar_anim_seq.wrapping_add(1).max(1);
+                                cx.notify();
+                            });
+                        })
+                        .tooltip(|window, cx| {
+                            Tooltip::new("展开或收起左侧自选股与研究产物栏").build(window, cx)
+                        })
+                        .child(theme::panel_left_icon(
+                            self.show_left_sidebar,
+                            14.0,
+                            if self.show_left_sidebar {
+                                theme::accent_text()
+                            } else {
+                                theme::text_secondary()
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme::text_primary())
+                                .child("Folio"),
+                        ),
+                )
+                .child(
+                    div()
+                        .px_2p5()
+                        .py_1()
+                        .rounded_lg()
+                        .bg(theme::bg_surface())
+                        .border_1()
+                        .border_color(theme::border_subtle())
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_xs()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_family(theme::mono_font())
+                                .text_color(theme::text_primary())
+                                .child(self.active_symbol.clone()),
+                        )
+                        .child(
+                            div()
+                                .whitespace_nowrap()
+                                .px_1p5()
+                                .py(px(1.0))
+                                .rounded_full()
+                                .bg(theme::accent_bg())
+                                .text_color(theme::accent_text())
+                                .child(market_badge),
+                        )
+                        .when(is_mock, |el| {
+                            el.child(
+                                div()
+                                    .whitespace_nowrap()
+                                    .px_1p5()
+                                    .py(px(1.0))
+                                    .rounded_full()
+                                    .bg(theme::bg_elevated())
+                                    .text_color(theme::text_muted())
+                                    .child("演示"),
+                            )
+                        }),
+                )
+        };
+
+        let center_group = if self.agent_view_mode {
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text_primary())
+                        .truncate()
+                        .child(agent_center_title),
+                )
+                .when_some(agent_step_badge, |el, badge| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .px_2()
+                            .py(px(2.0))
+                            .rounded_full()
+                            .bg(theme::accent_bg())
+                            .border_1()
+                            .border_color(theme::border_subtle())
+                            .text_xs()
+                            .font_family(theme::mono_font())
+                            .text_color(theme::accent_text())
+                            .child(badge),
+                    )
+                })
+        } else {
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .flex()
+                .items_baseline()
+                .justify_center()
+                .gap_2()
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_base()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme::text_primary())
+                        .truncate()
+                        .child(center_company),
+                )
+                .when_some(center_meta, |el, meta| {
+                    el.child(
+                        div()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .truncate()
+                            .child(meta),
+                    )
+                })
+        };
+
+        let mut right_group = div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                cx.stop_propagation();
+                window.prevent_default();
+            });
+
+        if !self.agent_view_mode {
+            right_group = right_group
+                .child(
+                    div()
+                        .id("top-views-popover")
+                        .whitespace_nowrap()
+                        .px_2p5()
+                        .py_1()
+                        .rounded_lg()
+                        .cursor_pointer()
+                        .bg(if self.show_layout_popover {
+                            theme::accent_bg()
+                        } else {
+                            theme::bg_surface()
+                        })
+                        .border_1()
+                        .border_color(if self.show_layout_popover {
+                            theme::border_focus()
+                        } else {
+                            theme::border_subtle()
+                        })
+                        .hover(|s| s.bg(theme::bg_hover()).border_color(theme::border_strong()))
+                        .active(|s| s.bg(theme::bg_active_tab()))
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_xs()
+                        .text_color(if self.show_layout_popover {
+                            theme::accent_text()
+                        } else {
+                            theme::text_secondary()
+                        })
+                        .on_click(move |_, _, cx| {
+                            e_views.update(cx, |ws, cx| {
+                                ws.show_layout_popover = !ws.show_layout_popover;
+                                if ws.show_layout_popover {
+                                    ws.show_kernel_popover = false;
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .tooltip(|window, cx| {
+                            Tooltip::new("打开工作区视图与分屏布局管理").build(window, cx)
+                        })
+                        .child(theme::icon_xs(
+                            IconName::LayoutGrid,
+                            if self.show_layout_popover {
+                                theme::accent_text()
+                            } else {
+                                theme::text_secondary()
+                            },
+                        ))
+                        .child("视图"),
+                )
+                .child(
+                    div()
+                        .id("top-refresh-data")
+                        .whitespace_nowrap()
+                        .px_2p5()
+                        .py_1()
+                        .rounded_lg()
+                        .cursor_pointer()
+                        .bg(theme::bg_surface())
+                        .border_1()
+                        .border_color(theme::border_subtle())
+                        .hover(|s| s.bg(theme::bg_hover()).border_color(theme::border_strong()))
+                        .active(|s| s.bg(theme::bg_active_tab()))
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_xs()
+                        .text_color(theme::text_secondary())
+                        .on_click(move |_, _, cx| {
+                            e_refresh.update(cx, |ws, cx| {
+                                ws.force_refresh_active_and_watchlist(cx);
+                            });
+                        })
+                        .tooltip(|window, cx| {
+                            Tooltip::new("强制刷新当前标的与自选股最新行情，并增量同步 K 线")
+                                .build(window, cx)
+                        })
+                        .child(theme::icon_xs(IconName::RefreshCw, theme::text_secondary()))
+                        .child("刷新"),
+                );
+        }
+
+        right_group = right_group
+            .child(
+                div()
+                    .id("top-toggle-theme")
+                    .whitespace_nowrap()
+                    .px_2()
+                    .py_1()
+                    .rounded_lg()
+                    .cursor_pointer()
+                    .bg(theme::bg_surface())
+                    .border_1()
+                    .border_color(theme::border_subtle())
+                    .hover(|s| s.bg(theme::bg_hover()).border_color(theme::border_strong()))
+                    .active(|s| s.bg(theme::bg_active_tab()))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_xs()
+                    .text_color(theme::text_secondary())
+                    .on_click(move |_, _, cx| {
+                        e_theme.update(cx, |_, cx| {
+                            theme::toggle_theme_mode(cx);
+                            cx.notify();
+                        });
+                    })
+                    .tooltip(|window, cx| {
+                        Tooltip::new("切换深色终端主题与浅色研报主题").build(window, cx)
+                    })
+                    .child(theme::icon_xs(
+                        if is_dark {
+                            IconName::Sun
+                        } else {
+                            IconName::Moon
+                        },
+                        theme::text_secondary(),
+                    ))
+                    .child(if is_dark { "浅色" } else { "暗色" }),
+            )
+            .child(
+                div()
+                    .id("top-settings-btn")
+                    .whitespace_nowrap()
+                    .px_2p5()
+                    .py_1()
+                    .rounded_lg()
+                    .cursor_pointer()
+                    .bg(if settings_open {
+                        theme::accent_bg()
+                    } else {
+                        theme::bg_surface()
+                    })
+                    .border_1()
+                    .border_color(if settings_open {
+                        theme::border_focus()
+                    } else {
+                        theme::border_subtle()
+                    })
+                    .hover(|s| s.bg(theme::bg_hover()))
+                    .active(|s| s.bg(theme::bg_active_tab()))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_xs()
+                    .text_color(if settings_open {
+                        theme::accent_text()
+                    } else {
+                        theme::text_secondary()
+                    })
+                    .on_click(move |_, window, cx| {
+                        e_settings.update(cx, |ws, cx| {
+                            ws.set_agent_view_mode(false, cx);
+                            ws.open_settings(None, window, cx);
+                        });
+                    })
+                    .tooltip(|window, cx| {
+                        Tooltip::new("打开数据源、模型供应商、Python 沙箱与本地缓存设置")
+                            .build(window, cx)
+                    })
+                    .child(theme::icon_xs(
+                        IconName::Settings,
+                        if settings_open {
+                            theme::accent_text()
+                        } else {
+                            theme::text_secondary()
+                        },
+                    ))
+                    .child("设置"),
+            );
+
+        if !self.agent_view_mode {
+            right_group = right_group.child(
+                div()
+                    .id("top-toggle-agent")
+                    .whitespace_nowrap()
+                    .px_2p5()
+                    .py_1()
+                    .rounded_lg()
+                    .cursor_pointer()
+                    .bg(if self.show_agent_panel {
+                        theme::accent_bg()
+                    } else {
+                        theme::bg_surface()
+                    })
+                    .border_1()
+                    .border_color(if self.show_agent_panel {
+                        theme::border_focus()
+                    } else {
+                        theme::border_subtle()
+                    })
+                    .hover(|s| s.bg(theme::bg_hover()))
+                    .active(|s| s.bg(theme::bg_active_tab()))
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_xs()
+                    .text_color(if self.show_agent_panel {
+                        theme::accent_text()
+                    } else {
+                        theme::text_secondary()
+                    })
+                    .on_click(move |_, _, cx| {
+                        e_agent.update(cx, |ws, cx| {
+                            ws.show_agent_panel = !ws.show_agent_panel;
+                            ws.right_sidebar_anim_seq =
+                                ws.right_sidebar_anim_seq.wrapping_add(1).max(1);
+                            cx.notify();
+                        });
+                    })
+                    .tooltip(|window, cx| {
+                        Tooltip::new("展开或收起右侧 Folio 投研智能体面板").build(window, cx)
+                    })
+                    .child(if self.agent_running {
+                        Spinner::new()
+                            .with_size(Size::XSmall)
+                            .color(theme::accent_text())
+                            .into_any_element()
+                    } else {
+                        theme::panel_right_icon(
+                            self.show_agent_panel,
+                            12.0,
+                            if self.show_agent_panel {
+                                theme::accent_text()
+                            } else {
+                                theme::text_secondary()
+                            },
+                        )
+                        .into_any_element()
+                    })
+                    .child("智能体"),
+            );
+        }
+
+        right_group = right_group
+            .child(
+                div()
+                    .w(px(1.0))
+                    .h(px(16.0))
+                    .mx_0p5()
+                    .flex_shrink_0()
+                    .bg(theme::border_subtle()),
+            )
+            .child(
+                Switch::new("top-agent-view-switch")
+                    .small()
+                    .checked(self.agent_view_mode)
+                    .color(theme::accent_primary())
+                    .label("Agent 视图")
+                    .label_side(Side::Left)
+                    .tooltip("切换行情终端视图与全宽 Agent 对话工作台视图")
+                    .on_click(move |checked, _, cx| {
+                        let enabled = *checked;
+                        e_mode_switch.update(cx, |ws, cx| {
+                            ws.set_agent_view_mode(enabled, cx);
+                        });
+                    }),
+            );
 
         div()
             .w_full()
@@ -3864,389 +5446,9 @@ impl FolioWorkspace {
             .items_center()
             .justify_between()
             .gap_3()
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap_2p5()
-                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                        cx.stop_propagation();
-                        window.prevent_default();
-                    })
-                    .child(
-                        div()
-                            .id("top-toggle-left")
-                            .size(px(28.0))
-                            .rounded_lg()
-                            .cursor_pointer()
-                            .bg(if self.show_left_sidebar {
-                                theme::accent_bg()
-                            } else {
-                                theme::bg_surface()
-                            })
-                            .border_1()
-                            .border_color(if self.show_left_sidebar {
-                                theme::border_focus()
-                            } else {
-                                theme::border_subtle()
-                            })
-                            .hover(|s| s.bg(theme::bg_hover()))
-                            .active(|s| s.bg(theme::bg_active_tab()))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_click(move |_, _, cx| {
-                                e_left.update(cx, |ws, cx| {
-                                    ws.show_left_sidebar = !ws.show_left_sidebar;
-                                    ws.left_sidebar_anim_seq =
-                                        ws.left_sidebar_anim_seq.wrapping_add(1).max(1);
-                                    cx.notify();
-                                });
-                            })
-                            .tooltip(|window, cx| {
-                                Tooltip::new("展开或收起左侧自选股与研究产物栏").build(window, cx)
-                            })
-                            .child(theme::icon_sm(
-                                IconName::PanelLeft,
-                                if self.show_left_sidebar {
-                                    theme::accent_text()
-                                } else {
-                                    theme::text_secondary()
-                                },
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .w(px(2.5))
-                                    .h(px(16.0))
-                                    .rounded_full()
-                                    .bg(theme::accent_primary()),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(theme::text_primary())
-                                    .child("Folio"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .px_2p5()
-                            .py_1()
-                            .rounded_lg()
-                            .bg(theme::bg_surface())
-                            .border_1()
-                            .border_color(theme::border_subtle())
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .text_xs()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .font_family(theme::mono_font())
-                                    .text_color(theme::text_primary())
-                                    .child(self.active_symbol.clone()),
-                            )
-                            .child(
-                                div()
-                                    .whitespace_nowrap()
-                                    .px_1p5()
-                                    .py(px(1.0))
-                                    .rounded_full()
-                                    .bg(theme::accent_bg())
-                                    .text_color(theme::accent_text())
-                                    .child(market_badge),
-                            )
-                            .when(is_mock, |el| {
-                                el.child(
-                                    div()
-                                        .whitespace_nowrap()
-                                        .px_1p5()
-                                        .py(px(1.0))
-                                        .rounded_full()
-                                        .bg(theme::bg_elevated())
-                                        .text_color(theme::text_muted())
-                                        .child("演示"),
-                                )
-                            }),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .flex()
-                    .items_baseline()
-                    .justify_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .text_base()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme::text_primary())
-                            .truncate()
-                            .child(center_company),
-                    )
-                    .when_some(center_meta, |el, meta| {
-                        el.child(
-                            div()
-                                .min_w_0()
-                                .text_xs()
-                                .text_color(theme::text_muted())
-                                .truncate()
-                                .child(meta),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                        cx.stop_propagation();
-                        window.prevent_default();
-                    })
-                    .child(
-                        div()
-                            .id("top-views-popover")
-                            .whitespace_nowrap()
-                            .px_2p5()
-                            .py_1()
-                            .rounded_lg()
-                            .cursor_pointer()
-                            .bg(if self.show_layout_popover {
-                                theme::accent_bg()
-                            } else {
-                                theme::bg_surface()
-                            })
-                            .border_1()
-                            .border_color(if self.show_layout_popover {
-                                theme::border_focus()
-                            } else {
-                                theme::border_subtle()
-                            })
-                            .hover(|s| s.bg(theme::bg_hover()).border_color(theme::border_strong()))
-                            .active(|s| s.bg(theme::bg_active_tab()))
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .text_xs()
-                            .text_color(if self.show_layout_popover {
-                                theme::accent_text()
-                            } else {
-                                theme::text_secondary()
-                            })
-                            .on_click(move |_, _, cx| {
-                                e_views.update(cx, |ws, cx| {
-                                    ws.show_layout_popover = !ws.show_layout_popover;
-                                    if ws.show_layout_popover {
-                                        ws.show_kernel_popover = false;
-                                    }
-                                    cx.notify();
-                                });
-                            })
-                            .tooltip(|window, cx| {
-                                Tooltip::new("打开工作区视图与分屏布局管理").build(window, cx)
-                            })
-                            .child(theme::icon_xs(
-                                IconName::LayoutGrid,
-                                if self.show_layout_popover {
-                                    theme::accent_text()
-                                } else {
-                                    theme::text_secondary()
-                                },
-                            ))
-                            .child("视图"),
-                    )
-                    .child(
-                        div()
-                            .id("top-refresh-data")
-                            .whitespace_nowrap()
-                            .px_2p5()
-                            .py_1()
-                            .rounded_lg()
-                            .cursor_pointer()
-                            .bg(theme::bg_surface())
-                            .border_1()
-                            .border_color(theme::border_subtle())
-                            .hover(|s| s.bg(theme::bg_hover()).border_color(theme::border_strong()))
-                            .active(|s| s.bg(theme::bg_active_tab()))
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .text_xs()
-                            .text_color(theme::text_secondary())
-                            .on_click(move |_, _, cx| {
-                                e_refresh.update(cx, |ws, cx| {
-                                    ws.force_refresh_active_and_watchlist(cx);
-                                });
-                            })
-                            .tooltip(|window, cx| {
-                                Tooltip::new("强制刷新当前标的与自选股最新行情，并增量同步 K 线")
-                                    .build(window, cx)
-                            })
-                            .child(theme::icon_xs(IconName::RefreshCw, theme::text_secondary()))
-                            .child("刷新"),
-                    )
-                    .child(
-                        div()
-                            .id("top-toggle-theme")
-                            .whitespace_nowrap()
-                            .px_2()
-                            .py_1()
-                            .rounded_lg()
-                            .cursor_pointer()
-                            .bg(theme::bg_surface())
-                            .border_1()
-                            .border_color(theme::border_subtle())
-                            .hover(|s| s.bg(theme::bg_hover()).border_color(theme::border_strong()))
-                            .active(|s| s.bg(theme::bg_active_tab()))
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .text_xs()
-                            .text_color(theme::text_secondary())
-                            .on_click(move |_, _, cx| {
-                                e_theme.update(cx, |_, cx| {
-                                    theme::toggle_theme_mode(cx);
-                                    cx.notify();
-                                });
-                            })
-                            .tooltip(|window, cx| {
-                                Tooltip::new("切换深色终端主题与浅色研报主题").build(window, cx)
-                            })
-                            .child(theme::icon_xs(
-                                if is_dark {
-                                    IconName::Sun
-                                } else {
-                                    IconName::Moon
-                                },
-                                theme::text_secondary(),
-                            ))
-                            .child(if is_dark { "浅色" } else { "暗色" }),
-                    )
-                    .child(
-                        div()
-                            .id("top-settings-btn")
-                            .whitespace_nowrap()
-                            .px_2p5()
-                            .py_1()
-                            .rounded_lg()
-                            .cursor_pointer()
-                            .bg(if settings_open {
-                                theme::accent_bg()
-                            } else {
-                                theme::bg_surface()
-                            })
-                            .border_1()
-                            .border_color(if settings_open {
-                                theme::border_focus()
-                            } else {
-                                theme::border_subtle()
-                            })
-                            .hover(|s| s.bg(theme::bg_hover()))
-                            .active(|s| s.bg(theme::bg_active_tab()))
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .text_xs()
-                            .text_color(if settings_open {
-                                theme::accent_text()
-                            } else {
-                                theme::text_secondary()
-                            })
-                            .on_click(move |_, window, cx| {
-                                e_settings.update(cx, |ws, cx| {
-                                    ws.open_settings(None, window, cx);
-                                });
-                            })
-                            .tooltip(|window, cx| {
-                                Tooltip::new("打开数据源、模型供应商、Python 沙箱与本地缓存设置")
-                                    .build(window, cx)
-                            })
-                            .child(theme::icon_xs(
-                                IconName::Settings,
-                                if settings_open {
-                                    theme::accent_text()
-                                } else {
-                                    theme::text_secondary()
-                                },
-                            ))
-                            .child("设置"),
-                    )
-                    .child(
-                        div()
-                            .id("top-toggle-agent")
-                            .whitespace_nowrap()
-                            .px_2p5()
-                            .py_1()
-                            .rounded_lg()
-                            .cursor_pointer()
-                            .bg(if self.show_agent_panel {
-                                theme::accent_bg()
-                            } else {
-                                theme::bg_surface()
-                            })
-                            .border_1()
-                            .border_color(if self.show_agent_panel {
-                                theme::border_focus()
-                            } else {
-                                theme::border_subtle()
-                            })
-                            .hover(|s| s.bg(theme::bg_hover()))
-                            .active(|s| s.bg(theme::bg_active_tab()))
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .text_xs()
-                            .text_color(if self.show_agent_panel {
-                                theme::accent_text()
-                            } else {
-                                theme::text_secondary()
-                            })
-                            .on_click(move |_, _, cx| {
-                                e_agent.update(cx, |ws, cx| {
-                                    ws.show_agent_panel = !ws.show_agent_panel;
-                                    ws.right_sidebar_anim_seq =
-                                        ws.right_sidebar_anim_seq.wrapping_add(1).max(1);
-                                    cx.notify();
-                                });
-                            })
-                            .tooltip(|window, cx| {
-                                Tooltip::new("展开或收起右侧 Folio 投研智能体面板")
-                                    .build(window, cx)
-                            })
-                            .child(if self.agent_running {
-                                Spinner::new()
-                                    .with_size(Size::XSmall)
-                                    .color(theme::accent_text())
-                                    .into_any_element()
-                            } else {
-                                theme::icon_xs(
-                                    IconName::PanelRight,
-                                    if self.show_agent_panel {
-                                        theme::accent_text()
-                                    } else {
-                                        theme::text_secondary()
-                                    },
-                                )
-                                .into_any_element()
-                            })
-                            .child("智能体"),
-                    ),
-            )
+            .child(left_group)
+            .child(center_group)
+            .child(right_group)
     }
 
     fn render_left_sidebar(&self, entity: &Entity<Self>) -> impl IntoElement + use<> {
@@ -4282,7 +5484,7 @@ impl FolioWorkspace {
                                 .id("seg-watchlist")
                                 .flex_1()
                                 .py_1()
-                                .rounded_full()
+                                .rounded_md()
                                 .cursor_pointer()
                                 .font_weight(if is_wl {
                                     FontWeight::SEMIBOLD
@@ -4333,7 +5535,7 @@ impl FolioWorkspace {
                                 .id("seg-research")
                                 .flex_1()
                                 .py_1()
-                                .rounded_full()
+                                .rounded_md()
                                 .cursor_pointer()
                                 .font_weight(if !is_wl {
                                     FontWeight::SEMIBOLD
@@ -4377,7 +5579,7 @@ impl FolioWorkspace {
                                         theme::text_muted()
                                     },
                                 ))
-                                .child(format!("产物 ({})", self.recent_artifacts.len())),
+                                .child(format!("报告 ({})", self.report_bundles.len())),
                         ),
                 ),
         );
@@ -4708,6 +5910,15 @@ impl FolioWorkspace {
                         }),
                 );
             } else {
+                let mut wl_list = div()
+                    .w_full()
+                    .min_w_0()
+                    .px_2()
+                    .py_1p5()
+                    .pr(px(theme::SCROLLBAR_GUTTER_PX))
+                    .flex()
+                    .flex_col()
+                    .gap_1();
                 for (idx, item) in filtered_watchlist {
                     let is_active = item.symbol == self.active_symbol;
                     let quote = self.quotes.get(&item.symbol);
@@ -4734,17 +5945,19 @@ impl FolioWorkspace {
                     let e = entity.clone();
                     let e_del = entity.clone();
 
-                    sidebar_scroll = sidebar_scroll.child(
+                    wl_list = wl_list.child(
                         div()
                             .id(("wl-row", idx))
-                            .pl_2p5()
-                            .pr(px(theme::SCROLLBAR_GUTTER_PX))
+                            .w_full()
+                            .min_w_0()
+                            .px_2p5()
                             .py_2()
+                            .rounded_lg()
                             .cursor_pointer()
                             .bg(if is_active {
                                 theme::accent_bg()
                             } else {
-                                theme::bg_sidebar()
+                                theme::bg_surface()
                             })
                             .border_1()
                             .border_color(if is_active {
@@ -4752,11 +5965,16 @@ impl FolioWorkspace {
                             } else {
                                 theme::border_subtle()
                             })
-                            .hover(|s| {
+                            .hover(move |s| {
                                 s.bg(if is_active {
                                     theme::accent_bg()
                                 } else {
                                     theme::bg_hover()
+                                })
+                                .border_color(if is_active {
+                                    theme::border_focus()
+                                } else {
+                                    theme::border_strong()
                                 })
                             })
                             .active(|s| s.bg(theme::bg_active_tab()))
@@ -4899,6 +6117,7 @@ impl FolioWorkspace {
                             }),
                     );
                 }
+                sidebar_scroll = sidebar_scroll.child(wl_list);
 
                 if !quick_syms.is_empty() {
                     let missing_syms: Vec<String> = quick_syms
@@ -4951,11 +6170,11 @@ impl FolioWorkspace {
                 .bg(theme::bg_surface())
                 .border_1()
                 .border_color(theme::border_subtle())
-                .overflow_hidden()
                 .flex()
                 .flex_col()
                 .child(
                     div()
+                        .rounded_t_lg()
                         .px_2p5()
                         .py_1p5()
                         .border_b_1()
@@ -5003,6 +6222,7 @@ impl FolioWorkspace {
                 files_card = files_card.child(
                     div()
                         .id("sidebar-import-files-empty")
+                        .rounded_b_lg()
                         .px_2p5()
                         .py_2()
                         .cursor_pointer()
@@ -5013,13 +6233,15 @@ impl FolioWorkspace {
                         .on_click(move |_, _, cx| {
                             e_imp_empty.update(cx, |ws, cx| ws.prompt_import_workspace_files(cx));
                         })
-                        .child("拖入窗口或点击选择本地资料 (JSON/CSV/MD)"),
+                        .child("拖入或导入 JSON / CSV / MD 资料"),
                 );
             } else {
+                let shown_files = self.workspace_files.len().min(12);
                 for (f_idx, f) in self.workspace_files.iter().take(12).enumerate() {
                     let fid = f.id.clone();
                     let e_rm = entity.clone();
                     let tip = format!("{} · {}", f.id, f.summary);
+                    let is_last_file = f_idx + 1 == shown_files;
                     files_card = files_card.child(
                         div()
                             .id(("sb-file-row", f_idx))
@@ -5027,7 +6249,8 @@ impl FolioWorkspace {
                             .min_w_0()
                             .px_2p5()
                             .py_1p5()
-                            .when(f_idx + 1 < self.workspace_files.len().min(12), |el| {
+                            .when(is_last_file, |el| el.rounded_b_lg())
+                            .when(!is_last_file, |el| {
                                 el.border_b_1().border_color(theme::border_subtle())
                             })
                             .flex()
@@ -5073,7 +6296,7 @@ impl FolioWorkspace {
             }
             sidebar_scroll = sidebar_scroll.child(files_card);
 
-            if self.recent_artifacts.is_empty() {
+            if self.report_bundles.is_empty() && self.ungrouped_artifacts.is_empty() {
                 sidebar_scroll = sidebar_scroll.child(
                     div()
                         .p_3()
@@ -5089,96 +6312,248 @@ impl FolioWorkspace {
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme::text_primary())
-                                .child("暂无研究产物"),
+                                .child("暂无研究报告"),
                         )
                         .child(div().text_xs().text_color(theme::text_muted()).child(
-                            "在右侧智能体发起深度研究或量化模拟后，生成的可追溯报告会展示在此处。",
+                            "在右侧智能体发起深度研究或量化模拟后，报告与整条证据链会聚合在此处。",
                         )),
                 );
             } else {
-                for (idx, art) in self.recent_artifacts.iter().take(20).enumerate() {
+                for (idx, bundle) in self.report_bundles.iter().take(24).enumerate() {
+                    let art = &bundle.primary;
                     let aid = art.id.clone();
-                    let art_key = TabKey::Artifact(aid.clone());
-                    let is_open = self.visible_panel_keys.contains_key(&art_key)
-                        || self.open_panels.contains_key(&art_key);
-                    let e = entity.clone();
-                    sidebar_scroll = sidebar_scroll.child(
-                        div()
-                            .id(("res-art", idx))
+                    let has_children = !bundle.supporting.is_empty();
+                    let e_open = entity.clone();
+
+                    let meta_summary = if has_children && bundle.evidence_count > 0 {
+                        format!(
+                            "{} 产物 · {} 证据",
+                            bundle.supporting.len(),
+                            bundle.evidence_count
+                        )
+                    } else if has_children {
+                        format!("{} 产物", bundle.supporting.len())
+                    } else if bundle.evidence_count > 0 {
+                        format!("{} 证据", bundle.evidence_count)
+                    } else {
+                        String::new()
+                    };
+
+                    let kind_short = match art.kind.as_str() {
+                        "quant_analysis" => "定量",
+                        "research_report" => "报告",
+                        "valuation_model" => "DCF",
+                        "comparison_table" => "对标",
+                        "chart_spec" => "图表",
+                        "dataset_ref" => "数据",
+                        _ => "产物",
+                    };
+
+                    let card = div()
+                        .id(("res-art", idx))
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .px_2p5()
+                        .py_2()
+                        .rounded_lg()
+                        .cursor_pointer()
+                        .bg(theme::bg_surface())
+                        .border_1()
+                        .border_color(theme::border_subtle())
+                        .hover(|s| s.bg(theme::bg_hover()))
+                        .active(|s| s.bg(theme::bg_active_tab()))
+                        .on_click(move |_, window, cx| {
+                            e_open.update(cx, |ws, cx| {
+                                ws.open_report_with_supporting(aid.clone(), None, window, cx);
+                            });
+                        })
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text_primary())
+                                .truncate()
+                                .child(art.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_1p5()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .child(format!(
+                                            "{} · {kind_short}",
+                                            art.symbol.as_deref().unwrap_or(theme::EMPTY_VALUE),
+                                        )),
+                                )
+                                .when(!meta_summary.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .font_family(theme::mono_font())
+                                            .text_color(theme::accent_text())
+                                            .child(meta_summary),
+                                    )
+                                }),
+                        );
+
+                    sidebar_scroll = sidebar_scroll.child(card);
+                }
+
+                if !self.ungrouped_artifacts.is_empty() {
+                    let e_toggle_raw = entity.clone();
+                    let raw_expanded = self.show_ungrouped_artifacts;
+                    let mut raw_drawer = div()
+                        .w_full()
+                        .min_w_0()
+                        .rounded_lg()
+                        .bg(theme::bg_surface())
+                        .border_1()
+                        .border_color(theme::border_subtle())
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .id("sidebar-ungrouped-toggle")
+                                .w_full()
+                                .rounded_t_lg()
+                                .when(!raw_expanded, |el| el.rounded_b_lg())
+                                .px_2p5()
+                                .py_1p5()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme::bg_hover()))
+                                .on_click(move |_, _, cx| {
+                                    e_toggle_raw.update(cx, |ws, cx| {
+                                        ws.show_ungrouped_artifacts = !ws.show_ungrouped_artifacts;
+                                        cx.notify();
+                                    });
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_1p5()
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .text_color(theme::text_muted())
+                                        .child(theme::icon_xs(
+                                            if raw_expanded {
+                                                IconName::ChevronDown
+                                            } else {
+                                                IconName::ChevronRight
+                                            },
+                                            theme::text_muted(),
+                                        ))
+                                        .child(format!(
+                                            "未归档过程数据 ({})",
+                                            self.ungrouped_artifacts.len()
+                                        )),
+                                ),
+                        );
+
+                    if raw_expanded {
+                        let mut raw_list = div()
                             .w_full()
                             .min_w_0()
-                            .overflow_hidden()
-                            .px_2p5()
-                            .py_2()
-                            .rounded_lg()
-                            .cursor_pointer()
-                            .bg(if is_open {
-                                theme::accent_bg()
-                            } else {
-                                theme::bg_surface()
-                            })
-                            .border_1()
-                            .border_color(if is_open {
-                                theme::border_focus()
-                            } else {
-                                theme::border_subtle()
-                            })
-                            .hover(|s| {
-                                s.bg(if is_open {
-                                    theme::accent_bg()
-                                } else {
-                                    theme::bg_hover()
-                                })
-                            })
-                            .active(|s| s.bg(theme::bg_active_tab()))
-                            .on_click(move |_, window, cx| {
-                                e.update(cx, |ws, cx| ws.open_artifact(aid.clone(), window, cx));
-                            })
+                            .border_t_1()
+                            .border_color(theme::border_subtle())
                             .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
+                            .flex_col();
+                        let shown_raw = self.ungrouped_artifacts.len().min(20);
+                        for (r_idx, raw_art) in
+                            self.ungrouped_artifacts.iter().take(20).enumerate()
+                        {
+                            let aid = raw_art.id.clone();
+                            let e_raw = entity.clone();
+                            let is_last_raw = r_idx + 1 == shown_raw;
+                            raw_list = raw_list.child(
                                 div()
-                                    .flex_1()
+                                    .id(("res-raw-art", r_idx))
+                                    .w_full()
                                     .min_w_0()
-                                    .overflow_hidden()
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .when(is_last_raw, |el| el.rounded_b_lg())
+                                    .when(!is_last_raw, |el| {
+                                        el.border_b_1().border_color(theme::border_subtle())
+                                    })
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme::bg_hover()))
+                                    .active(|s| s.bg(theme::bg_active_tab()))
+                                    .on_click(move |_, window, cx| {
+                                        e_raw.update(cx, |ws, cx| {
+                                            ws.open_artifact(aid.clone(), window, cx);
+                                        });
+                                    })
                                     .flex()
                                     .flex_col()
                                     .gap_0p5()
                                     .child(
                                         div()
-                                            .w_full()
-                                            .min_w_0()
                                             .text_xs()
-                                            .font_weight(if is_open {
-                                                FontWeight::SEMIBOLD
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
-                                            .text_color(theme::text_primary())
+                                            .text_color(theme::text_secondary())
                                             .truncate()
-                                            .child(art.title.clone()),
+                                            .child(raw_art.title.clone()),
                                     )
                                     .child(
                                         div()
-                                            .w_full()
-                                            .min_w_0()
                                             .text_xs()
                                             .text_color(theme::text_muted())
                                             .truncate()
                                             .child(format!(
                                                 "{} · {}",
-                                                art.symbol.as_deref().unwrap_or(theme::EMPTY_VALUE),
-                                                artifact_kind_label(&art.kind)
+                                                raw_art
+                                                    .symbol
+                                                    .as_deref()
+                                                    .unwrap_or(theme::EMPTY_VALUE),
+                                                artifact_kind_label(&raw_art.kind)
                                             )),
                                     ),
-                            ),
-                    );
+                            );
+                        }
+                        raw_drawer = raw_drawer.child(theme::section_reveal_transition(
+                            "sidebar-raw-drawer-reveal",
+                            raw_list,
+                        ));
+                    }
+
+                    sidebar_scroll = sidebar_scroll.child(raw_drawer);
                 }
             }
         }
 
-        left_sidebar.child(sidebar_scroll)
+        left_sidebar.child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .child(theme::tab_switch_transition(
+                    if is_wl {
+                        "sidebar-tab-watchlist"
+                    } else {
+                        "sidebar-tab-research"
+                    },
+                    sidebar_scroll,
+                )),
+        )
     }
 
     fn render_status_bar(&self, entity: &Entity<Self>) -> impl IntoElement {
@@ -5263,7 +6638,11 @@ impl FolioWorkspace {
                     .child(
                         div()
                             .text_color(theme::text_muted())
-                            .child("Esc 关闭浮层 · 拖拽标签分屏"),
+                            .child(if self.agent_view_mode {
+                                "Agent 视图 · 左侧对话 · 右侧步骤工作台 · Esc 关闭浮层"
+                            } else {
+                                "Esc 关闭浮层 · 拖拽标签分屏"
+                            }),
                     ),
             )
             .child(
@@ -5271,7 +6650,9 @@ impl FolioWorkspace {
                     .flex()
                     .items_center()
                     .gap_2p5()
-                    .when(!self.show_agent_panel && self.agent_running, |el| {
+                    .when(
+                        !self.agent_view_mode && !self.show_agent_panel && self.agent_running,
+                        |el| {
                         el.child(
                             div()
                                 .flex()
@@ -5458,12 +6839,9 @@ impl FolioWorkspace {
         let e_settings = entity.clone();
         let can_release = ks.alive;
 
-        div()
+        let card = div()
             .id("kernel-status-popover")
             .occlude()
-            .absolute()
-            .bottom(px(30.0))
-            .right(px(12.0))
             .w(px(360.0))
             .p_3()
             .rounded_xl()
@@ -5554,6 +6932,7 @@ impl FolioWorkspace {
                             .child(
                                 div()
                                     .h_full()
+                                    .rounded_full()
                                     .w(px(((pct / 100.0) * 336.0) as f32))
                                     .bg(theme::accent_primary()),
                             ),
@@ -5603,7 +6982,7 @@ impl FolioWorkspace {
                             .id("btn-pop-release-kernel")
                             .px_2p5()
                             .py_1()
-                            .rounded_full()
+                            .rounded_lg()
                             .when(can_release, |s| {
                                 s.cursor_pointer()
                                     .hover(|h| h.bg(theme::bg_hover()))
@@ -5639,12 +7018,12 @@ impl FolioWorkspace {
                             .id("btn-pop-open-sandbox-settings")
                             .px_2p5()
                             .py_1()
-                            .rounded_full()
+                            .rounded_lg()
                             .cursor_pointer()
                             .bg(theme::bg_surface())
                             .border_1()
                             .border_color(theme::border_subtle())
-                            .hover(|s| s.bg(theme::bg_hover()))
+                            .hover(|s| s.bg(theme::bg_hover()).border_color(theme::border_strong()))
                             .active(|s| s.bg(theme::bg_active_tab()))
                             .text_xs()
                             .text_color(theme::text_secondary())
@@ -5656,25 +7035,79 @@ impl FolioWorkspace {
                             })
                             .child("配置沙箱策略 →"),
                     ),
-            )
+            );
+
+        div()
+            .absolute()
+            .bottom(px(30.0))
+            .right(px(12.0))
+            .child(theme::popover_reveal_transition(
+                "kernel-popover-reveal",
+                6.0,
+                card,
+            ))
     }
 
-    fn render_layout_popover(&self, entity: &Entity<Self>) -> impl IntoElement {
+    fn render_layout_popover(
+        &self,
+        entity: &Entity<Self>,
+        cx: &gpui_kit::App,
+    ) -> impl IntoElement {
         let e_close = entity.clone();
         let e_single = entity.clone();
         let e_split = entity.clone();
 
-        let view_items = [
-            (TabKey::Chart, "行情图表"),
-            (TabKey::Financials, "财务报表"),
-            (TabKey::Valuation, "DCF 与同业估值"),
-            (TabKey::Settings, "工作区设置"),
+        let active_sym = self.active_symbol.clone();
+        let active_stock_key = TabKey::Stock(active_sym.clone());
+        let active_stock_open = self.open_panels.contains_key(&active_stock_key);
+        let active_stock_visible = self.visible_panel_keys.contains_key(&active_stock_key);
+        let active_sub_tab = self
+            .open_panels
+            .get(&active_stock_key)
+            .and_then(|p| p.read(cx).active_stock_sub_tab());
+        let settings_visible = self.visible_panel_keys.contains_key(&TabKey::Settings);
+        let settings_open = self.open_panels.contains_key(&TabKey::Settings);
+
+        enum PopoverTarget {
+            StockSub(StockSubTab),
+            Settings,
+        }
+
+        let view_items: Vec<(PopoverTarget, IconName, String, bool, bool)> = vec![
+            (
+                PopoverTarget::StockSub(StockSubTab::Chart),
+                StockSubTab::Chart.icon(),
+                format!("{} · 行情图表", active_sym),
+                active_stock_visible && active_sub_tab == Some(StockSubTab::Chart),
+                active_stock_open,
+            ),
+            (
+                PopoverTarget::StockSub(StockSubTab::Financials),
+                StockSubTab::Financials.icon(),
+                format!("{} · 财务报表", active_sym),
+                active_stock_visible && active_sub_tab == Some(StockSubTab::Financials),
+                active_stock_open,
+            ),
+            (
+                PopoverTarget::StockSub(StockSubTab::Valuation),
+                StockSubTab::Valuation.icon(),
+                format!("{} · DCF 与估值", active_sym),
+                active_stock_visible && active_sub_tab == Some(StockSubTab::Valuation),
+                active_stock_open,
+            ),
+            (
+                PopoverTarget::Settings,
+                TabKey::Settings.icon(),
+                "工作区设置".to_string(),
+                settings_visible,
+                settings_open,
+            ),
         ];
 
         let mut view_list = div().flex().flex_col().gap_1();
-        for (idx, (key, title)) in view_items.into_iter().enumerate() {
-            let is_visible = self.visible_panel_keys.contains_key(&key);
-            let is_open = self.open_panels.contains_key(&key);
+        for (idx, (target, icon, title, is_visible, is_open)) in
+            view_items.into_iter().enumerate()
+        {
             let status_text = if is_visible {
                 "显示中"
             } else if is_open {
@@ -5682,9 +7115,8 @@ impl FolioWorkspace {
             } else {
                 "未打开"
             };
-            let icon = key.icon();
             let e_item = entity.clone();
-            let k_click = key.clone();
+            let sym_for_click = active_sym.clone();
 
             view_list = view_list.child(
                 div()
@@ -5704,21 +7136,38 @@ impl FolioWorkspace {
                     } else {
                         theme::border_subtle()
                     })
-                    .hover(|s| s.bg(theme::bg_hover()))
+                    .hover(move |s| {
+                        s.bg(if is_visible {
+                            theme::accent_bg()
+                        } else {
+                            theme::bg_hover()
+                        })
+                        .border_color(if is_visible {
+                            theme::border_focus()
+                        } else {
+                            theme::border_strong()
+                        })
+                    })
                     .active(|s| s.bg(theme::bg_active_tab()))
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap_2()
                     .on_click(move |_, window, cx| {
-                        let k = k_click.clone();
-                        e_item.update(cx, |ws, cx| {
-                            if k == TabKey::Settings {
-                                ws.open_settings(None, window, cx);
-                            } else {
-                                ws.open_or_focus_tab(k, window, cx);
+                        let sym = sym_for_click.clone();
+                        match &target {
+                            PopoverTarget::StockSub(sub) => {
+                                let sub = *sub;
+                                e_item.update(cx, |ws, cx| {
+                                    ws.open_stock_tab(sym, Some(sub), window, cx);
+                                });
                             }
-                        });
+                            PopoverTarget::Settings => {
+                                e_item.update(cx, |ws, cx| {
+                                    ws.open_settings(None, window, cx);
+                                });
+                            }
+                        }
                     })
                     .child(
                         div()
@@ -5757,12 +7206,9 @@ impl FolioWorkspace {
             );
         }
 
-        div()
+        let card = div()
             .id("layout-popover")
             .occlude()
-            .absolute()
-            .top(px(8.0))
-            .right(px(12.0))
             .w(px(286.0))
             .p_3()
             .rounded_xl()
@@ -5902,7 +7348,17 @@ impl FolioWorkspace {
                                     .child("左右双栏对比"),
                             ),
                     ),
-            )
+            );
+
+        div()
+            .absolute()
+            .top(px(8.0))
+            .right(px(12.0))
+            .child(theme::popover_reveal_transition(
+                "layout-popover-reveal",
+                -6.0,
+                card,
+            ))
     }
 }
 
@@ -5966,5 +7422,161 @@ fn compact_json_arg(v: &serde_json::Value) -> String {
         serde_json::Value::Array(arr) => format!("[{}项]", arr.len()),
         serde_json::Value::Object(_) => "{...}".to_string(),
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn new_turn(turn_id: usize) -> AssistantTurnState {
+        AssistantTurnState {
+            turn_id,
+            is_running: true,
+            segments: Vec::new(),
+            artifacts: Vec::new(),
+            error: None,
+            error_code: None,
+            error_retryable: false,
+            cancelled: false,
+        }
+    }
+
+    fn pending_card(call_id: &str, tool_name: &str) -> ToolCardItem {
+        ToolCardItem {
+            call_id: call_id.to_string(),
+            tool_name: tool_name.to_string(),
+            args_preview: "symbol=NVDA".to_string(),
+            status_text: "执行中...".to_string(),
+            succeeded: None,
+            duration_ms: None,
+        }
+    }
+
+    #[test]
+    fn tool_group_auto_collapses_when_single_and_multi_calls_complete() {
+        let mut turn = new_turn(1);
+
+        // 单工具开始 -> 展开；完成 -> 立即折叠
+        FolioWorkspace::apply_tool_call_started_to_turn(&mut turn, 1, pending_card("c1", "get_quote"));
+        assert!(matches!(
+            &turn.segments[0],
+            TimelineSegment::ToolGroup { expanded: true, calls, .. } if calls.len() == 1
+        ));
+
+        FolioWorkspace::apply_tool_call_completed_to_turn(&mut turn, "c1", true, "ok".into(), 42);
+        assert!(matches!(
+            &turn.segments[0],
+            TimelineSegment::ToolGroup { expanded: false, calls, .. } if calls[0].succeeded == Some(true)
+        ));
+
+        // 追加第二个工具 -> 重新展开；完成第 2 个前仍展开；全部完成 -> 折叠
+        FolioWorkspace::apply_tool_call_started_to_turn(&mut turn, 2, pending_card("c2", "get_candles"));
+        FolioWorkspace::apply_tool_call_started_to_turn(&mut turn, 3, pending_card("c3", "get_profile"));
+        assert!(matches!(
+            &turn.segments[0],
+            TimelineSegment::ToolGroup { expanded: true, calls, .. } if calls.len() == 3
+        ));
+
+        FolioWorkspace::apply_tool_call_completed_to_turn(&mut turn, "c2", true, "ok".into(), 100);
+        assert!(matches!(
+            &turn.segments[0],
+            TimelineSegment::ToolGroup { expanded: true, .. }
+        ));
+
+        FolioWorkspace::apply_tool_call_completed_to_turn(&mut turn, "c3", false, "err".into(), 55);
+        assert!(matches!(
+            &turn.segments[0],
+            TimelineSegment::ToolGroup { expanded: false, .. }
+        ));
+    }
+
+    #[test]
+    fn thinking_collapses_across_status_notice_on_text_tool_and_finalize() {
+        // 1. TextDelta 场景（中间插入 StatusNotice）
+        let mut turn = new_turn(1);
+        let (t, s) = FolioWorkspace::apply_reasoning_delta_to_turn(&mut turn, 10, "第一步思考".into());
+        assert_eq!((t, s), (1, 10));
+        turn.segments.push(TimelineSegment::Status {
+            stage: "retry".into(),
+            message: "网络抖动重试".into(),
+            retry_attempt: Some(1),
+            retry_max_attempts: Some(3),
+        });
+        FolioWorkspace::apply_text_delta_to_turn(&mut turn, 11, "正式回答".into());
+        assert!(matches!(
+            &turn.segments[0],
+            TimelineSegment::Thinking {
+                finished: true,
+                collapsed: true,
+                ..
+            }
+        ));
+
+        // 2. ToolCallStarted 场景（中间插入非尾部的 StatusNotice）
+        let mut turn2 = new_turn(2);
+        FolioWorkspace::apply_reasoning_delta_to_turn(&mut turn2, 20, "准备调用工具".into());
+        turn2.segments.push(TimelineSegment::Status {
+            stage: "prepare".into(),
+            message: "等待沙箱".into(),
+            retry_attempt: None,
+            retry_max_attempts: None,
+        });
+        turn2.segments.push(TimelineSegment::Text {
+            id: 21,
+            text: "过渡说明".into(),
+            streaming: true,
+        });
+        FolioWorkspace::apply_tool_call_started_to_turn(&mut turn2, 22, pending_card("c1", "get_quote"));
+        assert!(matches!(
+            &turn2.segments[0],
+            TimelineSegment::Thinking {
+                finished: true,
+                collapsed: true,
+                ..
+            }
+        ));
+
+        // 3. finalize_turn_segments 场景（含完成但未折叠的 ToolGroup 与未结束的 Thinking）
+        let mut turn3 = new_turn(3);
+        FolioWorkspace::apply_reasoning_delta_to_turn(&mut turn3, 30, "收尾思考".into());
+        turn3.segments.push(TimelineSegment::ToolGroup {
+            id: 31,
+            calls: vec![ToolCardItem {
+                call_id: "done".into(),
+                tool_name: "get_quote".into(),
+                args_preview: String::new(),
+                status_text: "ok".into(),
+                succeeded: Some(true),
+                duration_ms: Some(10),
+            }],
+            expanded: true,
+        });
+        FolioWorkspace::finalize_turn_segments(&mut turn3);
+        assert!(matches!(
+            &turn3.segments[0],
+            TimelineSegment::Thinking {
+                finished: true,
+                collapsed: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &turn3.segments[1],
+            TimelineSegment::ToolGroup { expanded: false, .. }
+        ));
+    }
+
+    #[test]
+    fn reasoning_delta_reuses_handle_key_for_same_unfinished_segment() {
+        let mut turn = new_turn(7);
+        let k1 = FolioWorkspace::apply_reasoning_delta_to_turn(&mut turn, 100, "前半".into());
+        let k2 = FolioWorkspace::apply_reasoning_delta_to_turn(&mut turn, 101, "后半".into());
+        assert_eq!(k1, (7, 100));
+        assert_eq!(k2, (7, 100));
+        assert!(matches!(
+            &turn.segments[0],
+            TimelineSegment::Thinking { text, finished: false, collapsed: false, .. } if text == "前半后半"
+        ));
     }
 }

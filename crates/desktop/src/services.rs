@@ -475,6 +475,197 @@ impl ApprovalGate for ChannelApprovalGate {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct ReportBundleSummary {
+    pub primary: ArtifactRecord,
+    pub supporting: Vec<ArtifactRecord>,
+    pub evidence_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct LoadedArtifactBundle {
+    pub artifact: ArtifactRecord,
+    pub supporting_artifacts: Vec<ArtifactRecord>,
+    pub evidences: Vec<EvidenceRefRecord>,
+    pub explanations: HashMap<String, EvidenceExplanationRecord>,
+}
+
+fn artifact_bundle_priority(kind: &str) -> u8 {
+    match kind {
+        "research_report" => 4,
+        "quant_analysis" => 3,
+        "valuation_model" => 2,
+        "comparison_table" => 1,
+        _ => 0,
+    }
+}
+
+fn evidence_merge_dedup_key(ev: &EvidenceRefRecord) -> String {
+    format!(
+        "{}|{}|{}|{}",
+        ev.symbol.trim().to_ascii_uppercase(),
+        ev.metric.trim().to_ascii_lowercase(),
+        ev.period
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase(),
+        ev.value_text.trim().to_ascii_lowercase()
+    )
+}
+
+/// 将扁平的研究产物列表聚合为「报告包（1 份报告 = 1 条完整证据链）」与「未归档原始过程数据」。
+pub fn group_artifacts_into_reports(
+    artifacts: Vec<ArtifactRecord>,
+    ev_counts: &HashMap<String, usize>,
+) -> (Vec<ReportBundleSummary>, Vec<ArtifactRecord>) {
+    let mut reports: Vec<ArtifactRecord> = Vec::new();
+    let mut others: Vec<ArtifactRecord> = Vec::new();
+
+    for art in artifacts {
+        if art.kind == "research_report" {
+            reports.push(art);
+        } else {
+            others.push(art);
+        }
+    }
+
+    // 保证最新报告排在前面，便于同 session / thread 匹配时优先归入最近报告
+    reports.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| b.id.cmp(&a.id)));
+
+    let report_id_to_idx: HashMap<String, usize> = reports
+        .iter()
+        .enumerate()
+        .map(|(idx, r)| (r.id.clone(), idx))
+        .collect();
+    let mut report_supporting: Vec<Vec<ArtifactRecord>> = vec![Vec::new(); reports.len()];
+    let mut leftover: Vec<ArtifactRecord> = Vec::new();
+
+    for item in others {
+        let matched_idx = item
+            .report_id
+            .as_deref()
+            .and_then(|rid| report_id_to_idx.get(rid).copied())
+            .or_else(|| {
+                let sid = item.session_id.as_deref().filter(|s| !s.is_empty())?;
+                reports
+                    .iter()
+                    .position(|r| r.session_id.as_deref() == Some(sid))
+            })
+            .or_else(|| {
+                let tid = item.thread_id.as_deref().filter(|s| !s.is_empty())?;
+                let item_sym = item.symbol.as_deref().map(str::to_ascii_uppercase);
+                reports.iter().position(|r| {
+                    if r.thread_id.as_deref() != Some(tid) {
+                        return false;
+                    }
+                    match (
+                        item_sym.as_deref(),
+                        r.symbol.as_deref().map(str::to_ascii_uppercase),
+                    ) {
+                        (None, _) | (_, None) => true,
+                        (Some(a), Some(b)) => a == b,
+                    }
+                })
+            });
+
+        if let Some(idx) = matched_idx {
+            report_supporting[idx].push(item);
+        } else {
+            leftover.push(item);
+        }
+    }
+
+    let mut bundles: Vec<ReportBundleSummary> = reports
+        .into_iter()
+        .zip(report_supporting)
+        .map(|(primary, mut supporting)| {
+            supporting.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+            let evidence_count = ev_counts.get(&primary.id).copied().unwrap_or(0)
+                + supporting
+                    .iter()
+                    .map(|s| ev_counts.get(&s.id).copied().unwrap_or(0))
+                    .sum::<usize>();
+            ReportBundleSummary {
+                primary,
+                supporting,
+                evidence_count,
+            }
+        })
+        .collect();
+
+    // 未归属任何研报的产物按 session_id（无则按自身 id）分组：
+    // 含分析级产物（quant_analysis / valuation_model / comparison_table）时提升为独立报告包；
+    // 纯底层过程产物（dataset_ref / chart_spec）收纳进 ungrouped。
+    let mut group_order: Vec<String> = Vec::new();
+    let mut groups: HashMap<String, Vec<ArtifactRecord>> = HashMap::new();
+    for item in leftover {
+        let key = item
+            .session_id
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("solo:{}", item.id));
+        if !groups.contains_key(&key) {
+            group_order.push(key.clone());
+        }
+        groups.entry(key).or_default().push(item);
+    }
+
+    let mut ungrouped: Vec<ArtifactRecord> = Vec::new();
+    for key in group_order {
+        let Some(mut items) = groups.remove(&key) else {
+            continue;
+        };
+        let best_idx = items
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| artifact_bundle_priority(&a.kind) > 0)
+            .max_by(|(_, a), (_, b)| {
+                artifact_bundle_priority(&a.kind)
+                    .cmp(&artifact_bundle_priority(&b.kind))
+                    .then_with(|| a.updated_at.cmp(&b.updated_at))
+                    .then_with(|| a.id.cmp(&b.id))
+            })
+            .map(|(idx, _)| idx);
+
+        if let Some(primary_idx) = best_idx {
+            let primary = items.remove(primary_idx);
+            items.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+            let evidence_count = ev_counts.get(&primary.id).copied().unwrap_or(0)
+                + items
+                    .iter()
+                    .map(|s| ev_counts.get(&s.id).copied().unwrap_or(0))
+                    .sum::<usize>();
+            bundles.push(ReportBundleSummary {
+                primary,
+                supporting: items,
+                evidence_count,
+            });
+        } else {
+            ungrouped.extend(items);
+        }
+    }
+
+    // 顶层报告包按组内最新更新时间倒序排列
+    let bundle_latest = |b: &ReportBundleSummary| -> String {
+        b.supporting
+            .iter()
+            .map(|s| s.updated_at.as_str())
+            .fold(b.primary.updated_at.as_str(), |acc, cur| {
+                if cur > acc { cur } else { acc }
+            })
+            .to_string()
+    };
+    bundles.sort_by(|a, b| {
+        bundle_latest(b)
+            .cmp(&bundle_latest(a))
+            .then_with(|| b.primary.id.cmp(&a.primary.id))
+    });
+    ungrouped.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| b.id.cmp(&a.id)));
+
+    (bundles, ungrouped)
+}
+
 impl AppServices {
     /// 进程启动时初始化单 Tokio Runtime、SQLite WAL 数据库、默认自选股及凭据管理器。
     /// 此函数仅在进入 GPUI 事件循环之前调用一次。
@@ -706,11 +897,60 @@ impl AppServices {
             .map_err(|e| e.to_string())
     }
 
-    pub async fn load_recent_artifacts(&self) -> Vec<ArtifactRecord> {
-        ArtifactDao::new(&self.storage)
-            .list_recent(40)
+    pub async fn load_report_bundles(
+        &self,
+    ) -> (
+        Vec<ReportBundleSummary>,
+        Vec<ArtifactRecord>,
+        Vec<ArtifactRecord>,
+    ) {
+        let dao = ArtifactDao::new(&self.storage);
+        let raw = dao.list_recent(120).await.unwrap_or_default();
+        let ev_counts = dao.count_evidence_by_artifact().await.unwrap_or_default();
+        let (bundles, ungrouped) = group_artifacts_into_reports(raw.clone(), &ev_counts);
+        (bundles, ungrouped, raw)
+    }
+
+    pub async fn load_artifact_bundle(&self, artifact_id: &str) -> Option<LoadedArtifactBundle> {
+        let dao = ArtifactDao::new(&self.storage);
+        let art = dao.get(artifact_id).await.ok().flatten()?;
+        let supporting_artifacts = dao.list_supporting(&art).await.unwrap_or_default();
+
+        let mut all_ids = Vec::with_capacity(1 + supporting_artifacts.len());
+        all_ids.push(art.id.clone());
+        for sup in &supporting_artifacts {
+            all_ids.push(sup.id.clone());
+        }
+
+        let primary_evs = dao.list_evidence(&art.id).await.unwrap_or_default();
+        let sup_ids: Vec<String> = supporting_artifacts.iter().map(|s| s.id.clone()).collect();
+        let sup_evs = dao
+            .list_evidence_for_artifacts(&sup_ids)
+            .await
+            .unwrap_or_default();
+
+        let mut seen = std::collections::HashSet::new();
+        let mut evidences = Vec::with_capacity(primary_evs.len() + sup_evs.len());
+        for ev in primary_evs.into_iter().chain(sup_evs) {
+            if seen.insert(evidence_merge_dedup_key(&ev)) {
+                evidences.push(ev);
+            }
+        }
+
+        let explanations = dao
+            .list_evidence_explanations_for_artifacts(&all_ids)
             .await
             .unwrap_or_default()
+            .into_iter()
+            .map(|e| (e.evidence_id.clone(), e))
+            .collect();
+
+        Some(LoadedArtifactBundle {
+            artifact: art,
+            supporting_artifacts,
+            evidences,
+            explanations,
+        })
     }
 
     pub async fn load_artifact_detail_with_explanations(
@@ -2082,6 +2322,8 @@ impl AppServices {
             markdown_body: Some(md),
             created_at: now.clone(),
             updated_at: now,
+            report_id: None,
+            thread_id: None,
         };
         ArtifactDao::new(&self.storage)
             .save_with_evidence(&art, &evidences)
@@ -3323,6 +3565,8 @@ mod tests {
                 markdown_body: Some("# Test".to_string()),
                 created_at: now.clone(),
                 updated_at: now.clone(),
+                report_id: None,
+                thread_id: None,
             };
             let evs = vec![
                 EvidenceRefRecord {
@@ -3637,5 +3881,72 @@ mod tests {
         drop(rt);
         drop(svc);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn groups_artifacts_into_report_bundles_and_ungrouped_raw_items() {
+        let mk = |id: &str,
+                  kind: &str,
+                  sym: Option<&str>,
+                  sess: Option<&str>,
+                  thread: Option<&str>,
+                  report_id: Option<&str>,
+                  ts: &str| ArtifactRecord {
+            id: id.to_string(),
+            session_id: sess.map(ToString::to_string),
+            symbol: sym.map(ToString::to_string),
+            kind: kind.to_string(),
+            title: id.to_string(),
+            content_json: "{}".to_string(),
+            markdown_body: None,
+            created_at: ts.to_string(),
+            updated_at: ts.to_string(),
+            report_id: report_id.map(ToString::to_string),
+            thread_id: thread.map(ToString::to_string),
+        };
+
+        let items = vec![
+            // 显式 report_id 绑定 + 跨轮 thread_id 绑定
+            mk("rep-1", "research_report", Some("600036.SS"), Some("s2"), Some("t1"), None, "2026-12-26T10:05:00Z"),
+            mk("ds-explicit", "dataset_ref", Some("600036.SS"), Some("s0"), None, Some("rep-1"), "2026-12-26T10:00:00Z"),
+            mk("dcf-thread", "valuation_model", Some("600036.SS"), Some("s1"), Some("t1"), None, "2026-12-26T10:02:00Z"),
+            // 历史老数据：同 session_id 自动归属
+            mk("rep-old", "research_report", Some("AAPL"), Some("s-old"), None, None, "2026-12-25T10:05:00Z"),
+            mk("ds-old", "dataset_ref", Some("AAPL"), Some("s-old"), None, None, "2026-12-25T10:01:00Z"),
+            // 无 research_report 但有 quant_analysis 的会话组：提升为独立报告包
+            mk("q-1", "quant_analysis", Some("NVDA"), Some("s-q"), None, None, "2026-12-24T10:05:00Z"),
+            mk("ds-q", "dataset_ref", Some("NVDA"), Some("s-q"), None, None, "2026-12-24T10:01:00Z"),
+            // 纯零散过程数据：进入 ungrouped
+            mk("ds-raw", "dataset_ref", Some("MSFT"), Some("s-raw"), None, None, "2026-12-23T10:00:00Z"),
+            mk("chart-raw", "chart_spec", Some("MSFT"), Some("s-raw"), None, None, "2026-12-23T10:01:00Z"),
+        ];
+
+        let mut counts = HashMap::new();
+        counts.insert("rep-1".to_string(), 3);
+        counts.insert("ds-explicit".to_string(), 1);
+        counts.insert("dcf-thread".to_string(), 2);
+        counts.insert("q-1".to_string(), 4);
+        counts.insert("ds-q".to_string(), 1);
+
+        let (bundles, ungrouped) = group_artifacts_into_reports(items, &counts);
+        assert_eq!(bundles.len(), 3);
+        assert_eq!(bundles[0].primary.id, "rep-1");
+        assert_eq!(bundles[0].supporting.len(), 2);
+        assert_eq!(bundles[0].supporting[0].id, "ds-explicit");
+        assert_eq!(bundles[0].supporting[1].id, "dcf-thread");
+        assert_eq!(bundles[0].evidence_count, 6);
+
+        assert_eq!(bundles[1].primary.id, "rep-old");
+        assert_eq!(bundles[1].supporting.len(), 1);
+        assert_eq!(bundles[1].supporting[0].id, "ds-old");
+
+        assert_eq!(bundles[2].primary.id, "q-1");
+        assert_eq!(bundles[2].supporting.len(), 1);
+        assert_eq!(bundles[2].supporting[0].id, "ds-q");
+        assert_eq!(bundles[2].evidence_count, 5);
+
+        assert_eq!(ungrouped.len(), 2);
+        assert_eq!(ungrouped[0].id, "chart-raw");
+        assert_eq!(ungrouped[1].id, "ds-raw");
     }
 }

@@ -20,8 +20,10 @@ use folio_finance::{MarketRegion, currency_symbol};
 use folio_sandbox::{EmittedMetrics, EmittedSeries, EmittedTable};
 use folio_storage::{ArtifactRecord, EvidenceExplanationRecord, EvidenceRefRecord};
 
-use crate::charts::series_chart::render_series_chart;
+use crate::charts::series_chart::{SeriesChartHoverState, SeriesHoverCb, render_series_chart};
 use crate::theme;
+
+use super::json_view::{JsonActionCb, JsonViewState, render_json_viewer};
 
 #[derive(Debug, Default, Deserialize)]
 struct QuantArtifactContent {
@@ -77,13 +79,39 @@ struct WatchlistScanArtifactContent {
     items: Vec<WatchlistScanArtifactItem>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArtifactSubTab {
+    Report,
+    Supporting,
+    Evidence,
+}
+
+impl ArtifactSubTab {
+    pub const ALL: [Self; 3] = [Self::Report, Self::Supporting, Self::Evidence];
+
+    pub fn icon(&self) -> IconName {
+        match self {
+            Self::Report => IconName::FileText,
+            Self::Supporting => IconName::Layers,
+            Self::Evidence => IconName::ShieldCheck,
+        }
+    }
+}
+
 pub type SelectEvidenceCb = std::rc::Rc<Box<dyn Fn(String, &mut App)>>;
 pub type ExplainEvidenceCb = std::rc::Rc<Box<dyn Fn(String, bool, &mut App)>>;
 pub type JumpToSourceCb = std::rc::Rc<Box<dyn Fn(String, String, &mut Window, &mut App)>>;
 pub type AskAgentCb = std::rc::Rc<Box<dyn Fn(String, &mut App)>>;
+pub type SelectSupportingCb = std::rc::Rc<Box<dyn Fn(Option<String>, &mut App)>>;
+pub type SelectArtifactSubTabCb = std::rc::Rc<Box<dyn Fn(ArtifactSubTab, &mut App)>>;
 
 pub struct ArtifactViewProps<'a> {
     pub artifact: Option<&'a ArtifactRecord>,
+    pub supporting_artifacts: &'a [ArtifactRecord],
+    pub active_supporting_id: Option<&'a str>,
+    pub active_sub_tab: ArtifactSubTab,
+    pub json_view: &'a JsonViewState,
+    pub series_hover: &'a SeriesChartHoverState,
     pub evidences: &'a [EvidenceRefRecord],
     pub selected_evidence_id: Option<&'a str>,
     pub explanations: &'a HashMap<String, EvidenceExplanationRecord>,
@@ -100,6 +128,52 @@ pub struct ArtifactViewActions {
     pub on_jump_to_source: JumpToSourceCb,
     pub on_export_markdown: Box<dyn Fn(&mut App)>,
     pub on_ask_agent: AskAgentCb,
+    pub on_json_action: JsonActionCb,
+    pub on_series_hover: SeriesHoverCb,
+    pub on_select_supporting: SelectSupportingCb,
+    pub on_select_sub_tab: SelectArtifactSubTabCb,
+}
+
+pub(crate) fn artifact_kind_short_label(kind: &str) -> &'static str {
+    match kind {
+        "research_report" => "报告",
+        "quant_analysis" => "定量",
+        "valuation_model" => "DCF",
+        "comparison_table" => "对标",
+        "chart_spec" => "图表",
+        "dataset_ref" => "数据",
+        _ => "产物",
+    }
+}
+
+pub(crate) fn artifact_kind_full_label(kind: &str) -> &'static str {
+    match kind {
+        "research_report" => "投研报告",
+        "quant_analysis" => "Python 定量分析",
+        "valuation_model" => "DCF 估值模型",
+        "comparison_table" => "同业对标表",
+        "chart_spec" => "图表规格",
+        "dataset_ref" => "行情数据集",
+        _ => "研究产物",
+    }
+}
+
+pub(crate) fn artifact_kind_icon(kind: &str) -> IconName {
+    match kind {
+        "research_report" => IconName::FileText,
+        "quant_analysis" => IconName::Code,
+        "valuation_model" => IconName::Calculator,
+        "comparison_table" => IconName::Table,
+        "chart_spec" => IconName::ChartCandlestick,
+        "dataset_ref" => IconName::Database,
+        _ => IconName::Bookmark,
+    }
+}
+
+fn is_json_only_artifact(art: &ArtifactRecord) -> bool {
+    art.markdown_body
+        .as_deref()
+        .is_none_or(|md| md.trim().is_empty())
 }
 
 pub fn render_artifact_view(
@@ -138,15 +212,11 @@ pub fn render_artifact_view(
                         div()
                             .text_xs()
                             .text_color(theme::text_secondary())
+                            .text_center()
                             .child("请从左侧「产物」面板或右侧投研智能体卡片中选择任意报告，即可阅读完整结论与可验证证据链。"),
                     ),
             );
     };
-
-    let body_text = art
-        .markdown_body
-        .clone()
-        .unwrap_or_else(|| format!("```json\n{}\n```", art.content_json));
 
     let art_title = art.title.clone();
     let art_sym = art
@@ -154,406 +224,805 @@ pub fn render_artifact_view(
         .clone()
         .unwrap_or_else(|| theme::EMPTY_VALUE.to_string());
     let ask_cb = actions.on_ask_agent.clone();
+    let on_json_action = actions.on_json_action.clone();
     let on_batch_explain = actions.on_batch_explain;
     let on_export_markdown = actions.on_export_markdown;
+    let on_select_supporting_list = actions.on_select_supporting.clone();
+    let on_select_sub_tab = actions.on_select_sub_tab.clone();
+    let supporting_count = props.supporting_artifacts.len();
+    let evidence_count = props.evidences.len();
 
-    let left_doc = div()
-        .id("artifact-doc-scroll")
-        .flex_1()
-        .h_full()
+    let header_bar = div()
+        .w_full()
         .min_w_0()
-        .overflow_hidden()
-        .overflow_y_scrollbar()
-        .p_4()
+        .flex_shrink_0()
+        .px_4()
+        .py_2p5()
         .bg(theme::bg_surface())
-        .border_1()
+        .border_b_1()
         .border_color(theme::border_subtle())
         .flex()
-        .flex_col()
-        .gap_3()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_2()
         .child(
             div()
-                .flex()
-                .flex_wrap()
-                .items_start()
-                .justify_between()
-                .gap_2()
-                .pb_2p5()
-                .border_b_1()
-                .border_color(theme::border_subtle())
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(180.0))
-                        .overflow_hidden()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .text_base()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme::text_primary())
-                                .child(art.title.clone()),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .text_xs()
-                                .text_color(theme::text_muted())
-                                .truncate()
-                                .child(format!("标的: {art_sym} · 类型: {}", art.kind)),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_1p5()
-                        .when(!props.evidences.is_empty(), |el| {
-                            el.child(
-                                Button::new("btn-art-batch-explain")
-                                    .compact()
-                                    .secondary()
-                                    .disabled(props.batch_explaining)
-                                    .label(if props.batch_explaining {
-                                        "解读中..."
-                                    } else {
-                                        "批量解读"
-                                    })
-                                    .on_click(move |_, _, cx| on_batch_explain(cx)),
-                            )
-                        })
-                        .child(
-                            Button::new("btn-art-export-md")
-                                .compact()
-                                .secondary()
-                                .label("导出 MD")
-                                .on_click(move |_, _, cx| on_export_markdown(cx)),
-                        )
-                        .child(
-                            div()
-                                .id("btn-art-ask-agent")
-                                .flex_shrink_0()
-                                .whitespace_nowrap()
-                                .px_2p5()
-                                .py_1()
-                                .rounded_full()
-                                .cursor_pointer()
-                                .bg(theme::button_surface())
-                                .border_1()
-                                .border_color(theme::border_strong())
-                                .hover(|s| s.bg(theme::button_surface_hover()))
-                                .active(|s| s.bg(theme::button_surface_active()))
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme::text_primary())
-                                .on_click(move |_, _, cx| {
-                                    ask_cb(
-                                        format!(
-                                            "请针对研究产物「{art_title}」（标的 {art_sym}）复核关键结论，补充反方风险视角并检查证据链完整性。"
-                                        ),
-                                        cx,
-                                    );
-                                })
-                                .child(theme::icon_xs(IconName::Compass, theme::accent_text()))
-                                .child("复核延展"),
-                        ),
-                ),
-        )
-        .when_some(props.action_notice, |el, notice| {
-            el.child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .rounded_lg()
-                    .bg(theme::bg_elevated())
-                    .border_1()
-                    .border_color(theme::border_subtle())
-                    .text_xs()
-                    .text_color(theme::text_secondary())
-                    .child(notice.to_string()),
-            )
-        })
-        .child({
-            let mut body_container = div()
-                .w_full()
-                .min_w_0()
+                .flex_1()
+                .min_w(px(180.0))
                 .overflow_hidden()
                 .flex()
                 .flex_col()
-                .gap_3();
-            if art.kind == "quant_analysis"
-                && let Ok(quant) = serde_json::from_str::<QuantArtifactContent>(&art.content_json)
-            {
-                body_container = body_container.child(render_quant_summary_strip(&quant));
-                for m in &quant.metrics {
-                    body_container = body_container.child(render_quant_metrics_card(m));
-                }
-                for s in &quant.series {
-                    body_container = body_container.child(render_series_chart(s));
-                }
-                for (t_idx, t) in quant.tables.iter().enumerate() {
-                    body_container = body_container.child(render_quant_table(t_idx, t));
-                }
-                if !quant.stdout.trim().is_empty() || !quant.code.trim().is_empty() {
-                    body_container = body_container.child(theme::markdown_view(
-                        gpui_kit::SharedString::from(format!("art-md-{}", art.id)),
-                        body_text,
-                    ));
-                }
-            } else if let Ok(scan) =
-                serde_json::from_str::<WatchlistScanArtifactContent>(&art.content_json)
-                && scan.kind == "watchlist_fast_scan"
-                && !scan.items.is_empty()
-            {
-                body_container = body_container.child(render_watchlist_scan_body(&scan));
-            } else {
-                body_container = body_container.child(theme::markdown_view(
-                    gpui_kit::SharedString::from(format!("art-md-{}", art.id)),
-                    body_text,
-                ));
-            }
-            body_container
-        });
-
-    // 右侧可点击溯源 Evidence 分栏面板：贴边窄栏 + 上方列表 + 下方单层审计
-    let mut right_ev = div()
-        .w(px(292.0))
-        .h_full()
-        .flex_shrink_0()
-        .overflow_hidden()
-        .bg(theme::bg_surface())
-        .border_1()
-        .border_color(theme::border_subtle())
-        .flex()
-        .flex_col()
-        .child(
-            div()
-                .w_full()
-                .min_w_0()
-                .flex_shrink_0()
-                .px_3()
-                .py_2()
-                .bg(theme::bg_elevated())
-                .border_b_1()
-                .border_color(theme::border_subtle())
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_1p5()
+                .gap_0p5()
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_base()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text_primary())
+                        .truncate()
+                        .child(art.title.clone()),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .truncate()
+                        .child(format!(
+                            "{art_sym} · {} · {supporting_count} 项过程产物 · {evidence_count} 条核验证据",
+                            artifact_kind_full_label(&art.kind),
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1p5()
+                .when(evidence_count > 0, |el| {
+                    el.child(
+                        Button::new("btn-art-batch-explain")
+                            .compact()
+                            .secondary()
+                            .disabled(props.batch_explaining)
+                            .label(if props.batch_explaining {
+                                "解读中..."
+                            } else {
+                                "批量解读"
+                            })
+                            .on_click(move |_, _, cx| on_batch_explain(cx)),
+                    )
+                })
+                .child(
+                    Button::new("btn-art-export-md")
+                        .compact()
+                        .secondary()
+                        .label("导出 MD")
+                        .on_click(move |_, _, cx| on_export_markdown(cx)),
+                )
+                .child(
+                    div()
+                        .id("btn-art-ask-agent")
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .px_2p5()
+                        .py_1()
+                        .rounded_lg()
+                        .cursor_pointer()
+                        .bg(theme::button_surface())
+                        .border_1()
+                        .border_color(theme::border_subtle())
+                        .hover(|s| s.bg(theme::button_surface_hover()))
+                        .active(|s| s.bg(theme::button_surface_active()))
                         .flex()
                         .items_center()
                         .gap_1p5()
-                        .min_w_0()
-                        .child(theme::icon_xs(IconName::ShieldCheck, theme::accent_text()))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme::text_secondary())
-                                .truncate()
-                                .child(format!("证据链 ({})", props.evidences.len())),
-                        ),
-                )
-                .when(props.batch_explaining, |el| {
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::text_primary())
+                        .on_click(move |_, _, cx| {
+                            ask_cb(
+                                format!(
+                                    "请针对研究报告「{art_title}」（标的 {art_sym}）复核关键结论，补充反方风险视角并检查证据链完整性。"
+                                ),
+                                cx,
+                            );
+                        })
+                        .child(theme::icon_xs(IconName::Compass, theme::accent_text()))
+                        .child("复核延展"),
+                ),
+        );
+
+    let mut sub_tab_bar = div()
+        .h(px(34.0))
+        .w_full()
+        .flex_shrink_0()
+        .px_4()
+        .bg(theme::bg_root())
+        .border_b_1()
+        .border_color(theme::border_subtle())
+        .flex()
+        .items_stretch()
+        .gap_1();
+
+    for tab in ArtifactSubTab::ALL {
+        let is_active = props.active_sub_tab == tab;
+        let cb_tab = on_select_sub_tab.clone();
+        let label = match tab {
+            ArtifactSubTab::Report => "报告正文".to_string(),
+            ArtifactSubTab::Supporting => format!("过程产物 ({supporting_count})"),
+            ArtifactSubTab::Evidence => format!("证据链 ({evidence_count})"),
+        };
+        sub_tab_bar = sub_tab_bar.child(
+            div()
+                .id(("artifact-subtab", tab as usize))
+                .h_full()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .px_2p5()
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .text_xs()
+                .font_weight(if is_active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if is_active {
+                    theme::text_primary()
+                } else {
+                    theme::text_secondary()
+                })
+                .border_b_2()
+                .border_color(if is_active {
+                    theme::accent_primary()
+                } else {
+                    theme::bg_root()
+                })
+                .hover(|s| s.text_color(theme::text_primary()))
+                .active(|s| s.bg(theme::bg_active_tab()))
+                .on_click(move |_, _, cx| cb_tab(tab, cx))
+                .child(theme::icon_xs(
+                    tab.icon(),
+                    if is_active {
+                        theme::accent_text()
+                    } else {
+                        theme::text_muted()
+                    },
+                ))
+                .child(label)
+                .when(tab == ArtifactSubTab::Evidence && props.batch_explaining, |el| {
                     el.child(Spinner::new().with_size(Size::XSmall))
                 }),
         );
+    }
 
-    if props.evidences.is_empty() {
-        right_ev = right_ev.child(
-            div()
-                .p_3()
-                .text_xs()
-                .text_color(theme::text_muted())
-                .child("当前产物尚未关联独立的 EvidenceRef 记录。"),
-        );
-    } else {
-        let mut ev_list = div()
-            .id("artifact-ev-list-scroll")
-            .flex_1()
-            .min_h(px(140.0))
-            .overflow_y_scrollbar()
-            .pr(px(theme::SCROLLBAR_GUTTER_PX))
-            .flex()
-            .flex_col();
-
-        let total_ev = props.evidences.len();
-        for (idx, ev) in props.evidences.iter().enumerate() {
-            let is_sel = props.selected_evidence_id == Some(ev.id.as_str());
-            let ev_id = ev.id.clone();
-            let cb = actions.on_select_evidence.clone();
-            let origin_label = origin_badge_label(ev);
-            let (verify_status, _) = audit_evidence_record(ev);
-            let has_exp = props.explanations.contains_key(&ev.id);
-            let formatted_val = format_evidence_value(ev);
-
-            ev_list = ev_list.child(
+    let main_content = match props.active_sub_tab {
+        ArtifactSubTab::Report => render_artifact_doc_body(
+            art,
+            props.json_view,
+            props.series_hover,
+            on_json_action,
+            actions.on_series_hover,
+        )
+        .into_any_element(),
+        ArtifactSubTab::Supporting => {
+            if props.supporting_artifacts.is_empty() {
                 div()
-                    .id(("ev-card", idx))
-                    .w_full()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .px_2p5()
-                    .py_2()
-                    .cursor_pointer()
-                    .bg(if is_sel {
-                        theme::accent_bg()
-                    } else {
-                        theme::bg_surface()
-                    })
-                    .border_1()
-                    .border_color(if is_sel {
-                        theme::border_focus()
-                    } else if idx + 1 < total_ev {
-                        theme::border_subtle()
-                    } else {
-                        theme::bg_surface()
-                    })
-                    .hover(|s| {
-                        s.bg(if is_sel {
-                            theme::accent_bg()
-                        } else {
-                            theme::bg_hover()
-                        })
-                    })
-                    .active(|s| s.bg(theme::bg_active_tab()))
-                    .on_click(move |_, _, cx| cb(ev_id.clone(), cx))
+                    .size_full()
+                    .p_6()
                     .flex()
-                    .flex_col()
-                    .gap_0p5()
+                    .items_center()
+                    .justify_center()
                     .child(
                         div()
-                            .w_full()
-                            .min_w_0()
+                            .max_w(px(420.0))
+                            .p_6()
+                            .rounded_xl()
+                            .bg(theme::bg_surface())
+                            .border_1()
+                            .border_color(theme::border_subtle())
                             .flex()
+                            .flex_col()
                             .items_center()
-                            .justify_between()
-                            .gap_1p5()
-                            .text_xs()
+                            .gap_2()
+                            .child(theme::icon_md(IconName::Layers, theme::text_muted()))
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
+                                    .text_sm()
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme::text_primary())
-                                    .truncate()
-                                    .child(format!("[E{}] {}", idx + 1, ev.metric)),
+                                    .text_color(theme::text_secondary())
+                                    .child("当前报告没有独立的过程产物"),
                             )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .text_center()
+                                    .child("如智能体在生成本报告前输出过 JSON 行情数据、Python 定量分析等，将会在此按序聚合展示。"),
+                            ),
+                    )
+                    .into_any_element()
+            } else {
+                let selected_sup = props
+                    .active_supporting_id
+                    .and_then(|sid| props.supporting_artifacts.iter().find(|s| s.id == sid))
+                    .or_else(|| props.supporting_artifacts.first())
+                    .expect("supporting_artifacts is non-empty");
+
+                let mut sup_list = div()
+                    .id("artifact-chain-list-scroll")
+                    .w(px(252.0))
+                    .h_full()
+                    .flex_shrink_0()
+                    .overflow_y_scrollbar()
+                    .p_2()
+                    .bg(theme::bg_sidebar())
+                    .border_r_1()
+                    .border_color(theme::border_subtle())
+                    .flex()
+                    .flex_col()
+                    .gap_1p5();
+
+                for (idx, sup) in props.supporting_artifacts.iter().enumerate() {
+                    let is_sel = sup.id == selected_sup.id;
+                    let sup_id = sup.id.clone();
+                    let cb_sup = on_select_supporting_list.clone();
+                    let created_short: String = sup.created_at.chars().take(19).collect();
+                    let kind_short = artifact_kind_short_label(&sup.kind).to_string();
+                    let sym_label = sup
+                        .symbol
+                        .as_deref()
+                        .unwrap_or(theme::EMPTY_VALUE)
+                        .to_string();
+
+                    sup_list = sup_list.child(
+                        div()
+                            .id(("chain-rail-item", idx))
+                            .w_full()
+                            .min_w_0()
+                            .px_2p5()
+                            .py_2()
+                            .rounded_lg()
+                            .cursor_pointer()
+                            .bg(if is_sel {
+                                theme::accent_bg()
+                            } else {
+                                theme::bg_surface()
+                            })
+                            .border_1()
+                            .border_color(if is_sel {
+                                theme::border_focus()
+                            } else {
+                                theme::border_subtle()
+                            })
+                            .hover(move |s| {
+                                s.bg(if is_sel {
+                                    theme::accent_bg()
+                                } else {
+                                    theme::bg_hover()
+                                })
+                            })
+                            .active(|s| s.bg(theme::bg_active_tab()))
+                            .on_click(move |_, _, cx| cb_sup(Some(sup_id.clone()), cx))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_1()
-                                    .flex_shrink_0()
-                                    .when(has_exp, |el| {
-                                        el.child(theme::icon_xs(
-                                            IconName::Check,
-                                            theme::status_ok(),
-                                        ))
-                                    })
+                                    .justify_between()
+                                    .gap_1p5()
+                                    .text_xs()
                                     .child(
                                         div()
-                                            .whitespace_nowrap()
-                                            .px_1()
-                                            .py(px(1.0))
-                                            .rounded_full()
-                                            .bg(theme::bg_elevated())
-                                            .text_color(verification_color(verify_status))
-                                            .child(origin_label),
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .min_w_0()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if is_sel {
+                                                theme::accent_text()
+                                            } else {
+                                                theme::text_primary()
+                                            })
+                                            .child(theme::icon_xs(
+                                                artifact_kind_icon(&sup.kind),
+                                                if is_sel {
+                                                    theme::accent_text()
+                                                } else {
+                                                    theme::text_muted()
+                                                },
+                                            ))
+                                            .child(format!("#{} {kind_short}", idx + 1)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_family(theme::mono_font())
+                                            .text_color(theme::text_muted())
+                                            .child(sym_label),
                                     ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_primary())
+                                    .truncate()
+                                    .child(sup.title.clone()),
+                            )
+                            .when(!created_short.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .font_family(theme::mono_font())
+                                        .text_color(theme::text_muted())
+                                        .child(created_short),
+                                )
+                            }),
+                    );
+                }
+
+                let sup_meta_bar = div()
+                    .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .px_3()
+                    .py_2()
+                    .bg(theme::bg_surface())
+                    .border_b_1()
+                    .border_color(theme::border_subtle())
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(140.0))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(theme::icon_xs(
+                                artifact_kind_icon(&selected_sup.kind),
+                                theme::accent_text(),
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text_primary())
+                                    .truncate()
+                                    .child(selected_sup.title.clone()),
                             ),
                     )
                     .child(
                         div()
-                            .w_full()
-                            .min_w_0()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .flex_shrink_0()
+                            .text_xs()
                             .font_family(theme::mono_font())
-                            .text_color(theme::text_primary())
-                            .truncate()
-                            .child(formatted_val),
-                    )
+                            .text_color(theme::text_muted())
+                            .child(format!(
+                                "{} · {}",
+                                selected_sup.symbol.as_deref().unwrap_or(theme::EMPTY_VALUE),
+                                artifact_kind_full_label(&selected_sup.kind),
+                            )),
+                    );
+
+                let sup_detail = div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(sup_meta_bar)
                     .child(
                         div()
-                            .w_full()
+                            .flex_1()
+                            .min_h_0()
                             .min_w_0()
-                            .text_xs()
-                            .text_color(theme::text_muted())
-                            .truncate()
-                            .child(format!(
-                                "{} · {} · {}",
-                                ev.source,
-                                ev.endpoint,
-                                ev.period.as_deref().unwrap_or(theme::EMPTY_VALUE)
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .child(theme::tab_switch_transition(
+                                format!("artifact-sup-detail-{}", selected_sup.id),
+                                render_artifact_doc_body(
+                                    selected_sup,
+                                    props.json_view,
+                                    props.series_hover,
+                                    on_json_action,
+                                    actions.on_series_hover,
+                                ),
                             )),
-                    )
-                    .when_some(ev.formula.clone(), |el, formula| {
-                        el.child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .text_xs()
-                                .text_color(theme::text_secondary())
-                                .truncate()
-                                .child(format!("公式: {formula}")),
-                        )
-                    }),
-            );
-        }
+                    );
 
-        right_ev = right_ev.child(ev_list);
-
-        if let Some(selected_ev) = props
-            .selected_evidence_id
-            .and_then(|id| props.evidences.iter().find(|e| e.id == id))
-            .or_else(|| props.evidences.first())
-        {
-            right_ev = right_ev.child(
                 div()
-                    .id("artifact-ev-detail-scroll")
-                    .max_h(px(340.0))
+                    .size_full()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .flex()
+                    .child(sup_list)
+                    .child(sup_detail)
+                    .into_any_element()
+            }
+        }
+        ArtifactSubTab::Evidence => {
+            if props.evidences.is_empty() {
+                div()
+                    .size_full()
+                    .p_6()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .max_w(px(420.0))
+                            .p_6()
+                            .rounded_xl()
+                            .bg(theme::bg_surface())
+                            .border_1()
+                            .border_color(theme::border_subtle())
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap_2()
+                            .child(theme::icon_md(IconName::ShieldCheck, theme::text_muted()))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::text_secondary())
+                                    .child("当前报告尚未关联独立的 EvidenceRef 核验证据"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .text_center()
+                                    .child("当智能体引用行情接口或定量计算指标生成结论时，可溯源的核验证据将汇总在此供逐条审计。"),
+                            ),
+                    )
+                    .into_any_element()
+            } else {
+                let selected_ev = props
+                    .selected_evidence_id
+                    .and_then(|id| props.evidences.iter().find(|e| e.id == id))
+                    .or_else(|| props.evidences.first())
+                    .expect("evidences is non-empty");
+
+                let mut ev_list = div()
+                    .id("artifact-ev-list-scroll")
+                    .w(px(320.0))
+                    .h_full()
                     .flex_shrink_0()
                     .overflow_y_scrollbar()
-                    .pr(px(theme::SCROLLBAR_GUTTER_PX))
-                    .border_t_1()
-                    .border_color(theme::border_strong())
-                    .bg(theme::bg_elevated())
-                    .child(render_selected_evidence_audit_card(
-                        selected_ev,
-                        props.explanations.get(&selected_ev.id),
-                        props.explaining_evidence_id == Some(selected_ev.id.as_str()),
-                        props.fast_model_label,
-                        actions.on_explain_evidence,
-                        actions.on_jump_to_source,
-                        actions.on_ask_agent,
-                    )),
-            );
+                    .p_2()
+                    .bg(theme::bg_sidebar())
+                    .border_r_1()
+                    .border_color(theme::border_subtle())
+                    .flex()
+                    .flex_col()
+                    .gap_1p5();
+
+                for (idx, ev) in props.evidences.iter().enumerate() {
+                    let is_sel = ev.id == selected_ev.id;
+                    let ev_id = ev.id.clone();
+                    let cb = actions.on_select_evidence.clone();
+                    let origin_label = origin_badge_label(ev);
+                    let (verify_status, _) = audit_evidence_record(ev);
+                    let has_exp = props.explanations.contains_key(&ev.id);
+                    let formatted_val = format_evidence_value(ev);
+
+                    ev_list = ev_list.child(
+                        div()
+                            .id(("ev-card", idx))
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .px_2p5()
+                            .py_2()
+                            .rounded_lg()
+                            .cursor_pointer()
+                            .bg(if is_sel {
+                                theme::accent_bg()
+                            } else {
+                                theme::bg_surface()
+                            })
+                            .border_1()
+                            .border_color(if is_sel {
+                                theme::border_focus()
+                            } else {
+                                theme::border_subtle()
+                            })
+                            .hover(move |s| {
+                                s.bg(if is_sel {
+                                    theme::accent_bg()
+                                } else {
+                                    theme::bg_hover()
+                                })
+                            })
+                            .active(|s| s.bg(theme::bg_active_tab()))
+                            .on_click(move |_, _, cx| cb(ev_id.clone(), cx))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_1p5()
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::text_primary())
+                                            .truncate()
+                                            .child(format!("[E{}] {}", idx + 1, ev.metric)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .flex_shrink_0()
+                                            .when(has_exp, |el| {
+                                                el.child(theme::icon_xs(
+                                                    IconName::Check,
+                                                    theme::status_ok(),
+                                                ))
+                                            })
+                                            .child(
+                                                div()
+                                                    .whitespace_nowrap()
+                                                    .px_1p5()
+                                                    .py(px(1.0))
+                                                    .rounded_full()
+                                                    .bg(theme::bg_elevated())
+                                                    .border_1()
+                                                    .border_color(theme::border_subtle())
+                                                    .text_color(verification_color(verify_status))
+                                                    .child(origin_label),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .font_family(theme::mono_font())
+                                    .text_color(theme::text_primary())
+                                    .truncate()
+                                    .child(formatted_val),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .truncate()
+                                    .child(format!(
+                                        "{} · {} · {}",
+                                        ev.source,
+                                        ev.endpoint,
+                                        ev.period.as_deref().unwrap_or(theme::EMPTY_VALUE)
+                                    )),
+                            )
+                            .when_some(ev.formula.clone(), |el, formula| {
+                                el.child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(theme::text_secondary())
+                                        .truncate()
+                                        .child(format!("公式: {formula}")),
+                                )
+                            }),
+                    );
+                }
+
+                let ev_detail = div()
+                    .id("artifact-ev-detail-scroll")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .p_4()
+                    .bg(theme::bg_root())
+                    .child(theme::section_reveal_transition(
+                        format!("artifact-ev-audit-{}", selected_ev.id),
+                        render_selected_evidence_audit_card(
+                            selected_ev,
+                            props.explanations.get(&selected_ev.id),
+                            props.explaining_evidence_id == Some(selected_ev.id.as_str()),
+                            props.fast_model_label,
+                            actions.on_explain_evidence,
+                            actions.on_jump_to_source,
+                            actions.on_ask_agent,
+                        ),
+                    ));
+
+                div()
+                    .size_full()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .flex()
+                    .child(ev_list)
+                    .child(ev_detail)
+                    .into_any_element()
+            }
         }
-    }
+    };
 
     div()
         .size_full()
         .min_w_0()
+        .min_h_0()
         .overflow_hidden()
-        .p_2p5()
         .bg(theme::bg_root())
         .flex()
-        .gap_2p5()
-        .child(left_doc)
-        .child(right_ev)
+        .flex_col()
+        .child(header_bar)
+        .child(sub_tab_bar)
+        .when_some(props.action_notice, |el, notice| {
+            let notice_box = div()
+                .flex_shrink_0()
+                .mx_4()
+                .mt_2p5()
+                .px_3()
+                .py_2()
+                .rounded_lg()
+                .bg(theme::bg_elevated())
+                .border_1()
+                .border_color(theme::border_subtle())
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_xs()
+                .text_color(theme::text_secondary())
+                .child(theme::icon_xs(IconName::Info, theme::accent_text()))
+                .child(div().flex_1().min_w_0().child(notice.to_string()));
+            el.child(theme::section_reveal_transition(
+                format!("artifact-notice-{}", notice),
+                notice_box,
+            ))
+        })
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(theme::tab_switch_transition(
+                    format!("artifact-subtab-panel-{}-{:?}", art.id, props.active_sub_tab),
+                    main_content,
+                )),
+        )
+}
+
+fn render_artifact_doc_body(
+    displayed_art: &ArtifactRecord,
+    json_view: &JsonViewState,
+    series_hover: &SeriesChartHoverState,
+    on_json_action: JsonActionCb,
+    on_series_hover: SeriesHoverCb,
+) -> gpui_kit::AnyElement {
+    let body_text = displayed_art
+        .markdown_body
+        .clone()
+        .unwrap_or_else(|| format!("```json\n{}\n```", displayed_art.content_json));
+
+    let quant_parsed = (displayed_art.kind == "quant_analysis")
+        .then(|| serde_json::from_str::<QuantArtifactContent>(&displayed_art.content_json).ok())
+        .flatten();
+    let watchlist_scan_parsed = quant_parsed
+        .is_none()
+        .then(|| {
+            serde_json::from_str::<WatchlistScanArtifactContent>(&displayed_art.content_json)
+                .ok()
+                .filter(|scan| scan.kind == "watchlist_fast_scan" && !scan.items.is_empty())
+        })
+        .flatten();
+    let parsed_json_for_viewer = if quant_parsed.is_none()
+        && watchlist_scan_parsed.is_none()
+        && is_json_only_artifact(displayed_art)
+    {
+        json_view.prepared_json(&displayed_art.id, &displayed_art.content_json)
+    } else {
+        None
+    };
+
+    if let Some(prepared_json) = parsed_json_for_viewer {
+        // JSON 查看器直接撑满剩余全部高度，所有滚动均发生在 JSON 预览窗口内部
+        div()
+            .flex_1()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .p_3()
+            .flex()
+            .flex_col()
+            .child(render_json_viewer(
+                format!("artifact-json-{}", displayed_art.id),
+                prepared_json,
+                &displayed_art.content_json,
+                json_view,
+                on_json_action,
+            ))
+            .into_any_element()
+    } else {
+        let mut body_container = div()
+            .id("artifact-doc-scroll")
+            .flex_1()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_y_scrollbar()
+            .p_4()
+            .pr(px(16.0 + theme::SCROLLBAR_GUTTER_PX))
+            .flex()
+            .flex_col()
+            .gap_3();
+        if let Some(quant) = quant_parsed {
+            body_container = body_container.child(render_quant_summary_strip(&quant));
+            for m in &quant.metrics {
+                body_container = body_container.child(render_quant_metrics_card(m));
+            }
+            for (s_idx, s) in quant.series.iter().enumerate() {
+                body_container = body_container.child(render_series_chart(
+                    format!("{}-s-{s_idx}", displayed_art.id),
+                    s,
+                    series_hover,
+                    on_series_hover.clone(),
+                ));
+            }
+            for (t_idx, t) in quant.tables.iter().enumerate() {
+                body_container = body_container.child(render_quant_table(t_idx, t));
+            }
+            if !quant.stdout.trim().is_empty() || !quant.code.trim().is_empty() {
+                body_container = body_container.child(theme::markdown_view(
+                    gpui_kit::SharedString::from(format!("art-md-{}", displayed_art.id)),
+                    body_text,
+                ));
+            }
+        } else if let Some(scan) = watchlist_scan_parsed {
+            body_container = body_container.child(render_watchlist_scan_body(&scan));
+        } else {
+            body_container = body_container.child(theme::markdown_view(
+                gpui_kit::SharedString::from(format!("art-md-{}", displayed_art.id)),
+                body_text,
+            ));
+        }
+        body_container.into_any_element()
+    }
 }
 
 fn render_selected_evidence_audit_card(
@@ -564,7 +1033,7 @@ fn render_selected_evidence_audit_card(
     on_explain: ExplainEvidenceCb,
     on_jump: JumpToSourceCb,
     on_ask_agent: AskAgentCb,
-) -> impl IntoElement {
+) -> gpui_kit::AnyElement {
     let (status, note) = audit_evidence_record(ev);
     let ev_id_gen = ev.id.clone();
     let ev_id_regen = ev.id.clone();
@@ -582,50 +1051,82 @@ fn render_selected_evidence_audit_card(
     );
 
     let mut card = div()
-        .p_2p5()
+        .w_full()
+        .p_4()
+        .rounded_xl()
+        .bg(theme::bg_surface())
+        .border_1()
+        .border_color(theme::border_subtle())
         .flex()
         .flex_col()
-        .gap_2()
+        .gap_3()
         .child(
             div()
                 .flex()
-                .items_center()
+                .flex_wrap()
+                .items_start()
                 .justify_between()
-                .gap_1p5()
+                .gap_2()
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
+                        .flex_1()
                         .min_w_0()
-                        .child(theme::icon_xs(IconName::ShieldCheck, theme::accent_text()))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
                         .child(
                             div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .min_w_0()
+                                .child(theme::icon_xs(IconName::ShieldCheck, theme::accent_text()))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::text_primary())
+                                        .truncate()
+                                        .child(ev.metric.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_weight(FontWeight::BOLD)
+                                .font_family(theme::mono_font())
                                 .text_color(theme::text_primary())
-                                .truncate()
-                                .child("证据溯源与解读"),
+                                .child(formatted_val),
                         ),
                 )
                 .child(
                     div()
                         .flex_shrink_0()
                         .whitespace_nowrap()
-                        .px_1p5()
-                        .py(px(1.0))
+                        .px_2()
+                        .py_0p5()
                         .rounded_full()
-                        .bg(theme::bg_root())
+                        .bg(theme::bg_elevated())
+                        .border_1()
+                        .border_color(theme::border_subtle())
                         .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(verification_color(status))
                         .child(status.label_zh()),
                 ),
         )
         .child(
             div()
+                .p_3()
+                .rounded_lg()
+                .bg(theme::bg_root())
+                .border_1()
+                .border_color(theme::border_subtle())
                 .flex()
                 .flex_col()
-                .gap_1()
+                .gap_2()
                 .child(
                     div()
                         .text_xs()
@@ -634,14 +1135,70 @@ fn render_selected_evidence_audit_card(
                 )
                 .child(
                     div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_x_4()
+                        .gap_y_1()
                         .text_xs()
                         .font_family(theme::mono_font())
-                        .text_color(theme::text_muted())
-                        .child(format!(
-                            "采集: {}",
-                            ev.retrieved_at.chars().take(19).collect::<String>()
-                        )),
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(div().text_color(theme::text_muted()).child("标的"))
+                                .child(div().text_color(theme::text_primary()).child(ev.symbol.clone())),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(div().text_color(theme::text_muted()).child("来源"))
+                                .child(
+                                    div()
+                                        .text_color(theme::text_secondary())
+                                        .child(format!("{} / {}", ev.source, ev.endpoint)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(div().text_color(theme::text_muted()).child("周期"))
+                                .child(
+                                    div()
+                                        .text_color(theme::text_secondary())
+                                        .child(ev.period.as_deref().unwrap_or(theme::EMPTY_VALUE).to_string()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(div().text_color(theme::text_muted()).child("采集"))
+                                .child(
+                                    div()
+                                        .text_color(theme::text_secondary())
+                                        .child(ev.retrieved_at.chars().take(19).collect::<String>()),
+                                ),
+                        ),
                 )
+                .when_some(ev.formula.clone(), |el, formula| {
+                    el.child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(theme::bg_elevated())
+                            .text_xs()
+                            .font_family(theme::mono_font())
+                            .text_color(theme::text_secondary())
+                            .child(format!("公式: {formula}")),
+                    )
+                })
                 .child(
                     div()
                         .pt_0p5()
@@ -707,7 +1264,8 @@ fn render_selected_evidence_audit_card(
         );
 
     if is_explaining {
-        ai_layer = ai_layer.child(
+        ai_layer = ai_layer.child(theme::section_reveal_transition(
+            format!("ev-ai-loading-{}", ev.id),
             div()
                 .flex()
                 .items_center()
@@ -717,9 +1275,14 @@ fn render_selected_evidence_audit_card(
                 .text_color(theme::text_muted())
                 .child(Spinner::new().with_size(Size::XSmall))
                 .child("正在生成解读..."),
-        );
+        ));
     } else if let Some(exp_rec) = exp {
-        ai_layer = ai_layer
+        let exp_body = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_1p5()
             .child(theme::markdown_view(
                 gpui_kit::SharedString::from(format!(
                     "ev-exp-md-{}-{}",
@@ -738,18 +1301,24 @@ fn render_selected_evidence_audit_card(
                         }),
                 ),
             );
+        ai_layer = ai_layer.child(theme::section_reveal_transition(
+            format!("ev-ai-result-{}-{}", ev.id, exp_rec.generated_at),
+            exp_body,
+        ));
     } else {
         ai_layer = ai_layer.child(
-            Button::new("btn-ev-quick-explain")
-                .compact()
-                .primary()
-                .label("快速解读该证据")
-                .on_click(move |_, _, cx| on_explain(ev_id_gen.clone(), false, cx)),
+            div().flex().items_center().justify_start().pt_0p5().child(
+                Button::new("btn-ev-quick-explain")
+                    .compact()
+                    .primary()
+                    .label("快速解读该证据")
+                    .on_click(move |_, _, cx| on_explain(ev_id_gen.clone(), false, cx)),
+            ),
         );
     }
 
     card = card.child(ai_layer);
-    card
+    card.into_any_element()
 }
 
 fn verification_color(status: EvidenceVerificationStatus) -> gpui_kit::Hsla {
@@ -834,7 +1403,8 @@ fn render_watchlist_scan_body(scan: &WatchlistScanArtifactContent) -> impl IntoE
                 .min_w_0()
                 .px_3()
                 .py_2p5()
-                .bg(theme::bg_root())
+                .rounded_lg()
+                .bg(theme::bg_surface())
                 .border_1()
                 .border_color(theme::border_subtle())
                 .flex()
@@ -898,6 +1468,8 @@ fn render_watchlist_scan_body(scan: &WatchlistScanArtifactContent) -> impl IntoE
                                 )
                                 .child(
                                     div()
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
                                         .px_1p5()
                                         .py_0p5()
                                         .rounded_full()
@@ -958,7 +1530,8 @@ fn render_quant_summary_strip(quant: &QuantArtifactContent) -> impl IntoElement 
     div()
         .px_3()
         .py_1p5()
-        .bg(theme::bg_root())
+        .rounded_lg()
+        .bg(theme::bg_surface())
         .border_1()
         .border_color(theme::border_subtle())
         .flex()
@@ -987,6 +1560,7 @@ fn render_quant_metrics_card(m: &EmittedMetrics) -> impl IntoElement {
                 .overflow_hidden()
                 .px_2p5()
                 .py_1p5()
+                .rounded_lg()
                 .bg(theme::bg_root())
                 .border_1()
                 .border_color(theme::border_subtle())
@@ -1022,7 +1596,8 @@ fn render_quant_metrics_card(m: &EmittedMetrics) -> impl IntoElement {
         .min_w_0()
         .overflow_hidden()
         .p_3()
-        .bg(theme::bg_elevated())
+        .rounded_xl()
+        .bg(theme::bg_surface())
         .border_1()
         .border_color(theme::border_subtle())
         .flex()
@@ -1061,12 +1636,16 @@ fn format_quant_cell(cell: &serde_json::Value) -> String {
 }
 
 fn render_quant_table(table_idx: usize, t: &EmittedTable) -> impl IntoElement {
-    let mut container = div()
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let container = div()
         .w_full()
         .min_w_0()
         .overflow_hidden()
         .p_3()
-        .bg(theme::bg_root())
+        .rounded_xl()
+        .bg(theme::bg_surface())
         .border_1()
         .border_color(theme::border_subtle())
         .flex()
@@ -1108,114 +1687,51 @@ fn render_quant_table(table_idx: usize, t: &EmittedTable) -> impl IntoElement {
         .columns
         .len()
         .max(t.rows.iter().map(|r| r.len()).max().unwrap_or(0));
-    let mut col_widths = Vec::with_capacity(col_count);
-    let mut col_numeric = Vec::with_capacity(col_count);
-    for col_idx in 0..col_count {
-        let mut max_units = t
-            .columns
-            .get(col_idx)
-            .map(|c| {
-                c.chars()
-                    .map(|ch| if ch.is_ascii() { 1.0_f32 } else { 1.85_f32 })
-                    .sum::<f32>()
+    let mut rows = Vec::with_capacity(t.rows.len().min(60) + 1);
+
+    let header_cells: Vec<crate::report_table::ReportTableCell> = (0..col_count)
+        .map(|c_idx| {
+            let text = t.columns.get(c_idx).cloned().unwrap_or_default();
+            crate::report_table::ReportTableCell::header(text)
+        })
+        .collect();
+    rows.push(header_cells);
+
+    for row in t.rows.iter().take(60) {
+        let cells: Vec<crate::report_table::ReportTableCell> = (0..col_count)
+            .map(|c_idx| {
+                let text = row
+                    .get(c_idx)
+                    .map(format_quant_cell)
+                    .unwrap_or_else(|| theme::EMPTY_VALUE.to_string());
+                crate::report_table::ReportTableCell::plain(text)
             })
-            .unwrap_or(0.0);
-        let mut seen_digit = false;
-        let mut all_num = !t.rows.is_empty();
-        for row in t.rows.iter().take(60) {
-            if let Some(val) = row.get(col_idx) {
-                let s = format_quant_cell(val);
-                let u: f32 = s
-                    .chars()
-                    .map(|ch| if ch.is_ascii() { 1.0_f32 } else { 1.85_f32 })
-                    .sum();
-                if u > max_units {
-                    max_units = u;
-                }
-                if s.chars().any(|c| c.is_ascii_digit()) {
-                    seen_digit = true;
-                }
-                if !theme::looks_like_numeric_cell(&s) {
-                    all_num = false;
-                }
-            }
-        }
-        col_numeric.push(seen_digit && all_num);
-        col_widths.push((max_units * 7.2 + 20.0).clamp(80.0, 200.0));
-    }
-    let gap_total = col_count.saturating_sub(1) as f32 * 8.0;
-    let total_min_w = col_widths.iter().sum::<f32>() + gap_total + 24.0;
-
-    let mut table_track = div()
-        .min_w(px(total_min_w))
-        .w_full()
-        .flex()
-        .flex_col()
-        .pb(px(theme::SCROLLBAR_GUTTER_PX));
-
-    let mut header = div()
-        .w_full()
-        .flex()
-        .items_center()
-        .gap_2()
-        .px_2p5()
-        .py_1p5()
-        .bg(theme::bg_elevated())
-        .border_b_1()
-        .border_color(theme::border_strong())
-        .text_xs()
-        .font_weight(FontWeight::SEMIBOLD)
-        .font_family(theme::mono_font())
-        .text_color(theme::text_secondary());
-    for (c_idx, col) in t.columns.iter().enumerate() {
-        let col_w = col_widths.get(c_idx).copied().unwrap_or(80.0);
-        let mut cell = div().flex_1().min_w(px(col_w)).overflow_hidden().truncate();
-        if col_numeric.get(c_idx).copied().unwrap_or(c_idx > 0) {
-            cell = cell.text_right();
-        }
-        header = header.child(cell.child(col.clone()));
-    }
-    table_track = table_track.child(header);
-
-    for (r_idx, row) in t.rows.iter().take(60).enumerate() {
-        let mut r_div = div()
-            .w_full()
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_2p5()
-            .py_1p5()
-            .bg(if r_idx % 2 == 0 {
-                theme::bg_surface()
-            } else {
-                theme::bg_root()
-            })
-            .border_b_1()
-            .border_color(theme::border_subtle())
-            .text_xs()
-            .font_family(theme::mono_font())
-            .text_color(theme::text_primary());
-        for (c_idx, cell) in row.iter().enumerate() {
-            let col_w = col_widths.get(c_idx).copied().unwrap_or(80.0);
-            let cell_str = format_quant_cell(cell);
-            let mut cell_el = div().flex_1().min_w(px(col_w)).overflow_hidden().truncate();
-            if col_numeric.get(c_idx).copied().unwrap_or(c_idx > 0) {
-                cell_el = cell_el.text_right();
-            }
-            r_div = r_div.child(cell_el.child(cell_str));
-        }
-        table_track = table_track.child(r_div);
+            .collect();
+        rows.push(cells);
     }
 
-    container = container.child(
-        div()
-            .w_full()
-            .min_w_0()
-            .overflow_x_scrollbar()
-            .id(("quant-table-x", table_idx))
-            .child(table_track),
-    );
-    container
+    let mut hasher = DefaultHasher::new();
+    "quant-table".hash(&mut hasher);
+    table_idx.hash(&mut hasher);
+    t.title.hash(&mut hasher);
+    rows.len().hash(&mut hasher);
+    col_count.hash(&mut hasher);
+    if let Some(first_row) = rows.first() {
+        for c in first_row {
+            c.text.hash(&mut hasher);
+        }
+    }
+    if rows.len() > 1
+        && let Some(last_row) = rows.last()
+    {
+        for c in last_row {
+            c.text.hash(&mut hasher);
+        }
+    }
+    let table_id = hasher.finish();
+
+    let table_data = crate::report_table::ReportTableData::new(table_id, Vec::new(), rows);
+    container.child(crate::report_table::ReportTableElement::new(table_data))
 }
 
 #[cfg(test)]

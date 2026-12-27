@@ -83,6 +83,13 @@ pub enum ChatEntry {
     AssistantTurn(AssistantTurnState),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AgentPanelLayoutMode {
+    #[default]
+    Sidebar,
+    AgentView,
+}
+
 pub struct AgentPanelViewProps<'a> {
     pub active_symbol: &'a str,
     pub provider_label: &'a str,
@@ -92,6 +99,7 @@ pub struct AgentPanelViewProps<'a> {
     pub fast_model_label: &'a str,
     pub show_model_picker: bool,
     pub show_history_drawer: bool,
+    pub show_usage_popover: bool,
     pub recent_sessions: &'a [SessionRecord],
     pub active_session_id: Option<&'a str>,
     pub is_running: bool,
@@ -106,6 +114,9 @@ pub struct AgentPanelViewProps<'a> {
     pub pending_approvals: &'a [ApprovalRequest],
     pub scroll_handle: &'a ScrollHandle,
     pub show_jump_to_bottom: bool,
+    pub layout_mode: AgentPanelLayoutMode,
+    pub active_stage_call_id: Option<&'a str>,
+    pub thinking_scroll_handles: &'a std::collections::HashMap<(usize, usize), ScrollHandle>,
 }
 
 pub type QuickPromptCb = Box<dyn Fn(String, Option<String>, &mut App)>;
@@ -113,21 +124,24 @@ pub type SendPromptCb = Box<dyn Fn(&mut Window, &mut App)>;
 pub type OpenArtifactCb = std::rc::Rc<Box<dyn Fn(String, &mut Window, &mut App)>>;
 pub type ResolveApprovalCb = std::rc::Rc<Box<dyn Fn(String, ApprovalDecision, &mut App)>>;
 pub type ToggleSegmentCb = std::rc::Rc<Box<dyn Fn(usize, usize, &mut App)>>;
+pub type SelectToolCallCb = std::rc::Rc<Box<dyn Fn(String, &mut App)>>;
 pub type ScrollWheelCb = Box<dyn Fn(&ScrollEvent, &mut Window, &mut App)>;
 pub type SwitchModelCb = std::rc::Rc<Box<dyn Fn(String, String, &mut App)>>;
 pub type SelectSessionCb = std::rc::Rc<Box<dyn Fn(String, &mut App)>>;
 pub type ImportFilesCb = std::rc::Rc<Box<dyn Fn(&mut Window, &mut App)>>;
 pub type RemoveFileCb = std::rc::Rc<Box<dyn Fn(String, &mut App)>>;
 pub type RetryLastCb = std::rc::Rc<Box<dyn Fn(&mut App)>>;
+pub type ToggleBoolCb = Box<dyn Fn(bool, &mut App)>;
 
 pub struct AgentPanelActions {
     pub on_toggle_context: Box<dyn Fn(&mut App)>,
-    pub on_toggle_follow_trace: Box<dyn Fn(bool, &mut App)>,
+    pub on_toggle_follow_trace: ToggleBoolCb,
     pub on_import_files: ImportFilesCb,
     pub on_remove_file: RemoveFileCb,
     pub on_quick_prompt: QuickPromptCb,
     pub on_toggle_plan: Box<dyn Fn(&mut App)>,
     pub on_toggle_segment: ToggleSegmentCb,
+    pub on_select_tool_call: Option<SelectToolCallCb>,
     pub on_clear_chat: Box<dyn Fn(&mut App)>,
     pub on_toggle_model_picker: Box<dyn Fn(&mut App)>,
     pub on_switch_primary_model: SwitchModelCb,
@@ -141,6 +155,7 @@ pub struct AgentPanelActions {
     pub on_resolve_approval: ResolveApprovalCb,
     pub on_scroll_wheel: ScrollWheelCb,
     pub on_jump_to_bottom: Box<dyn Fn(&mut App)>,
+    pub on_hover_usage: ToggleBoolCb,
 }
 
 #[allow(dead_code)]
@@ -190,6 +205,7 @@ pub fn render_agent_panel(
         on_quick_prompt,
         on_toggle_plan,
         on_toggle_segment,
+        on_select_tool_call,
         on_clear_chat,
         on_toggle_model_picker,
         on_switch_primary_model,
@@ -203,25 +219,33 @@ pub fn render_agent_panel(
         on_resolve_approval,
         on_scroll_wheel,
         on_jump_to_bottom,
+        on_hover_usage,
     } = actions;
 
     let on_quick_prompt = std::rc::Rc::new(on_quick_prompt);
+    let is_agent_view = props.layout_mode == AgentPanelLayoutMode::AgentView;
+    let panel_bg = if is_agent_view {
+        theme::bg_root()
+    } else {
+        theme::bg_sidebar()
+    };
 
     let mut panel = div()
         .w_full()
         .min_w_0()
         .h_full()
         .overflow_hidden()
-        .bg(theme::bg_sidebar())
-        .border_l_1()
-        .border_color(theme::border_subtle())
+        .bg(panel_bg)
+        .when(!is_agent_view, |el| {
+            el.border_l_1().border_color(theme::border_subtle())
+        })
         .flex()
         .flex_col();
 
-    // 1. 极简单行顶部控制栏（模型快捷切换 + 历史 + 新对话）
+    // 1. 极简单行顶部控制栏（左侧「对话」标题 + 右侧历史与新对话）
     panel = panel.child(
         div()
-            .px_2p5()
+            .px_3()
             .py_1p5()
             .border_b_1()
             .border_color(theme::border_subtle())
@@ -231,49 +255,10 @@ pub fn render_agent_panel(
             .gap_1p5()
             .child(
                 div()
-                    .id("agent-model-picker-btn")
-                    .flex_1()
-                    .min_w_0()
-                    .cursor_pointer()
-                    .px_2()
-                    .py_1()
-                    .rounded_lg()
-                    .bg(if props.show_model_picker {
-                        theme::accent_bg()
-                    } else {
-                        theme::bg_root()
-                    })
-                    .border_1()
-                    .border_color(if props.show_model_picker {
-                        theme::border_focus()
-                    } else {
-                        theme::border_subtle()
-                    })
-                    .hover(|s| s.bg(theme::bg_hover()))
-                    .active(|s| s.bg(theme::bg_active_tab()))
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .on_click(move |_, _, cx| on_toggle_model_picker(cx))
-                    .tooltip(|window, cx| {
-                        Tooltip::new("快捷切换主力投研模型或打开模型配置").build(window, cx)
-                    })
-                    .child(theme::icon_xs(IconName::Cpu, theme::accent_text()))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if props.show_model_picker {
-                                theme::accent_text()
-                            } else {
-                                theme::text_secondary()
-                            })
-                            .truncate()
-                            .child(props.provider_label.to_string()),
-                    )
-                    .child(theme::icon_xs(IconName::ChevronDown, theme::text_muted())),
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text_primary())
+                    .child("对话"),
             )
             .child(
                 div()
@@ -300,7 +285,13 @@ pub fn render_agent_panel(
                             } else {
                                 theme::border_subtle()
                             })
-                            .hover(|s| s.bg(theme::bg_hover()).border_color(theme::border_strong()))
+                            .hover(|s| {
+                                if props.show_history_drawer {
+                                    s.bg(theme::accent_bg()).border_color(theme::border_focus())
+                                } else {
+                                    s.bg(theme::bg_hover()).border_color(theme::border_strong())
+                                }
+                            })
                             .active(|s| s.bg(theme::bg_active_tab()))
                             .flex()
                             .items_center()
@@ -362,180 +353,65 @@ pub fn render_agent_panel(
             ),
     );
 
-    // 1.5 工作轨迹追踪栏（原生 Checkbox 控制是否自动跟随 Agent 打开页面 / Python 脚本）
-    let trace_badge_text = if props.follow_agent_trace && props.is_running {
-        "自动跳转中"
-    } else if props.follow_agent_trace {
-        "自动打开页面"
-    } else {
-        "静默保存"
-    };
-    let trace_active = props.follow_agent_trace;
-    let trace_running = props.follow_agent_trace && props.is_running;
-    panel = panel.child(
-        div()
-            .px_3()
-            .py_1p5()
-            .border_b_1()
-            .border_color(theme::border_subtle())
-            .bg(theme::bg_sidebar())
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .child(
-                Checkbox::new("agent-follow-trace")
-                    .small()
-                    .checked(trace_active)
-                    .label("跟随 Agent 轨迹")
-                    .tooltip("开启后，Agent 生成研报、图表、估值或运行 Python 脚本时自动打开对应页面；关闭则静默保存产物不打断当前视图")
-                    .on_click(move |checked, _, cx| on_toggle_follow_trace(*checked, cx)),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_full()
-                    .bg(if trace_running {
-                        theme::accent_bg()
-                    } else {
-                        theme::bg_surface()
-                    })
-                    .border_1()
-                    .border_color(if trace_running {
-                        theme::border_focus()
-                    } else {
-                        theme::border_subtle()
-                    })
-                    .text_xs()
-                    .text_color(if trace_running {
-                        theme::accent_text()
-                    } else if trace_active {
-                        theme::text_secondary()
-                    } else {
-                        theme::text_muted()
-                    })
-                    .child(trace_badge_text),
-            ),
-    );
-
-    if props.show_model_picker {
-        let mut picker = div()
-            .px_3()
-            .py_2()
-            .border_b_1()
-            .border_color(theme::border_subtle())
-            .bg(theme::bg_elevated())
-            .flex()
-            .flex_col()
-            .gap_1p5()
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_1()
-                    .text_xs()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::text_primary())
-                            .child("快捷切换主力模型 (Primary)"),
-                    )
-                    .child(
-                        div()
-                            .id("btn-picker-open-settings")
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_full()
-                            .cursor_pointer()
-                            .text_color(theme::accent_text())
-                            .hover(|s| s.underline().bg(theme::bg_hover()))
-                            .active(|s| s.bg(theme::bg_active_tab()))
-                            .on_click(move |_, window, cx| on_open_model_settings(window, cx))
-                            .child("配置更多模型"),
-                    ),
-            );
-
-        let mut list = div()
-            .id("model-picker-scroll")
-            .max_h(px(200.0))
-            .overflow_y_scrollbar()
-            .flex()
-            .flex_col()
-            .gap_1();
-
-        let mut row_idx = 0usize;
-        for prof in props.llm_profiles {
-            for model in &prof.models {
-                let is_curr = prof.id == props.active_primary_profile_id
-                    && model == props.active_primary_model;
-                let pid = prof.id.clone();
-                let m = model.clone();
-                let cb = on_switch_primary_model.clone();
-                let idx = row_idx;
-                row_idx += 1;
-                list = list.child(
+    // 1.5 工作轨迹追踪栏（仅在 Sidebar 模式显示；Agent 视图由右侧信息呈现侧边栏原生承担实时步骤跟随）
+    if !is_agent_view {
+        let trace_badge_text = if props.follow_agent_trace && props.is_running {
+            "自动跳转中"
+        } else if props.follow_agent_trace {
+            "自动打开页面"
+        } else {
+            "静默保存"
+        };
+        let trace_active = props.follow_agent_trace;
+        let trace_running = props.follow_agent_trace && props.is_running;
+        panel = panel.child(
+            div()
+                .px_3()
+                .py_1p5()
+                .border_b_1()
+                .border_color(theme::border_subtle())
+                .bg(theme::bg_sidebar())
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    Checkbox::new("agent-follow-trace")
+                        .small()
+                        .checked(trace_active)
+                        .label("跟随 Agent 轨迹")
+                        .tooltip("开启后，Agent 生成研报、图表、估值或运行 Python 脚本时自动打开对应页面；关闭则静默保存产物不打断当前视图")
+                        .on_click(move |checked, _, cx| on_toggle_follow_trace(*checked, cx)),
+                )
+                .child(
                     div()
-                        .id(("quick-model-opt", idx))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .px_2()
-                        .py_1()
+                        .py_0p5()
                         .rounded_full()
-                        .cursor_pointer()
-                        .bg(if is_curr {
+                        .bg(if trace_running {
                             theme::accent_bg()
                         } else {
                             theme::bg_surface()
                         })
                         .border_1()
-                        .border_color(if is_curr {
+                        .border_color(if trace_running {
                             theme::border_focus()
                         } else {
                             theme::border_subtle()
                         })
-                        .hover(|s| s.bg(theme::bg_hover()))
-                        .active(|s| s.bg(theme::bg_active_tab()))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
                         .text_xs()
-                        .on_click(move |_, _, cx| cb(pid.clone(), m.clone(), cx))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .font_family(theme::mono_font())
-                                .text_color(theme::text_primary())
-                                .truncate()
-                                .child(model.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_color(theme::text_muted())
-                                .child(prof.display_name.clone()),
-                        ),
-                );
-            }
-        }
-        picker = picker.child(list).child(
-            div()
-                .text_xs()
-                .text_color(theme::text_muted())
-                .truncate()
-                .child(format!(
-                    "当前高速旁路模型 (Fast): {}",
-                    props.fast_model_label
-                )),
+                        .text_color(if trace_running {
+                            theme::accent_text()
+                        } else if trace_active {
+                            theme::text_secondary()
+                        } else {
+                            theme::text_muted()
+                        })
+                        .child(trace_badge_text),
+                ),
         );
-        panel = panel.child(picker);
     }
 
     if props.show_history_drawer {
@@ -569,11 +445,14 @@ pub fn render_agent_panel(
         } else {
             let mut list = div()
                 .id("history-sessions-scroll")
+                .w_full()
+                .min_w_0()
                 .max_h(px(220.0))
                 .overflow_y_scrollbar()
+                .pr(px(theme::SCROLLBAR_GUTTER_PX))
                 .flex()
                 .flex_col()
-                .gap_1();
+                .gap_1p5();
             for (idx, sess) in props.recent_sessions.iter().enumerate() {
                 let is_curr = props.active_session_id == Some(sess.id.as_str());
                 let sid = sess.id.clone();
@@ -589,9 +468,11 @@ pub fn render_agent_panel(
                 list = list.child(
                     div()
                         .id(("hist-sess-row", idx))
-                        .px_2p5()
-                        .py_1p5()
-                        .rounded_full()
+                        .w_full()
+                        .min_w_0()
+                        .px_3()
+                        .py_2()
+                        .rounded_lg()
                         .cursor_pointer()
                         .bg(if is_curr {
                             theme::accent_bg()
@@ -604,7 +485,13 @@ pub fn render_agent_panel(
                         } else {
                             theme::border_subtle()
                         })
-                        .hover(|s| s.bg(theme::bg_hover()))
+                        .hover(move |s| {
+                            if is_curr {
+                                s.bg(theme::accent_bg()).border_color(theme::border_focus())
+                            } else {
+                                s.bg(theme::bg_hover()).border_color(theme::border_strong())
+                            }
+                        })
                         .active(|s| s.bg(theme::bg_active_tab()))
                         .on_click(move |_, _, cx| cb(sid.clone(), cx))
                         .flex()
@@ -612,40 +499,57 @@ pub fn render_agent_panel(
                         .gap_0p5()
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme::text_primary())
+                                .text_color(if is_curr {
+                                    theme::accent_text()
+                                } else {
+                                    theme::text_primary()
+                                })
                                 .truncate()
                                 .child(sess.title.clone()),
                         )
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .flex()
                                 .items_center()
                                 .justify_between()
                                 .gap_2()
                                 .text_xs()
                                 .text_color(theme::text_muted())
-                                .child(format!(
-                                    "{} · {}",
-                                    sess.symbol.as_deref().unwrap_or("-"),
-                                    status_label,
-                                ))
                                 .child(
-                                    div().flex_shrink_0().font_family(theme::mono_font()).child(
-                                        format!(
+                                    div().min_w_0().truncate().child(format!(
+                                        "{} · {}",
+                                        sess.symbol.as_deref().unwrap_or("-"),
+                                        status_label,
+                                    )),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .font_family(theme::mono_font())
+                                        .child(format!(
                                             "{} tok · {}",
-                                            sess.tokens_used,
+                                            format_compact_tokens(sess.tokens_used.max(0) as u64),
                                             sess.updated_at.chars().take(16).collect::<String>()
-                                        ),
-                                    ),
+                                        )),
                                 ),
                         ),
                 );
             }
             drawer = drawer.child(list);
         }
-        panel = panel.child(drawer);
+        panel = panel.child(theme::panel_reveal_transition(
+            "history-drawer-reveal",
+            -6.0,
+            160,
+            drawer,
+        ));
     }
 
     // 2. 顶部紧凑可折叠 Todo List（自动按任务匹配方法论并默认折叠展示当前进度）
@@ -674,10 +578,14 @@ pub fn render_agent_panel(
         .gap_3();
 
     if props.entries.is_empty() && props.plan.is_none() {
-        content_div = content_div.child(render_empty_starter_cards(
-            props.active_symbol,
-            on_quick_prompt,
-        ));
+        if is_agent_view {
+            content_div = content_div.child(render_agent_view_starter_cards(on_quick_prompt));
+        } else {
+            content_div = content_div.child(render_empty_starter_cards(
+                props.active_symbol,
+                on_quick_prompt,
+            ));
+        }
     }
 
     for (entry_idx, entry) in props.entries.iter().enumerate() {
@@ -728,7 +636,10 @@ pub fn render_agent_panel(
             ChatEntry::AssistantTurn(turn) => {
                 content_div = content_div.child(render_assistant_turn_timeline(
                     turn,
+                    props.active_stage_call_id,
+                    props.thinking_scroll_handles,
                     on_toggle_segment.clone(),
+                    on_select_tool_call.clone(),
                     on_open_artifact.clone(),
                     on_retry_last.clone(),
                 ));
@@ -765,40 +676,46 @@ pub fn render_agent_panel(
         .vertical_scrollbar(props.scroll_handle);
 
     if props.show_jump_to_bottom {
+        let jump_btn = div()
+            .id("agent-jump-to-bottom")
+            .px_2p5()
+            .py_1()
+            .rounded_full()
+            .cursor_pointer()
+            .bg(theme::bg_elevated())
+            .border_1()
+            .border_color(theme::border_focus())
+            .hover(|s| s.bg(theme::bg_hover()))
+            .active(|s| s.bg(theme::bg_active_tab()))
+            .flex()
+            .items_center()
+            .gap_1()
+            .on_click(move |_, _, cx| on_jump_to_bottom(cx))
+            .tooltip(|window, cx| {
+                Tooltip::new("滚动到最新对话并恢复自动沉底跟随").build(window, cx)
+            })
+            .child(theme::icon_xs(IconName::ChevronDown, theme::accent_text()))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::text_primary())
+                    .child(if props.is_running {
+                        "跟随最新输出"
+                    } else {
+                        "回到底部"
+                    }),
+            );
         scroll_shell = scroll_shell.child(
             div()
-                .id("agent-jump-to-bottom")
                 .absolute()
                 .bottom(px(12.0))
                 .right(px(theme::SCROLLBAR_GUTTER_PX + 4.0))
-                .px_2p5()
-                .py_1()
-                .rounded_full()
-                .cursor_pointer()
-                .bg(theme::bg_elevated())
-                .border_1()
-                .border_color(theme::border_focus())
-                .hover(|s| s.bg(theme::bg_hover()))
-                .active(|s| s.bg(theme::bg_active_tab()))
-                .flex()
-                .items_center()
-                .gap_1()
-                .on_click(move |_, _, cx| on_jump_to_bottom(cx))
-                .tooltip(|window, cx| {
-                    Tooltip::new("滚动到最新对话并恢复自动沉底跟随").build(window, cx)
-                })
-                .child(theme::icon_xs(IconName::ChevronDown, theme::accent_text()))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::text_primary())
-                        .child(if props.is_running {
-                            "跟随最新输出"
-                        } else {
-                            "回到底部"
-                        }),
-                ),
+                .child(theme::popover_reveal_transition(
+                    "jump-bottom-reveal",
+                    6.0,
+                    jump_btn,
+                )),
         );
     }
 
@@ -823,28 +740,55 @@ pub fn render_agent_panel(
             ap_box = ap_box.child(
                 div()
                     .id(("pending-approval", idx))
-                    .p_2p5()
-                    .rounded_lg()
+                    .w_full()
+                    .min_w_0()
+                    .p_3()
+                    .rounded_xl()
                     .bg(theme::bg_surface())
                     .border_1()
                     .border_color(theme::border_focus())
                     .flex()
                     .flex_col()
-                    .gap_1p5()
+                    .gap_2()
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap_2()
                             .text_xs()
                             .child(
                                 div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme::text_primary())
-                                    .child(format!("等待确认执行: {}", req.tool_name)),
+                                    .child(theme::icon_xs(
+                                        IconName::ShieldCheck,
+                                        theme::accent_text(),
+                                    ))
+                                    .child("等待确认执行"),
+                            )
+                            .child(
+                                div()
+                                    .max_w(px(180.0))
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(theme::accent_bg())
+                                    .font_family(theme::mono_font())
+                                    .text_color(theme::accent_text())
+                                    .truncate()
+                                    .child(req.tool_name.clone()),
                             ),
                     )
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .text_xs()
                             .text_color(theme::text_secondary())
                             .child(req.reason.clone()),
@@ -875,18 +819,249 @@ pub fn render_agent_panel(
                     ),
             );
         }
-        panel = panel.child(ap_box);
+        panel = panel.child(theme::section_reveal_transition(
+            "pending-approvals-reveal",
+            ap_box,
+        ));
     }
 
-    // 5. 底部常驻指令输入区（参考 OpenCode 的紧凑输入卡片：输入框在上，上下文与发送/停止工具栏在下）
+    // 5. 底部常驻指令输入区（模型选择器在输入区工具栏左侧，面板在输入区正上方弹出）
+    if props.show_model_picker {
+        let mut picker = div()
+            .w_full()
+            .min_w_0()
+            .px_3()
+            .py_2()
+            .border_t_1()
+            .border_color(theme::border_subtle())
+            .bg(theme::bg_elevated())
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .text_xs()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text_primary())
+                            .child("快捷切换主力模型 (Primary)"),
+                    )
+                    .child(
+                        div()
+                            .id("btn-picker-open-settings")
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_full()
+                            .cursor_pointer()
+                            .text_color(theme::accent_text())
+                            .hover(|s| s.underline().bg(theme::bg_hover()))
+                            .active(|s| s.bg(theme::bg_active_tab()))
+                            .on_click(move |_, window, cx| on_open_model_settings(window, cx))
+                            .child("配置更多模型"),
+                    ),
+            );
+
+        let mut list = div()
+            .id("model-picker-scroll")
+            .w_full()
+            .min_w_0()
+            .max_h(px(200.0))
+            .overflow_y_scrollbar()
+            .pr(px(theme::SCROLLBAR_GUTTER_PX))
+            .flex()
+            .flex_col()
+            .gap_1p5();
+
+        let mut row_idx = 0usize;
+        for prof in props.llm_profiles {
+            for model in &prof.models {
+                let is_curr = prof.id == props.active_primary_profile_id
+                    && model == props.active_primary_model;
+                let pid = prof.id.clone();
+                let m = model.clone();
+                let cb = on_switch_primary_model.clone();
+                let idx = row_idx;
+                row_idx += 1;
+                list = list.child(
+                    div()
+                        .id(("quick-model-opt", idx))
+                        .w_full()
+                        .min_w_0()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded_lg()
+                        .cursor_pointer()
+                        .bg(if is_curr {
+                            theme::accent_bg()
+                        } else {
+                            theme::bg_surface()
+                        })
+                        .border_1()
+                        .border_color(if is_curr {
+                            theme::border_focus()
+                        } else {
+                            theme::border_subtle()
+                        })
+                        .hover(move |s| {
+                            if is_curr {
+                                s.bg(theme::accent_bg()).border_color(theme::border_focus())
+                            } else {
+                                s.bg(theme::bg_hover()).border_color(theme::border_strong())
+                            }
+                        })
+                        .active(|s| s.bg(theme::bg_active_tab()))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .text_xs()
+                        .on_click(move |_, _, cx| cb(pid.clone(), m.clone(), cx))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_family(theme::mono_font())
+                                .font_weight(if is_curr {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if is_curr {
+                                    theme::accent_text()
+                                } else {
+                                    theme::text_primary()
+                                })
+                                .truncate()
+                                .child(model.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(theme::text_muted())
+                                .child(prof.display_name.clone()),
+                        ),
+                );
+            }
+        }
+        picker = picker.child(list).child(
+            div()
+                .text_xs()
+                .text_color(theme::text_muted())
+                .truncate()
+                .child(format!(
+                    "当前高速旁路模型 (Fast): {}",
+                    props.fast_model_label
+                )),
+        );
+        panel = panel.child(theme::popover_reveal_transition(
+            "model-picker-reveal",
+            6.0,
+            picker,
+        ));
+    }
+
+    let model_btn_label = if !props.active_primary_model.trim().is_empty() {
+        props.active_primary_model.to_string()
+    } else {
+        props.provider_label.to_string()
+    };
+
+    let ctx_label = if is_agent_view {
+        if props.include_active_context {
+            format!("参考标的: {}", props.active_symbol)
+        } else {
+            "独立 Agent 模式".to_string()
+        }
+    } else if props.include_active_context {
+        format!("上下文: {}", props.active_symbol)
+    } else {
+        "上下文: 关闭".to_string()
+    };
+    let ctx_tooltip = if is_agent_view {
+        "默认独立运行且不绑定标的，可按需开启当前标的与自选股上下文或随时解绑"
+    } else {
+        "开启时自动将当前标的与自选股清单注入智能体上下文，点击可切换开关"
+    };
+
     let composer_toolbar_left = div()
+        .min_w_0()
+        .max_w_full()
         .flex()
+        .flex_wrap()
         .items_center()
         .gap_1p5()
         .child(
             div()
+                .id("agent-model-picker-btn")
+                .max_w(px(176.0))
+                .min_w_0()
+                .px_2()
+                .py_1()
+                .rounded_full()
+                .cursor_pointer()
+                .bg(if props.show_model_picker {
+                    theme::accent_bg()
+                } else {
+                    theme::bg_elevated()
+                })
+                .border_1()
+                .border_color(if props.show_model_picker {
+                    theme::border_focus()
+                } else {
+                    theme::border_subtle()
+                })
+                .hover(|s| {
+                    if props.show_model_picker {
+                        s.bg(theme::accent_bg()).border_color(theme::border_focus())
+                    } else {
+                        s.bg(theme::bg_hover()).border_color(theme::border_strong())
+                    }
+                })
+                .active(|s| s.bg(theme::bg_active_tab()))
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if props.show_model_picker {
+                    theme::accent_text()
+                } else {
+                    theme::text_secondary()
+                })
+                .on_click(move |_, _, cx| on_toggle_model_picker(cx))
+                .tooltip(|window, cx| {
+                    Tooltip::new("快捷切换主力投研模型或打开模型配置").build(window, cx)
+                })
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .child(theme::icon_xs(IconName::Cpu, theme::accent_text())),
+                )
+                .child(div().min_w_0().truncate().child(model_btn_label))
+                .child(div().flex_shrink_0().child(theme::icon_xs(
+                    if props.show_model_picker {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronUp
+                    },
+                    theme::text_muted(),
+                ))),
+        )
+        .child(
+            div()
                 .id("btn-toggle-ctx")
-                .px_2p5()
+                .min_w_0()
+                .max_w_full()
+                .px_2()
                 .py_1()
                 .rounded_full()
                 .cursor_pointer()
@@ -901,11 +1076,18 @@ pub fn render_agent_panel(
                 } else {
                     theme::bg_elevated()
                 })
-                .hover(|s| s.bg(theme::bg_hover()))
+                .hover(|s| {
+                    if props.include_active_context {
+                        s.bg(theme::accent_bg()).border_color(theme::border_focus())
+                    } else {
+                        s.bg(theme::bg_hover()).border_color(theme::border_strong())
+                    }
+                })
                 .active(|s| s.bg(theme::bg_active_tab()))
                 .flex()
                 .items_center()
                 .gap_1()
+                .text_xs()
                 .font_weight(if props.include_active_context {
                     FontWeight::MEDIUM
                 } else {
@@ -917,29 +1099,26 @@ pub fn render_agent_panel(
                     theme::text_muted()
                 })
                 .on_click(move |_, _, cx| on_toggle_context(cx))
-                .tooltip(|window, cx| {
-                    Tooltip::new("开启时自动将当前标的与自选股清单注入智能体上下文，点击可切换开关")
-                        .build(window, cx)
-                })
-                .child(theme::icon_xs(
-                    IconName::Database,
-                    if props.include_active_context {
-                        theme::accent_text()
-                    } else {
-                        theme::text_muted()
-                    },
-                ))
-                .child(if props.include_active_context {
-                    format!("上下文: {}", props.active_symbol)
-                } else {
-                    "上下文: 关闭".to_string()
-                }),
+                .tooltip(move |window, cx| Tooltip::new(ctx_tooltip).build(window, cx))
+                .child(
+                    div().flex_shrink_0().child(theme::icon_xs(
+                        IconName::Database,
+                        if props.include_active_context {
+                            theme::accent_text()
+                        } else {
+                            theme::text_muted()
+                        },
+                    )),
+                )
+                .child(div().min_w_0().truncate().child(ctx_label)),
         )
         .child({
             let on_imp = std::rc::Rc::clone(&on_import_files);
             div()
                 .id("btn-import-files-expanded")
-                .px_2p5()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .px_2()
                 .py_1()
                 .rounded_full()
                 .cursor_pointer()
@@ -951,32 +1130,183 @@ pub fn render_agent_panel(
                 .flex()
                 .items_center()
                 .gap_1()
+                .text_xs()
                 .text_color(theme::text_secondary())
                 .on_click(move |_, window, cx| on_imp(window, cx))
                 .tooltip(|window, cx| {
                     Tooltip::new("选择并导入本地文件（支持拖入窗口，供智能体与沙箱读取）")
                         .build(window, cx)
                 })
-                .child(theme::icon_xs(IconName::Plus, theme::text_muted()))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .child(theme::icon_xs(IconName::Plus, theme::text_muted())),
+                )
                 .child("资料")
+        });
+
+    let usage_summary = format_usage_summary(props.usage);
+    let usage_badge_wrap = div()
+        .relative()
+        .flex_shrink_0()
+        .child(
+            div()
+                .id("composer-usage-badge")
+                .whitespace_nowrap()
+                .px_1p5()
+                .py_0p5()
+                .rounded_md()
+                .cursor_pointer()
+                .font_family(theme::mono_font())
+                .text_xs()
+                .text_color(if props.show_usage_popover {
+                    theme::text_primary()
+                } else {
+                    theme::text_muted()
+                })
+                .bg(if props.show_usage_popover {
+                    theme::bg_hover()
+                } else {
+                    theme::bg_surface()
+                })
+                .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_secondary()))
+                .on_hover(move |hovered, _, cx| on_hover_usage(*hovered, cx))
+                .child(usage_summary),
+        )
+        .when(props.show_usage_popover, |el| {
+            let cache_read_val = if props.usage.input_tokens > 0 {
+                let pct = ((props.usage.cached_input_tokens as f64
+                    / props.usage.input_tokens as f64)
+                    * 100.0)
+                    .clamp(0.0, 100.0);
+                format!(
+                    "{} ({pct:.0}%)",
+                    format_thousands(props.usage.cached_input_tokens)
+                )
+            } else {
+                format_thousands(props.usage.cached_input_tokens)
+            };
+            let usage_row = |label: &'static str, value: String, strong: bool| {
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .text_xs()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(if strong {
+                                theme::text_primary()
+                            } else {
+                                theme::text_muted()
+                            })
+                            .font_weight(if strong {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .font_family(theme::mono_font())
+                            .font_weight(if strong {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if strong {
+                                theme::accent_text()
+                            } else {
+                                theme::text_primary()
+                            })
+                            .child(value),
+                    )
+            };
+            let usage_card = div()
+                .w(px(252.0))
+                .p_2p5()
+                .rounded_xl()
+                .bg(theme::bg_elevated())
+                .border_1()
+                .border_color(theme::border_strong())
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text_primary())
+                        .pb_1()
+                        .border_b_1()
+                        .border_color(theme::border_subtle())
+                        .child("Token 用量明细"),
+                )
+                .child(usage_row(
+                    "输入 (In)",
+                    format_thousands(props.usage.input_tokens),
+                    false,
+                ))
+                .child(usage_row(
+                    "输出 (Out)",
+                    format_thousands(props.usage.output_tokens),
+                    false,
+                ))
+                .child(usage_row("缓存命中 (Cache Read)", cache_read_val, false))
+                .child(usage_row(
+                    "缓存写入 (Cache Write)",
+                    format_thousands(props.usage.cache_creation_input_tokens),
+                    false,
+                ))
+                .child(div().w_full().h(px(1.0)).my_0p5().bg(theme::border_subtle()))
+                .child(usage_row(
+                    "合计 (Total)",
+                    format_thousands(props.usage.total_tokens),
+                    true,
+                ))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .text_xs()
+                        .child(div().text_color(theme::text_muted()).child("工具调用"))
+                        .child(
+                            div()
+                                .font_family(theme::mono_font())
+                                .text_color(theme::text_secondary())
+                                .child(format!("{} 次", props.usage.tool_calls_used)),
+                        ),
+                );
+            el.child(
+                div()
+                    .absolute()
+                    .bottom(px(30.0))
+                    .right_0()
+                    .child(theme::popover_reveal_transition(
+                        "usage-popover-reveal",
+                        4.0,
+                        usage_card,
+                    )),
+            )
         });
 
     let composer_toolbar_right = div()
         .flex_shrink_0()
+        .max_w_full()
+        .ml_auto()
         .flex()
+        .flex_wrap()
         .items_center()
-        .gap_2()
-        .child(
-            div()
-                .whitespace_nowrap()
-                .font_family(theme::mono_font())
-                .text_xs()
-                .text_color(theme::text_muted())
-                .child(format!(
-                    "{} tok · {} 工具",
-                    props.usage.total_tokens, props.usage.tool_calls_used
-                )),
-        )
+        .justify_end()
+        .gap_1p5()
+        .child(usage_badge_wrap)
         .when(props.is_running, |el| {
             let on_stop = on_cancel;
             el.child(
@@ -991,6 +1321,7 @@ pub fn render_agent_panel(
         })
         .child(
             div()
+                .flex_shrink_0()
                 .when(props.is_running, |d| d.cursor_not_allowed())
                 .child(
                     Button::new("agent-send")
@@ -1090,9 +1421,11 @@ pub fn render_agent_panel(
                 .w_full()
                 .min_w_0()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap_2()
+                .gap_x_2()
+                .gap_y_1p5()
                 .child(composer_toolbar_left)
                 .child(composer_toolbar_right),
         );
@@ -1103,7 +1436,7 @@ pub fn render_agent_panel(
             .py_2()
             .border_t_1()
             .border_color(theme::border_subtle())
-            .bg(theme::bg_sidebar())
+            .bg(panel_bg)
             .child(composer_box),
     );
 
@@ -1358,7 +1691,12 @@ fn render_sticky_todo_bar(
                     .child(step_body),
             );
         }
-        box_el = box_el.child(steps_list);
+        box_el = box_el.child(theme::panel_reveal_transition(
+            "sticky-todo-reveal",
+            -4.0,
+            150,
+            steps_list,
+        ));
     }
 
     box_el
@@ -1467,9 +1805,16 @@ fn friendly_agent_error(raw: &str, code: Option<&str>, retryable: bool) -> Strin
     truncate_chars(stripped, 320)
 }
 
+fn single_line_summary(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn render_assistant_turn_timeline(
     turn: &AssistantTurnState,
+    active_stage_call_id: Option<&str>,
+    thinking_scroll_handles: &std::collections::HashMap<(usize, usize), ScrollHandle>,
     on_toggle_segment: ToggleSegmentCb,
+    on_select_tool_call: Option<SelectToolCallCb>,
     on_open_artifact: OpenArtifactCb,
     on_retry_last: RetryLastCb,
 ) -> impl IntoElement {
@@ -1570,20 +1915,76 @@ fn render_assistant_turn_timeline(
                             )),
                     )
                     .when(!*collapsed, |el| {
-                        el.child(
+                        let body = if !*finished {
+                            if let Some(handle) = thinking_scroll_handles.get(&(turn_id, seg_id)) {
+                                let scroll_area = div()
+                                    .id(("seg-think-scroll", turn_id * 10_000 + seg_id))
+                                    .w_full()
+                                    .h_full()
+                                    .min_w_0()
+                                    .overflow_y_scroll()
+                                    .track_scroll(handle)
+                                    .pr(px(theme::SCROLLBAR_GUTTER_PX))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .w_full()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .text_color(theme::text_secondary())
+                                            .child(text.clone()),
+                                    );
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .h(px(120.0))
+                                    .overflow_hidden()
+                                    .relative()
+                                    .child(scroll_area)
+                                    .vertical_scrollbar(handle)
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .id(("seg-think-scroll", turn_id * 10_000 + seg_id))
+                                    .w_full()
+                                    .min_w_0()
+                                    .h(px(120.0))
+                                    .overflow_y_scrollbar()
+                                    .pr(px(theme::SCROLLBAR_GUTTER_PX))
+                                    .text_xs()
+                                    .text_color(theme::text_secondary())
+                                    .child(text.clone())
+                                    .into_any_element()
+                            }
+                        } else {
                             div()
+                                .id(("seg-think-scroll", turn_id * 10_000 + seg_id))
                                 .w_full()
                                 .min_w_0()
-                                .mt_1()
-                                .ml_2()
-                                .pl_3()
-                                .border_l_1()
-                                .border_color(theme::border_subtle())
-                                .py_1()
+                                .max_h(px(260.0))
+                                .overflow_y_scrollbar()
+                                .pr(px(theme::SCROLLBAR_GUTTER_PX))
                                 .text_xs()
                                 .text_color(theme::text_secondary())
-                                .child(text.clone()),
-                        )
+                                .child(text.clone())
+                                .into_any_element()
+                        };
+
+                        el.child(theme::panel_reveal_transition(
+                            ("seg-think-reveal", turn_id * 10_000 + seg_id),
+                            -4.0,
+                            150,
+                            div().w_full().min_w_0().mt_1().pl_2().child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .pl_3()
+                                    .border_l_1()
+                                    .border_color(theme::border_subtle())
+                                    .py_1()
+                                    .child(body),
+                            ),
+                        ))
                     })
                     .into_any_element()
             }
@@ -1621,28 +2022,54 @@ fn render_assistant_turn_timeline(
                 let failed_count = calls.iter().filter(|c| c.succeeded == Some(false)).count();
                 let total_ms: u64 = calls.iter().filter_map(|c| c.duration_ms).sum();
 
-                let (header_title, header_meta) = if total_tools == 1 {
+                let single_completed = if total_tools == 1 && !*expanded {
+                    calls[0].succeeded.is_some().then_some(&calls[0])
+                } else {
+                    None
+                };
+
+                let (header_title, header_summary, header_meta) = if let Some(c) = single_completed {
+                    let meta = if c.succeeded == Some(false) {
+                        "异常".to_string()
+                    } else {
+                        c.duration_ms
+                            .map(|ms| format!("{ms}ms"))
+                            .unwrap_or_else(|| "完成".to_string())
+                    };
+                    (
+                        c.tool_name.clone(),
+                        single_line_summary(&c.status_text),
+                        meta,
+                    )
+                } else if total_tools == 1 {
                     let c = &calls[0];
                     if c.succeeded.is_none() {
-                        (format!("调用 {}", c.tool_name), String::new())
+                        (format!("调用 {}", c.tool_name), String::new(), String::new())
                     } else if c.succeeded == Some(false) {
-                        (format!("调用 {}", c.tool_name), "失败".to_string())
+                        (
+                            format!("调用 {}", c.tool_name),
+                            String::new(),
+                            "异常".to_string(),
+                        )
                     } else {
                         (
                             format!("调用 {}", c.tool_name),
+                            String::new(),
                             format!("{}ms", c.duration_ms.unwrap_or(0)),
                         )
                     }
                 } else if any_running {
-                    ("工具调用中".to_string(), format!("{total_tools} 项"))
+                    ("工具调用中".to_string(), String::new(), format!("{total_tools} 项"))
                 } else if failed_count > 0 {
                     (
                         "工具调用".to_string(),
+                        String::new(),
                         format!("{total_tools} 项 · {failed_count} 异常 · {total_ms}ms"),
                     )
                 } else {
                     (
                         "工具调用".to_string(),
+                        String::new(),
                         format!("{total_tools} 项 · {total_ms}ms"),
                     )
                 };
@@ -1654,57 +2081,94 @@ fn render_assistant_turn_timeline(
                         .into_any_element()
                 } else if failed_count > 0 {
                     theme::icon_xs(IconName::CircleAlert, theme::status_err()).into_any_element()
+                } else if !any_running && total_tools > 0 {
+                    theme::icon_xs(IconName::Check, theme::status_ok()).into_any_element()
                 } else {
                     theme::icon_xs(IconName::Wrench, theme::text_muted()).into_any_element()
                 };
 
-                let mut group_box = div().w_full().min_w_0().flex().flex_col().child(
-                    div()
-                        .id(("seg-tool", turn_id * 10_000 + seg_id))
-                        .w_full()
-                        .min_w_0()
-                        .px_2()
-                        .py_1()
-                        .rounded_lg()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme::bg_hover()))
-                        .active(|s| s.bg(theme::bg_active_tab()))
-                        .on_click(move |_, _, cx| toggle_cb(turn_id, seg_id, cx))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(tool_icon)
-                        .child(
+                let mut header_btn = div()
+                    .id(("seg-tool", turn_id * 10_000 + seg_id))
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .px_2()
+                    .py_1()
+                    .rounded_lg()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::bg_hover()))
+                    .active(|s| s.bg(theme::bg_active_tab()))
+                    .on_click(move |_, _, cx| toggle_cb(turn_id, seg_id, cx))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_shrink_0().child(tool_icon));
+
+                if single_completed.is_some() {
+                    header_btn = header_btn.child(
+                        div()
+                            .flex_shrink_0()
+                            .max_w(px(170.0))
+                            .font_family(theme::mono_font())
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if failed_count > 0 {
+                                theme::status_err()
+                            } else {
+                                theme::text_secondary()
+                            })
+                            .truncate()
+                            .child(header_title),
+                    );
+                    if !header_summary.is_empty() {
+                        header_btn = header_btn.child(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .font_family(theme::mono_font())
                                 .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text_muted())
+                                .truncate()
+                                .child(header_summary),
+                        );
+                    } else {
+                        header_btn = header_btn.child(div().flex_1());
+                    }
+                } else {
+                    header_btn = header_btn.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_family(theme::mono_font())
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if failed_count > 0 {
+                                theme::status_err()
+                            } else {
+                                theme::text_secondary()
+                            })
+                            .truncate()
+                            .child(header_title),
+                    );
+                }
+
+                header_btn = header_btn
+                    .when(!header_meta.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .text_xs()
+                                .font_family(theme::mono_font())
                                 .text_color(if failed_count > 0 {
                                     theme::status_err()
                                 } else {
-                                    theme::text_secondary()
+                                    theme::text_muted()
                                 })
-                                .truncate()
-                                .child(header_title),
+                                .child(header_meta),
                         )
-                        .when(!header_meta.is_empty(), |el| {
-                            el.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .whitespace_nowrap()
-                                    .text_xs()
-                                    .font_family(theme::mono_font())
-                                    .text_color(if failed_count > 0 {
-                                        theme::status_err()
-                                    } else {
-                                        theme::text_muted()
-                                    })
-                                    .child(header_meta),
-                            )
-                        })
-                        .child(theme::icon_xs(
+                    })
+                    .child(
+                        div().flex_shrink_0().child(theme::icon_xs(
                             if *expanded {
                                 IconName::ChevronDown
                             } else {
@@ -1712,79 +2176,171 @@ fn render_assistant_turn_timeline(
                             },
                             theme::text_muted(),
                         )),
-                );
+                    );
+
+                let mut group_box = div().w_full().min_w_0().flex().flex_col().child(header_btn);
 
                 if *expanded {
                     let mut list = div()
                         .w_full()
                         .min_w_0()
-                        .mt_1()
-                        .ml_2()
                         .pl_3()
                         .border_l_1()
                         .border_color(theme::border_subtle())
                         .py_1()
                         .flex()
                         .flex_col()
-                        .gap_2();
-                    for tc in calls.iter() {
-                        let status_badge = match tc.succeeded {
-                            None => Spinner::new()
-                                .with_size(Size::XSmall)
-                                .color(theme::accent_text())
-                                .into_any_element(),
-                            Some(true) => div()
+                        .gap_1p5();
+                    for (tc_idx, tc) in calls.iter().enumerate() {
+                        let is_selected = active_stage_call_id == Some(tc.call_id.as_str());
+                        let is_completed = tc.succeeded.is_some();
+
+                        let item_el = if is_completed {
+                            let ok = tc.succeeded == Some(true);
+                            let status_icon = if ok {
+                                theme::icon_xs(IconName::Check, theme::status_ok())
+                            } else {
+                                theme::icon_xs(IconName::CircleAlert, theme::status_err())
+                            };
+                            let summary = single_line_summary(&tc.status_text);
+                            let badge = div()
                                 .flex_shrink_0()
                                 .whitespace_nowrap()
                                 .text_xs()
                                 .font_family(theme::mono_font())
-                                .text_color(theme::status_ok())
-                                .child(
+                                .text_color(if ok {
+                                    theme::status_ok()
+                                } else {
+                                    theme::status_err()
+                                })
+                                .child(if ok {
                                     tc.duration_ms
                                         .map(|ms| format!("{ms}ms"))
-                                        .unwrap_or_else(|| "完成".to_string()),
-                                )
-                                .into_any_element(),
-                            Some(false) => div()
+                                        .unwrap_or_else(|| "完成".to_string())
+                                } else {
+                                    "异常".to_string()
+                                });
+                            let name_el = div()
                                 .flex_shrink_0()
-                                .whitespace_nowrap()
+                                .max_w(px(170.0))
+                                .font_family(theme::mono_font())
                                 .text_xs()
-                                .text_color(theme::status_err())
-                                .child("异常")
-                                .into_any_element(),
-                        };
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if is_selected && on_select_tool_call.is_some() {
+                                    theme::accent_text()
+                                } else {
+                                    theme::text_primary()
+                                })
+                                .truncate()
+                                .child(tc.tool_name.clone());
+                            let summary_el = if !summary.is_empty() {
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(theme::text_secondary())
+                                    .truncate()
+                                    .child(summary)
+                                    .into_any_element()
+                            } else {
+                                div().flex_1().into_any_element()
+                            };
 
-                        let mut item_box = div()
-                            .w_full()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .child(
+                            if let Some(select_cb) = &on_select_tool_call {
+                                let call_id = tc.call_id.clone();
+                                let cb = select_cb.clone();
+                                div()
+                                    .id((
+                                        "seg-tool-call",
+                                        turn_id * 1_000_000 + seg_id * 1_000 + tc_idx,
+                                    ))
+                                    .w_full()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_lg()
+                                    .cursor_pointer()
+                                    .border_1()
+                                    .border_color(if is_selected {
+                                        theme::border_focus()
+                                    } else {
+                                        theme::border_subtle()
+                                    })
+                                    .bg(if is_selected {
+                                        theme::accent_bg()
+                                    } else {
+                                        theme::bg_surface()
+                                    })
+                                    .hover(move |s| {
+                                        if is_selected {
+                                            s.bg(theme::accent_bg())
+                                                .border_color(theme::border_focus())
+                                        } else {
+                                            s.bg(theme::bg_hover())
+                                                .border_color(theme::border_strong())
+                                        }
+                                    })
+                                    .active(|s| s.bg(theme::bg_active_tab()))
+                                    .on_click(move |_, _, cx| cb(call_id.clone(), cx))
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("点击在右侧侧边栏查看该工具步骤详情与结构化数据")
+                                            .build(window, cx)
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().flex_shrink_0().child(status_icon))
+                                    .child(name_el)
+                                    .child(summary_el)
+                                    .child(badge)
+                                    .into_any_element()
+                            } else {
                                 div()
                                     .w_full()
                                     .min_w_0()
+                                    .overflow_hidden()
+                                    .py_0p5()
                                     .flex()
                                     .items_center()
-                                    .justify_between()
                                     .gap_2()
-                                    .text_xs()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .font_family(theme::mono_font())
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme::text_primary())
-                                            .truncate()
-                                            .child(tc.tool_name.clone()),
-                                    )
-                                    .child(status_badge),
-                            );
+                                    .child(div().flex_shrink_0().child(status_icon))
+                                    .child(name_el)
+                                    .child(summary_el)
+                                    .child(badge)
+                                    .into_any_element()
+                            }
+                        } else {
+                            let header_row = div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .font_family(theme::mono_font())
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if is_selected && on_select_tool_call.is_some()
+                                        {
+                                            theme::accent_text()
+                                        } else {
+                                            theme::text_primary()
+                                        })
+                                        .truncate()
+                                        .child(tc.tool_name.clone()),
+                                )
+                                .child(
+                                    Spinner::new()
+                                        .with_size(Size::XSmall)
+                                        .color(theme::accent_text()),
+                                );
 
-                        if !tc.args_preview.is_empty() {
-                            item_box = item_box.child(
+                            let args_row = (!tc.args_preview.is_empty()).then(|| {
                                 div()
                                     .w_full()
                                     .min_w_0()
@@ -1792,23 +2348,88 @@ fn render_assistant_turn_timeline(
                                     .text_xs()
                                     .text_color(theme::text_muted())
                                     .truncate()
-                                    .child(tc.args_preview.clone()),
-                            );
-                        }
+                                    .child(tc.args_preview.clone())
+                            });
 
-                        item_box = item_box.child(
-                            div()
+                            let status_row = div()
                                 .w_full()
                                 .min_w_0()
                                 .overflow_hidden()
                                 .text_xs()
                                 .text_color(theme::text_secondary())
-                                .child(tc.status_text.clone()),
-                        );
+                                .child(tc.status_text.clone());
 
-                        list = list.child(item_box);
+                            if let Some(select_cb) = &on_select_tool_call {
+                                let call_id = tc.call_id.clone();
+                                let cb = select_cb.clone();
+                                div()
+                                    .id((
+                                        "seg-tool-call",
+                                        turn_id * 1_000_000 + seg_id * 1_000 + tc_idx,
+                                    ))
+                                    .w_full()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .px_2()
+                                    .py_1p5()
+                                    .rounded_lg()
+                                    .cursor_pointer()
+                                    .border_1()
+                                    .border_color(if is_selected {
+                                        theme::border_focus()
+                                    } else {
+                                        theme::border_subtle()
+                                    })
+                                    .bg(if is_selected {
+                                        theme::accent_bg()
+                                    } else {
+                                        theme::bg_surface()
+                                    })
+                                    .hover(move |s| {
+                                        if is_selected {
+                                            s.bg(theme::accent_bg())
+                                                .border_color(theme::border_focus())
+                                        } else {
+                                            s.bg(theme::bg_hover())
+                                                .border_color(theme::border_strong())
+                                        }
+                                    })
+                                    .active(|s| s.bg(theme::bg_active_tab()))
+                                    .on_click(move |_, _, cx| cb(call_id.clone(), cx))
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("点击在右侧侧边栏查看该工具步骤详情与结构化数据")
+                                            .build(window, cx)
+                                    })
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(header_row)
+                                    .when_some(args_row, |el, row| el.child(row))
+                                    .child(status_row)
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(header_row)
+                                    .when_some(args_row, |el, row| el.child(row))
+                                    .child(status_row)
+                                    .into_any_element()
+                            }
+                        };
+
+                        list = list.child(item_el);
                     }
-                    group_box = group_box.child(list);
+                    group_box = group_box.child(theme::panel_reveal_transition(
+                        ("seg-tool-reveal", turn_id * 10_000 + seg_id),
+                        -4.0,
+                        150,
+                        div().w_full().min_w_0().mt_1().pl_2().child(list),
+                    ));
                 }
 
                 group_box.into_any_element()
@@ -1857,11 +2478,14 @@ fn render_assistant_turn_timeline(
                     .w_full()
                     .min_w_0()
                     .overflow_hidden()
-                    .px_2()
+                    .px_2p5()
                     .py_1p5()
                     .rounded_lg()
                     .cursor_pointer()
-                    .hover(|s| s.bg(theme::bg_hover()))
+                    .bg(theme::bg_surface())
+                    .border_1()
+                    .border_color(theme::border_subtle())
+                    .hover(|s| s.bg(theme::bg_hover()).border_color(theme::border_strong()))
                     .active(|s| s.bg(theme::bg_active_tab()))
                     .on_click(move |_, window, cx| cb(aid.clone(), window, cx))
                     .flex()
@@ -1985,7 +2609,10 @@ fn render_assistant_turn_timeline(
                 ),
             );
         }
-        card = card.child(err_card);
+        card = card.child(theme::section_reveal_transition(
+            ("agent-err-reveal", turn.turn_id),
+            err_card,
+        ));
     } else if turn.cancelled {
         card = card.child(
             div()
@@ -2007,6 +2634,167 @@ fn render_assistant_turn_timeline(
 }
 
 type QuickPromptHandler = std::rc::Rc<Box<dyn Fn(String, Option<String>, &mut App)>>;
+
+fn render_agent_view_starter_cards(on_quick_prompt: QuickPromptHandler) -> impl IntoElement {
+    let mut box_el = div().flex().flex_col().gap_2p5();
+
+    box_el = box_el.child(
+        div()
+            .px_1()
+            .pt_1()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text_primary())
+                    .child("从一项研究任务开始"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child("默认独立运行，按需挂载标的上下文，所有结论附带可追溯证据链。"),
+            ),
+    );
+
+    let starters = [
+        (
+            IconName::FileText,
+            "深度公司研究",
+            "研究报告",
+            "拉取目标公司报价、三大报表与估值假设，串联基本面拆解和 DCF 测算，生成可追溯投资备忘录。",
+            "请开展一次深度公司研究：先与我确认目标公司（或从自选股中挑选待研标的），再串联报价、三大财务报表、同业对标与 DCF 估值，生成带完整证据链的投资备忘录产物。",
+            Some("investment-memo"),
+        ),
+        (
+            IconName::Terminal,
+            "Python 沙箱量化建模",
+            "Wasm 沙箱",
+            "在本地隔离 Python 内核中执行收益统计、相关性检验、回归分析与蒙特卡洛模拟，输出图表与数据表。",
+            "请使用 run_python_analysis 在本地 Python Wasm 沙箱中开展量化建模，基于可用行情与自选股日 K 线计算收益率、波动率与相关性矩阵，并通过 folio.emit_metrics / folio.emit_table / folio.emit_series 输出结构化结果。",
+            Some("quant-analysis"),
+        ),
+        (
+            IconName::Layers,
+            "多标的行业对标",
+            "横向比较",
+            "对比同业或自选股中多家公司的估值倍数、盈利能力、成长性与现金流质量，定位相对优势与预期差。",
+            "请执行多标的行业对标分析：筛选当前自选股或指定赛道内的可比公司，横向对比估值倍数、毛利率、净利率、ROE 与自由现金流，并落盘可追溯的行业对标产物。",
+            Some("sector-research"),
+        ),
+        (
+            IconName::BookOpen,
+            "本地资料与自选股综合分析",
+            "资料与组合",
+            "结合已导入的本地研报、财报文件与自选股清单，交叉核验关键指标并梳理风险敞口与后续研究清单。",
+            "请盘点工作区已导入的本地资料与当前自选股清单，提炼核心论点、交叉核验关键财务与行情数据，分析组合集中度与风险暴露，并给出下一步研究建议。",
+            Some("portfolio-analysis"),
+        ),
+    ];
+
+    let mut cards = div().flex().flex_col().gap_2();
+    for (idx, (icon, title, tag, desc, prompt, skill)) in starters.into_iter().enumerate() {
+        let cb = on_quick_prompt.clone();
+        let prompt_owned = prompt.to_string();
+        let sk = skill.map(ToString::to_string);
+        cards = cards.child(
+            div()
+                .id(("agent-starter-card", idx))
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
+                .p_3()
+                .rounded_xl()
+                .cursor_pointer()
+                .bg(theme::bg_surface())
+                .border_1()
+                .border_color(if idx == 0 {
+                    theme::border_strong()
+                } else {
+                    theme::border_subtle()
+                })
+                .hover(|s| s.bg(theme::bg_hover()).border_color(theme::border_focus()))
+                .active(|s| s.bg(theme::bg_active_tab()))
+                .on_click(move |_, _, cx| cb(prompt_owned.clone(), sk.clone(), cx))
+                .flex()
+                .items_start()
+                .gap_2p5()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .mt_0p5()
+                        .size(px(28.0))
+                        .rounded_lg()
+                        .bg(theme::accent_bg())
+                        .border_1()
+                        .border_color(theme::border_subtle())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(theme::icon_xs(icon, theme::accent_text())),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::text_primary())
+                                        .truncate()
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_full()
+                                        .bg(theme::bg_elevated())
+                                        .text_xs()
+                                        .text_color(if idx == 0 {
+                                            theme::accent_text()
+                                        } else {
+                                            theme::text_muted()
+                                        })
+                                        .child(tag),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_xs()
+                                .text_color(theme::text_secondary())
+                                .child(desc),
+                        ),
+                ),
+        );
+    }
+
+    box_el = box_el.child(cards);
+    box_el
+}
 
 fn render_empty_starter_cards(
     active_symbol: &str,
@@ -2064,15 +2852,6 @@ fn render_empty_starter_cards(
             })
             .flex()
             .items_start()
-            .gap_2p5()
-            .child(
-                div()
-                    .w(px(2.5))
-                    .h(px(36.0))
-                    .flex_shrink_0()
-                    .rounded_full()
-                    .bg(theme::accent_primary()),
-            )
             .child(
                 div()
                     .flex_1()
@@ -2149,27 +2928,25 @@ fn render_empty_starter_cards(
     ];
 
     let mut list_box = div()
+        .p_1()
         .rounded_xl()
         .bg(theme::bg_surface())
         .border_1()
         .border_color(theme::border_subtle())
-        .overflow_hidden()
         .flex()
-        .flex_col();
+        .flex_col()
+        .gap_0p5();
 
-    let total_sec = secondary_starters.len();
     for (idx, (title, tag, prompt, skill)) in secondary_starters.into_iter().enumerate() {
         let cb = on_quick_prompt.clone();
         let sk = skill.map(ToString::to_string);
         list_box = list_box.child(
             div()
                 .id(("starter-row", idx))
-                .px_3()
-                .py_2()
+                .px_2p5()
+                .py_1p5()
+                .rounded_lg()
                 .cursor_pointer()
-                .when(idx + 1 < total_sec, |el| {
-                    el.border_b_1().border_color(theme::border_subtle())
-                })
                 .hover(|s| s.bg(theme::bg_hover()))
                 .active(|s| s.bg(theme::bg_active_tab()))
                 .on_click(move |_, _, cx| cb(prompt.clone(), sk.clone(), cx))
@@ -2212,6 +2989,44 @@ pub(crate) fn format_compact_bytes(size_bytes: i64) -> String {
         format!("{:.1}KB", b / 1024.0)
     } else {
         format!("{:.1}MB", b / (1024.0 * 1024.0))
+    }
+}
+
+fn format_compact_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.2}M", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{:.1}K", tokens as f64 / 1_000.0)
+    } else {
+        tokens.to_string()
+    }
+}
+
+fn format_thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (idx, ch) in s.chars().enumerate() {
+        if idx > 0 && (s.len() - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn format_usage_summary(usage: &TokenUsage) -> String {
+    if usage.total_tokens == 0 {
+        return "0 tok".to_string();
+    }
+    let in_s = format_compact_tokens(usage.input_tokens);
+    let out_s = format_compact_tokens(usage.output_tokens);
+    if usage.cached_input_tokens > 0 {
+        let cache_s = format_compact_tokens(usage.cached_input_tokens);
+        format!("In {in_s} · Out {out_s} · Cache {cache_s}")
+    } else if usage.input_tokens == 0 && usage.output_tokens == 0 {
+        format!("{} tok", format_compact_tokens(usage.total_tokens))
+    } else {
+        format!("In {in_s} · Out {out_s}")
     }
 }
 
@@ -2476,6 +3291,7 @@ mod tests {
                         summary: "NVDA $140.50".to_string(),
                         artifact_ids: vec![],
                         evidence: vec![],
+                        structured_data: None,
                         duration_ms: 15,
                     },
                 ))
