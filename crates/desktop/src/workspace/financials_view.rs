@@ -104,9 +104,10 @@ pub fn render_financials_view(
         sub_pills = sub_pills.child(
             div()
                 .id(("fin-subtab", tab as usize))
-                .px_3()
-                .py_1p5()
-                .rounded_t_md()
+                .px_2p5()
+                .py_1()
+                .rounded_md()
+                .whitespace_nowrap()
                 .text_xs()
                 .font_weight(if is_active {
                     FontWeight::SEMIBOLD
@@ -115,20 +116,20 @@ pub fn render_financials_view(
                 })
                 .cursor_pointer()
                 .bg(if is_active {
+                    theme::accent_bg()
+                } else {
                     theme::bg_surface()
-                } else {
-                    theme::bg_root()
                 })
-                .border_b_2()
+                .border_1()
                 .border_color(if is_active {
-                    theme::accent_primary()
+                    theme::border_focus()
                 } else {
-                    theme::bg_root()
+                    theme::border_subtle()
                 })
                 .hover(|s| s.bg(theme::bg_hover()))
                 .active(|s| s.bg(theme::bg_active_tab()))
                 .text_color(if is_active {
-                    theme::text_primary()
+                    theme::accent_text()
                 } else {
                     theme::text_secondary()
                 })
@@ -145,6 +146,7 @@ pub fn render_financials_view(
         tabs_row = tabs_row.child(
             div()
                 .id("btn-fin-ask-agent")
+                .whitespace_nowrap()
                 .px_3()
                 .py_1p5()
                 .rounded_md()
@@ -218,6 +220,7 @@ pub fn render_financials_view(
                 .child(
                     div()
                         .max_w(px(460.0))
+                        .text_center()
                         .text_xs()
                         .text_color(theme::text_secondary())
                         .child(err.to_string()),
@@ -255,6 +258,8 @@ pub fn render_financials_view(
                 )
                 .child(
                     div()
+                        .max_w(px(420.0))
+                        .text_center()
                         .text_xs()
                         .text_color(theme::text_muted())
                         .child("当前数据源未返回历史财报记录，可点击下方按钮重新拉取。"),
@@ -644,35 +649,43 @@ pub fn render_financials_view(
         return root.child(
             div()
                 .flex_1()
+                .min_w_0()
                 .min_h_0()
-                .p_6()
-                .rounded_lg()
-                .bg(theme::bg_surface())
-                .border_1()
-                .border_color(theme::border_subtle())
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .child(theme::icon_md(IconName::Table, theme::text_muted()))
-                .child(
+                .child(theme::tab_switch_transition(
+                    ("fin-subtab-empty", active_sub_tab as usize),
                     div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::text_primary())
-                        .child(format!(
-                            "{} 的「{}」暂无报告期数据",
-                            stmts.symbol,
-                            active_sub_tab.label()
-                        )),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::text_muted())
-                        .child("请切换至其他报表标签，或检查数据源接口权限配置。"),
-                ),
+                        .size_full()
+                        .p_6()
+                        .rounded_lg()
+                        .bg(theme::bg_surface())
+                        .border_1()
+                        .border_color(theme::border_subtle())
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .child(theme::icon_md(IconName::Table, theme::text_muted()))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_primary())
+                                .child(format!(
+                                    "{} 的「{}」暂无报告期数据",
+                                    stmts.symbol,
+                                    active_sub_tab.label()
+                                )),
+                        )
+                        .child(
+                            div()
+                                .max_w(px(420.0))
+                                .text_center()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .child("请切换至其他报表标签，或检查数据源接口权限配置。"),
+                        ),
+                )),
         );
     }
 
@@ -686,12 +699,14 @@ pub fn render_financials_view(
         .flex_col()
         .pb(px(theme::SCROLLBAR_GUTTER_PX));
 
+    let inner_r = theme::concentric_inner_radius_px(theme::RADIUS_ROW_PX, 1.0);
     let mut header_row = div()
         .flex()
         .items_center()
         .pl_3()
         .pr(px(theme::SCROLLBAR_GUTTER_PX + 4.0))
         .py_2p5()
+        .rounded_t(px(inner_r))
         .bg(theme::bg_elevated())
         .border_b_1()
         .border_color(theme::border_strong())
@@ -709,6 +724,7 @@ pub fn render_financials_view(
             div()
                 .flex_1()
                 .min_w(px(116.0))
+                .px_1p5()
                 .whitespace_nowrap()
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
@@ -720,21 +736,30 @@ pub fn render_financials_view(
     }
     table_track = table_track.child(header_row);
 
+    let total_rows = rows.len();
     for (row_idx, (metric, vals, endpoint)) in rows.into_iter().enumerate() {
+        let is_last_row = row_idx + 1 == total_rows;
         let row_bg = if row_idx % 2 == 0 {
             theme::bg_surface()
         } else {
             theme::bg_root()
         };
-        let mut row_el = div()
-            .flex()
-            .items_center()
-            .pl_3()
-            .pr(px(theme::SCROLLBAR_GUTTER_PX + 4.0))
-            .py_2()
-            .bg(row_bg)
-            .border_b_1()
-            .border_color(theme::border_subtle())
+        let mut row_el = theme::apply_grouped_row_radius(
+            div()
+                .flex()
+                .items_center()
+                .pl_3()
+                .pr(px(theme::SCROLLBAR_GUTTER_PX + 4.0))
+                .py_2()
+                .bg(row_bg),
+            false,
+            is_last_row,
+            inner_r,
+        )
+        .when(!is_last_row, |el| {
+            el.border_b_1().border_color(theme::border_subtle())
+        })
+        .hover(|s| s.bg(theme::bg_elevated()))
             .child(
                 div()
                     .w(px(230.0))
@@ -780,13 +805,13 @@ pub fn render_financials_view(
                     .bg(if is_selected {
                         theme::accent_bg()
                     } else {
-                        row_bg
+                        gpui_kit::transparent_black()
                     })
                     .border_1()
                     .border_color(if is_selected {
                         theme::border_focus()
                     } else {
-                        row_bg
+                        gpui_kit::transparent_black()
                     })
                     .text_color(if is_selected {
                         theme::accent_text()
@@ -811,7 +836,6 @@ pub fn render_financials_view(
         .bg(theme::bg_surface())
         .border_1()
         .border_color(theme::border_subtle())
-        .overflow_hidden()
         .flex()
         .flex_col()
         .child(
@@ -824,7 +848,16 @@ pub fn render_financials_view(
                 .child(table_track),
         );
 
-    root = root.child(table);
+    root = root.child(
+        div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .child(theme::tab_switch_transition(
+                ("fin-subtab-body", active_sub_tab as usize),
+                table,
+            )),
+    );
 
     if let Some(ev) = inspected {
         let sym = ev.symbol.clone();
@@ -835,10 +868,11 @@ pub fn render_financials_view(
         let ask_cell_cb = on_ask_agent;
         let on_quick_explain = quick_explain.on_quick_explain;
 
+        let is_quick_loading = quick_explain.loading;
         let audit_card = div()
             .w_full()
             .min_w_0()
-            .overflow_hidden()
+            .rounded_lg()
             .p_3()
             .bg(theme::bg_elevated())
             .border_1()
@@ -853,68 +887,52 @@ pub fn render_financials_view(
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_3()
+                    .flex_wrap()
+                    .gap_2p5()
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
+                            .min_w(px(200.0))
                             .flex()
-                            .items_center()
-                            .gap_2p5()
+                            .flex_col()
+                            .gap_0p5()
                             .child(
                                 div()
-                                    .w(px(2.5))
-                                    .h(px(32.0))
-                                    .flex_shrink_0()
-                                    .bg(theme::accent_primary()),
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(theme::icon_xs(
+                                        IconName::ShieldCheck,
+                                        theme::accent_text(),
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::text_primary())
+                                            .truncate()
+                                            .child(format!(
+                                                "{} · {} ({})",
+                                                ev.symbol, ev.metric, ev.period
+                                            )),
+                                    ),
                             )
                             .child(
                                 div()
-                                    .flex_1()
+                                    .w_full()
                                     .min_w_0()
-                                    .overflow_hidden()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .min_w_0()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .child(theme::icon_xs(
-                                                IconName::ShieldCheck,
-                                                theme::accent_text(),
-                                            ))
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(theme::text_primary())
-                                                    .truncate()
-                                                    .child(format!(
-                                                        "{} · {} ({})",
-                                                        ev.symbol, ev.metric, ev.period
-                                                    )),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .min_w_0()
-                                            .text_xs()
-                                            .font_family(theme::mono_font())
-                                            .text_color(theme::text_secondary())
-                                            .truncate()
-                                            .child(format!(
-                                                "{} · {} (/stable/{})",
-                                                ev.value, ev.source, ev.endpoint
-                                            )),
-                                    ),
+                                    .text_xs()
+                                    .font_family(theme::mono_font())
+                                    .text_color(theme::text_secondary())
+                                    .truncate()
+                                    .child(format!(
+                                        "{} · {} (/stable/{})",
+                                        ev.value, ev.source, ev.endpoint
+                                    )),
                             ),
                     )
                     .child(
@@ -931,26 +949,43 @@ pub fn render_financials_view(
                                     .px_2p5()
                                     .py_1()
                                     .rounded_sm()
-                                    .cursor_pointer()
-                                    .bg(theme::button_surface())
-                                    .border_1()
-                                    .border_color(theme::border_strong())
-                                    .hover(|s| s.bg(theme::button_surface_hover()))
-                                    .active(|s| s.bg(theme::button_surface_active()))
                                     .flex()
                                     .items_center()
                                     .gap_1()
                                     .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme::text_primary())
-                                    .on_click(move |_, _, cx| {
-                                        on_quick_explain(ev_for_quick.clone(), cx);
+                                    .border_1()
+                                    .when(is_quick_loading, |el| {
+                                        el.cursor_not_allowed()
+                                            .bg(theme::bg_surface())
+                                            .border_color(theme::border_subtle())
+                                            .text_color(theme::text_muted())
+                                            .child(
+                                                Spinner::new()
+                                                    .with_size(Size::XSmall)
+                                                    .color(theme::accent_text()),
+                                            )
                                     })
-                                    .child(theme::icon_xs(
-                                        IconName::Activity,
-                                        theme::accent_text(),
-                                    ))
-                                    .child("快速解读"),
+                                    .when(!is_quick_loading, |el| {
+                                        el.cursor_pointer()
+                                            .bg(theme::button_surface())
+                                            .border_color(theme::border_strong())
+                                            .text_color(theme::text_primary())
+                                            .hover(|s| s.bg(theme::button_surface_hover()))
+                                            .active(|s| s.bg(theme::button_surface_active()))
+                                            .on_click(move |_, _, cx| {
+                                                on_quick_explain(ev_for_quick.clone(), cx);
+                                            })
+                                            .child(theme::icon_xs(
+                                                IconName::Activity,
+                                                theme::accent_text(),
+                                            ))
+                                    })
+                                    .child(if is_quick_loading {
+                                        "解读中..."
+                                    } else {
+                                        "快速解读"
+                                    }),
                             )
                             .child(
                                 div()
@@ -1021,7 +1056,13 @@ pub fn render_financials_view(
                 )
             })
             .when_some(quick_explain.result, |el, res| {
-                el.child(
+                let is_err = res.model_id == "error";
+                let reveal_id = gpui_kit::SharedString::from(format!(
+                    "fin-quick-explain-{}-{}-{}-{}",
+                    ev.symbol, ev.metric, ev.period, res.model_id
+                ));
+                el.child(theme::section_reveal_transition(
+                    reveal_id,
                     div()
                         .pt_2()
                         .border_t_1()
@@ -1034,12 +1075,26 @@ pub fn render_financials_view(
                                 .flex()
                                 .items_center()
                                 .justify_between()
+                                .gap_2()
                                 .text_xs()
                                 .child(
                                     div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme::accent_text())
-                                        .child("指标快解"),
+                                        .text_color(if is_err {
+                                            theme::status_err()
+                                        } else {
+                                            theme::accent_text()
+                                        })
+                                        .when(is_err, |h| {
+                                            h.child(theme::icon_xs(
+                                                IconName::CircleAlert,
+                                                theme::status_err(),
+                                            ))
+                                        })
+                                        .child(if is_err { "快解失败" } else { "指标快解" }),
                                 )
                                 .child(
                                     div()
@@ -1051,13 +1106,24 @@ pub fn render_financials_view(
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(theme::text_primary())
+                                .line_height(px(18.0))
+                                .text_color(if is_err {
+                                    theme::status_err()
+                                } else {
+                                    theme::text_primary()
+                                })
                                 .child(res.summary_text.clone()),
                         ),
-                )
+                ))
             });
 
-        root = root.child(audit_card);
+        // 以固定 ID 作为 key：仅在抽屉初次展开时执行过渡，避免快速点选相邻单元格时抽屉反复抖动。
+        root = root.child(theme::panel_reveal_transition(
+            "fin-audit-drawer",
+            10.0,
+            theme::MOTION_DURATION_SECTION_MS,
+            audit_card,
+        ));
     }
 
     root
@@ -1065,7 +1131,7 @@ pub fn render_financials_view(
 
 fn fmt_money(val: Option<Decimal>, sym: &str) -> String {
     let Some(d) = val else {
-        return "-".to_string();
+        return theme::EMPTY_VALUE.to_string();
     };
     let f = d.to_f64().unwrap_or(0.0);
     let abs = f.abs();
@@ -1080,10 +1146,10 @@ fn fmt_money(val: Option<Decimal>, sym: &str) -> String {
 
 fn fmt_mult(val: Option<f64>) -> String {
     val.map(|v| format!("{v:.2}x"))
-        .unwrap_or_else(|| "-".to_string())
+        .unwrap_or_else(|| theme::EMPTY_VALUE.to_string())
 }
 
 fn fmt_pct(val: Option<f64>) -> String {
     val.map(|v| format!("{:.1}%", v * 100.0))
-        .unwrap_or_else(|| "-".to_string())
+        .unwrap_or_else(|| theme::EMPTY_VALUE.to_string())
 }

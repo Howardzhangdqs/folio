@@ -63,9 +63,11 @@ pub fn render_valuation_view(
             .gap_2()
             .child(
                 div()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .gap_1p5()
+                    .whitespace_nowrap()
                     .child(theme::icon_sm(IconName::Calculator, theme::accent_text()))
                     .child(
                         div()
@@ -95,9 +97,10 @@ pub fn render_valuation_view(
                     ))
                     .child(
                         div()
+                            .whitespace_nowrap()
                             .px_2()
                             .py_1()
-                            .rounded_sm()
+                            .rounded_md()
                             .bg(theme::bg_surface())
                             .border_1()
                             .border_color(theme::border_subtle())
@@ -110,39 +113,46 @@ pub fn render_valuation_view(
                         let cb_peers = on_run_peers.clone();
                         div()
                             .id("btn-refresh-peers")
+                            .whitespace_nowrap()
                             .px_2p5()
                             .py_1()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .bg(theme::button_surface())
+                            .rounded_md()
                             .border_1()
-                            .border_color(theme::border_strong())
-                            .hover(|s| s.bg(theme::button_surface_hover()))
-                            .active(|s| s.bg(theme::button_surface_active()))
                             .flex()
                             .items_center()
                             .gap_1()
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme::text_primary())
-                            .on_click(move |_, _, cx| cb_peers(cx))
-                            .child(if is_loading_peers {
-                                Spinner::new()
-                                    .with_size(Size::XSmall)
-                                    .color(theme::accent_text())
-                                    .into_any_element()
-                            } else {
-                                theme::icon_xs(IconName::Layers, theme::text_secondary())
-                                    .into_any_element()
+                            .when(is_loading_peers, |el| {
+                                el.cursor_not_allowed()
+                                    .bg(theme::bg_surface())
+                                    .border_color(theme::border_subtle())
+                                    .text_color(theme::text_muted())
+                                    .child(
+                                        Spinner::new()
+                                            .with_size(Size::XSmall)
+                                            .color(theme::accent_text()),
+                                    )
                             })
-                            .child("同业对比")
+                            .when(!is_loading_peers, |el| {
+                                el.cursor_pointer()
+                                    .bg(theme::button_surface())
+                                    .border_color(theme::border_strong())
+                                    .text_color(theme::text_primary())
+                                    .hover(|s| s.bg(theme::button_surface_hover()))
+                                    .active(|s| s.bg(theme::button_surface_active()))
+                                    .on_click(move |_, _, cx| cb_peers(cx))
+                                    .child(theme::icon_xs(IconName::Layers, theme::text_secondary()))
+                            })
+                            .child(if is_loading_peers { "对比中..." } else { "同业对比" })
                     })
                     .child(
                         div()
                             .id("btn-dcf-ask-agent")
+                            .whitespace_nowrap()
                             .px_2p5()
                             .py_1()
-                            .rounded_sm()
+                            .rounded_md()
                             .cursor_pointer()
                             .bg(theme::accent_primary())
                             .hover(|s| s.bg(theme::accent_hover()))
@@ -167,6 +177,7 @@ pub fn render_valuation_view(
             ),
     );
 
+    let inner_r = theme::concentric_inner_radius_px(theme::RADIUS_ROW_PX, 1.0);
     let mut body = div()
         .w_full()
         .p_3()
@@ -198,7 +209,7 @@ pub fn render_valuation_view(
             ),
         };
 
-        // 2. 决策优先的扁平 KPI 条（无嵌套套娃）
+        // 2. 决策优先的扁平 KPI 条（2:1 响应式比例，统一 rounded_lg 卡片）
         body = body.child(
             div()
                 .flex()
@@ -206,45 +217,41 @@ pub fn render_valuation_view(
                 .gap_2p5()
                 .child(
                     div()
-                        .flex_1()
+                        .flex_basis(px(320.0))
+                        .flex_grow(2.0)
                         .min_w(px(300.0))
-                        .px_3()
-                        .py_2p5()
+                        .px_3p5()
+                        .py_3()
+                        .rounded_lg()
                         .bg(theme::bg_surface())
                         .border_1()
                         .border_color(theme::border_strong())
                         .flex()
                         .items_center()
                         .justify_between()
+                        .flex_wrap()
                         .gap_3()
                         .child(
                             div()
                                 .flex()
-                                .items_center()
-                                .gap_2p5()
-                                .child(div().w(px(3.0)).h(px(40.0)).bg(theme::accent_primary()))
+                                .flex_col()
+                                .gap_0p5()
                                 .child(
                                     div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_0p5()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme::text_muted())
-                                                .child("隐含每股内在价值 (DCF)"),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_2xl()
-                                                .font_weight(FontWeight::BOLD)
-                                                .font_family(theme::mono_font())
-                                                .text_color(theme::text_primary())
-                                                .child(format!(
-                                                    "{currency_symbol}{:.2}",
-                                                    res.implied_share_price
-                                                )),
-                                        ),
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .child("隐含每股内在价值 (DCF)"),
+                                )
+                                .child(
+                                    div()
+                                        .text_2xl()
+                                        .font_weight(FontWeight::BOLD)
+                                        .font_family(theme::mono_font())
+                                        .text_color(theme::text_primary())
+                                        .child(format!(
+                                            "{currency_symbol}{:.2}",
+                                            res.implied_share_price
+                                        )),
                                 ),
                         )
                         .child(
@@ -270,6 +277,7 @@ pub fn render_valuation_view(
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .font_family(theme::mono_font())
                                                 .text_right()
+                                                .whitespace_nowrap()
                                                 .text_color(theme::text_primary())
                                                 .child(
                                                     res.current_price
@@ -284,7 +292,7 @@ pub fn render_valuation_view(
                                     div()
                                         .px_2p5()
                                         .py_1p5()
-                                        .rounded_sm()
+                                        .rounded_md()
                                         .bg(upside_bg)
                                         .flex()
                                         .flex_col()
@@ -296,12 +304,14 @@ pub fn render_valuation_view(
                                                 .font_weight(FontWeight::BOLD)
                                                 .font_family(theme::mono_font())
                                                 .text_right()
+                                                .whitespace_nowrap()
                                                 .text_color(upside_color)
                                                 .child(upside_str),
                                         )
                                         .child(
                                             div()
                                                 .text_xs()
+                                                .whitespace_nowrap()
                                                 .text_color(upside_color)
                                                 .child(upside_verdict),
                                         ),
@@ -310,8 +320,10 @@ pub fn render_valuation_view(
                 )
                 .child(
                     div()
-                        .w(px(210.0))
-                        .flex_shrink_0()
+                        .flex_basis(px(220.0))
+                        .flex_grow(1.0)
+                        .min_w(px(220.0))
+                        .rounded_lg()
                         .bg(theme::bg_surface())
                         .border_1()
                         .border_color(theme::border_subtle())
@@ -345,6 +357,7 @@ pub fn render_valuation_view(
             .max(1.0);
 
         let mut proj_card = div()
+            .rounded_lg()
             .bg(theme::bg_surface())
             .border_1()
             .border_color(theme::border_subtle())
@@ -354,6 +367,7 @@ pub fn render_valuation_view(
                 div()
                     .px_3()
                     .py_2()
+                    .rounded_t(px(inner_r))
                     .bg(theme::bg_elevated())
                     .border_b_1()
                     .border_color(theme::border_strong())
@@ -364,26 +378,31 @@ pub fn render_valuation_view(
             );
 
         let total_years = res.projected_years.len();
+        let mut proj_track = div().min_w(px(460.0)).w_full().flex().flex_col();
         for (y_idx, yr) in res.projected_years.iter().enumerate() {
             let fcf_b = yr.projected_fcf.to_f64().unwrap_or(0.0) / 1e9;
             let pv_val = yr.present_value_fcf.to_f64().unwrap_or(0.0);
             let pv_b = pv_val / 1e9;
             let bar_ratio = (pv_val / max_pv).clamp(0.05, 1.0) as f32;
+            let is_last = y_idx + 1 == total_years;
 
-            proj_card = proj_card.child(
+            proj_track = proj_track.child(
                 div()
                     .flex()
                     .items_center()
                     .gap_3()
                     .px_3()
                     .py_1p5()
-                    .when(y_idx + 1 < total_years, |el| {
+                    .when(is_last, |el| el.rounded_b(px(inner_r)))
+                    .when(!is_last, |el| {
                         el.border_b_1().border_color(theme::border_subtle())
                     })
                     .text_xs()
                     .child(
                         div()
                             .w(px(56.0))
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::text_secondary())
                             .child(format!("第 +{} 年", yr.year_index)),
@@ -391,6 +410,8 @@ pub fn render_valuation_view(
                     .child(
                         div()
                             .w(px(110.0))
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .font_family(theme::mono_font())
                             .text_right()
                             .text_color(theme::text_primary())
@@ -399,6 +420,8 @@ pub fn render_valuation_view(
                     .child(
                         div()
                             .w(px(96.0))
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .font_family(theme::mono_font())
                             .text_right()
                             .text_color(theme::text_muted())
@@ -407,19 +430,23 @@ pub fn render_valuation_view(
                     .child(
                         div()
                             .flex_1()
+                            .min_w(px(40.0))
                             .h(px(6.0))
+                            .rounded_sm()
                             .bg(theme::bg_root())
-                            .overflow_hidden()
                             .child(
                                 div()
                                     .h_full()
                                     .w(relative(bar_ratio))
+                                    .rounded_sm()
                                     .bg(theme::accent_primary()),
                             ),
                     )
                     .child(
                         div()
                             .w(px(108.0))
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .font_family(theme::mono_font())
                             .text_right()
                             .font_weight(FontWeight::MEDIUM)
@@ -428,6 +455,14 @@ pub fn render_valuation_view(
                     ),
             );
         }
+        proj_card = proj_card.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .overflow_x_scrollbar()
+                .id("dcf-proj-x-scroll")
+                .child(proj_track),
+        );
         body = body.child(proj_card);
 
         // 4. 二维敏感性安全边际紧凑网格（行 WACC × 列 永续增长率 g）
@@ -451,7 +486,7 @@ pub fn render_valuation_view(
         let mut sens_card = div()
             .w_full()
             .min_w_0()
-            .overflow_hidden()
+            .rounded_lg()
             .bg(theme::bg_surface())
             .border_1()
             .border_color(theme::border_subtle())
@@ -461,6 +496,7 @@ pub fn render_valuation_view(
                 div()
                     .px_3()
                     .py_2()
+                    .rounded_t(px(inner_r))
                     .bg(theme::bg_elevated())
                     .border_b_1()
                     .border_color(theme::border_strong())
@@ -484,8 +520,13 @@ pub fn render_valuation_view(
                     ),
             );
 
-        let min_matrix_w = 70.0 + (growths.len().max(1) as f32) * 92.0 + 8.0;
-        let mut sens_track = div().min_w(px(min_matrix_w)).w_full().flex().flex_col();
+        let min_matrix_w = 72.0 + (growths.len().max(1) as f32) * 96.0 + 16.0;
+        let mut sens_track = div()
+            .min_w(px(min_matrix_w))
+            .w_full()
+            .flex()
+            .flex_col()
+            .pb(px(theme::SCROLLBAR_GUTTER_PX));
 
         let mut matrix_header = div()
             .flex()
@@ -507,6 +548,7 @@ pub fn render_valuation_view(
                 div()
                     .flex_1()
                     .min_w(px(88.0))
+                    .px_1p5()
                     .whitespace_nowrap()
                     .text_right()
                     .child(format!("g {:.2}%", g * 100.0)),
@@ -563,7 +605,6 @@ pub fn render_valuation_view(
                         div()
                             .flex_1()
                             .min_w(px(88.0))
-                            .overflow_hidden()
                             .px_1p5()
                             .py_1()
                             .rounded_sm()
@@ -695,6 +736,7 @@ pub fn render_valuation_view(
                 .child(
                     div()
                         .max_w(px(460.0))
+                        .text_center()
                         .text_xs()
                         .text_color(theme::text_secondary())
                         .child(err.to_string()),
@@ -732,6 +774,8 @@ pub fn render_valuation_view(
                 )
                 .child(
                     div()
+                        .max_w(px(420.0))
+                        .text_center()
                         .text_xs()
                         .text_color(theme::text_muted())
                         .child("当前缺少基期自由现金流或 WACC 必须大于永续增长率 g。"),
@@ -759,6 +803,7 @@ pub fn render_valuation_view(
         body = body.child(
             div()
                 .p_6()
+                .rounded_lg()
                 .bg(theme::bg_surface())
                 .border_1()
                 .border_color(theme::border_subtle())
@@ -772,6 +817,7 @@ pub fn render_valuation_view(
     // 5. 同业横向对比贴边网格（含加载态与空态）
     if !peers.is_empty() {
         let mut peer_card = div()
+            .rounded_lg()
             .bg(theme::bg_surface())
             .border_1()
             .border_color(theme::border_subtle())
@@ -781,6 +827,7 @@ pub fn render_valuation_view(
                 div()
                     .px_3()
                     .py_2()
+                    .rounded_t(px(inner_r))
                     .bg(theme::bg_elevated())
                     .border_b_1()
                     .border_color(theme::border_strong())
@@ -790,7 +837,7 @@ pub fn render_valuation_view(
                     .child("同业可比公司估值与盈利质量矩阵"),
             );
         let mut peer_track = div()
-            .min_w(px(620.0))
+            .min_w(px(668.0))
             .w_full()
             .flex()
             .flex_col()
@@ -798,6 +845,8 @@ pub fn render_valuation_view(
         peer_track = peer_track.child(
             div()
                 .flex()
+                .items_center()
+                .gap_2()
                 .px_3()
                 .py_1p5()
                 .bg(theme::bg_elevated())
@@ -862,7 +911,9 @@ pub fn render_valuation_view(
                         .child("EV/EBITDA"),
                 ),
         );
+        let total_peers = peers.len();
         for (idx, r) in peers.iter().enumerate() {
+            let is_last_peer = idx + 1 == total_peers;
             let row_region = MarketRegion::detect(&r.symbol, None, None);
             let row_cur = row_region.default_currency_symbol();
             let yoy_color = match r.revenue_yoy_pct {
@@ -878,6 +929,8 @@ pub fn render_valuation_view(
             peer_track = peer_track.child(
                 div()
                     .flex()
+                    .items_center()
+                    .gap_2()
                     .px_3()
                     .py_1p5()
                     .bg(if idx % 2 == 0 {
@@ -885,8 +938,10 @@ pub fn render_valuation_view(
                     } else {
                         theme::bg_root()
                     })
-                    .border_b_1()
-                    .border_color(theme::border_subtle())
+                    .when(!is_last_peer, |el| {
+                        el.border_b_1().border_color(theme::border_subtle())
+                    })
+                    .hover(|s| s.bg(theme::bg_elevated()))
                     .text_xs()
                     .font_family(theme::mono_font())
                     .text_color(theme::text_primary())
@@ -978,12 +1033,16 @@ pub fn render_valuation_view(
                 .id("valuation-peers-x-scroll")
                 .child(peer_track),
         );
-        body = body.child(peer_card);
+        body = body.child(theme::section_reveal_transition(
+            gpui_kit::SharedString::from(format!("valuation-peers-card-{symbol}")),
+            peer_card,
+        ));
     } else {
         let cb_peers = on_run_peers;
         let peer_empty = div()
             .px_3()
             .py_2p5()
+            .rounded_lg()
             .bg(theme::bg_surface())
             .border_1()
             .border_color(theme::border_subtle())
@@ -1056,12 +1115,14 @@ fn secondary_metric_row(label: &str, value: String, with_bottom_border: bool) ->
         .gap_2()
         .child(
             div()
+                .whitespace_nowrap()
                 .text_xs()
                 .text_color(theme::text_muted())
                 .child(label.to_string()),
         )
         .child(
             div()
+                .whitespace_nowrap()
                 .text_sm()
                 .font_weight(FontWeight::SEMIBOLD)
                 .font_family(theme::mono_font())
@@ -1081,26 +1142,30 @@ fn param_stepper(
         .flex()
         .items_center()
         .gap_1()
-        .px_2()
-        .py_0p5()
-        .rounded_sm()
+        .pl_2()
+        .p(px(2.0))
+        .rounded_md()
         .bg(theme::bg_surface())
         .border_1()
         .border_color(theme::border_subtle())
         .text_xs()
         .child(
             div()
+                .whitespace_nowrap()
                 .text_color(theme::text_muted())
                 .child(format!("{label}:")),
         )
         .child(
             div()
                 .id(gpui_kit::SharedString::from(format!("dec-{label}")))
-                .px_1p5()
-                .py_0p5()
+                .w(px(20.0))
+                .h(px(20.0))
+                .flex()
+                .items_center()
+                .justify_center()
                 .rounded_sm()
                 .cursor_pointer()
-                .hover(|s| s.bg(theme::bg_hover()))
+                .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
                 .active(|s| s.bg(theme::bg_active_tab()))
                 .text_color(theme::text_secondary())
                 .on_click(move |_, _, cx| on_dec(cx))
@@ -1108,6 +1173,9 @@ fn param_stepper(
         )
         .child(
             div()
+                .min_w(px(40.0))
+                .text_center()
+                .whitespace_nowrap()
                 .font_family(theme::mono_font())
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::text_primary())
@@ -1116,11 +1184,14 @@ fn param_stepper(
         .child(
             div()
                 .id(gpui_kit::SharedString::from(format!("inc-{label}")))
-                .px_1p5()
-                .py_0p5()
+                .w(px(20.0))
+                .h(px(20.0))
+                .flex()
+                .items_center()
+                .justify_center()
                 .rounded_sm()
                 .cursor_pointer()
-                .hover(|s| s.bg(theme::bg_hover()))
+                .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
                 .active(|s| s.bg(theme::bg_active_tab()))
                 .text_color(theme::text_secondary())
                 .on_click(move |_, _, cx| on_inc(cx))

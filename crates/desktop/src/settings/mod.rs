@@ -217,12 +217,9 @@ pub fn render_settings_view(
                 } else {
                     theme::bg_sidebar()
                 })
-                .hover(|s| {
-                    s.bg(if is_sel {
-                        theme::accent_bg()
-                    } else {
-                        theme::bg_hover()
-                    })
+                .when(is_sel, |el| el.hover(|s| s.bg(theme::accent_bg())))
+                .when(!is_sel, |el| {
+                    el.hover(|s| s.bg(theme::bg_hover()).border_color(theme::bg_hover()))
                 })
                 .active(|s| s.bg(theme::bg_active_tab()))
                 .flex()
@@ -252,10 +249,12 @@ pub fn render_settings_view(
         );
     }
 
-    let key_backend_label = match props.credential_status.active_mode {
-        Some(CredentialBackendMode::OsKeyring) => "OS Keyring 已保护",
-        Some(CredentialBackendMode::MemorySessionOnly) => "仅内存会话模式",
-        None => "等待授权初始化",
+    let (key_backend_label, key_backend_color) = match props.credential_status.active_mode {
+        Some(CredentialBackendMode::OsKeyring) => ("OS Keyring 已保护", theme::status_ok()),
+        Some(CredentialBackendMode::MemorySessionOnly) => {
+            ("仅内存会话模式", theme::text_secondary())
+        }
+        None => ("等待授权初始化", theme::status_err()),
     };
 
     left_nav = left_nav.child(
@@ -266,9 +265,19 @@ pub fn render_settings_view(
             .bg(theme::bg_surface())
             .border_1()
             .border_color(theme::border_subtle())
+            .flex()
+            .items_center()
+            .gap_1p5()
             .text_xs()
             .text_color(theme::text_muted())
-            .child(format!("凭据: {key_backend_label}")),
+            .child(theme::icon_xs(IconName::ShieldCheck, key_backend_color))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(format!("凭据: {key_backend_label}")),
+            ),
     );
 
     let mut content = div()
@@ -295,7 +304,7 @@ pub fn render_settings_view(
                 .border_color(theme::border_subtle())
                 .flex()
                 .flex_col()
-                .gap_2p5()
+                .gap_3()
                 .child(field_label("外观主题"))
                 .child(
                     div()
@@ -358,17 +367,29 @@ pub fn render_settings_view(
                         .gap_2p5()
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(theme::text_secondary())
-                                .child(format!(
-                                    "当前模式: {} | 权限等级: {} | 已存密钥: {}",
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(meta_pill(
+                                    "当前模式",
                                     if props.is_mock_data {
                                         "离线演示数据集"
                                     } else {
                                         "FMP 实时接口"
-                                    },
-                                    props.fmp_caps.tier.display_name(),
-                                    props.fmp_masked_preview.unwrap_or("未配置")
+                                    }
+                                    .to_string(),
+                                    false,
+                                ))
+                                .child(meta_pill(
+                                    "权限等级",
+                                    props.fmp_caps.tier.display_name().to_string(),
+                                    false,
+                                ))
+                                .child(meta_pill(
+                                    "已存密钥",
+                                    props.fmp_masked_preview.unwrap_or("未配置").to_string(),
+                                    true,
                                 )),
                         )
                         .child(field_label("FMP API Key"))
@@ -376,6 +397,7 @@ pub fn render_settings_view(
                         .child(
                             div()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
                                 .gap_2()
                                 .child(
@@ -398,7 +420,10 @@ pub fn render_settings_view(
                 );
 
             if let Some(msg) = props.fmp_status_msg {
-                content = content.child(info_card("FMP 校验结果", msg.to_string()));
+                content = content.child(theme::section_reveal_transition(
+                    ("fmp-status-reveal", stable_key(msg)),
+                    info_card("FMP 校验结果", msg.to_string()),
+                ));
             }
 
             let cache_kb = props.market_cache_stats.total_bytes as f64 / 1024.0;
@@ -448,36 +473,91 @@ pub fn render_settings_view(
                     ),
             );
 
-            content = content.child(info_card_mono(
-                "已探测接口能力",
-                format!(
-                    "可用 ({}): {}\n受限 ({}): {}",
-                    props.fmp_caps.available_endpoints.len(),
-                    if props.fmp_caps.available_endpoints.is_empty() {
-                        "-".to_string()
-                    } else {
-                        props
-                            .fmp_caps
-                            .available_endpoints
-                            .iter()
-                            .cloned()
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    },
-                    props.fmp_caps.unavailable_endpoints.len(),
-                    if props.fmp_caps.unavailable_endpoints.is_empty() {
-                        "-".to_string()
-                    } else {
-                        props
-                            .fmp_caps
-                            .unavailable_endpoints
-                            .iter()
-                            .cloned()
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    },
-                ),
-            ));
+            let avail_text = if props.fmp_caps.available_endpoints.is_empty() {
+                "-".to_string()
+            } else {
+                props
+                    .fmp_caps
+                    .available_endpoints
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let unavail_text = if props.fmp_caps.unavailable_endpoints.is_empty() {
+                "-".to_string()
+            } else {
+                props
+                    .fmp_caps
+                    .unavailable_endpoints
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            content = content.child(
+                div()
+                    .p_4()
+                    .rounded_xl()
+                    .bg(theme::bg_surface())
+                    .border_1()
+                    .border_color(theme::border_subtle())
+                    .flex()
+                    .flex_col()
+                    .gap_2p5()
+                    .child(field_label("已探测接口能力"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div().flex().items_center().gap_2().text_xs().child(
+                                    div()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::status_ok())
+                                        .child(format!(
+                                            "可用 ({})",
+                                            props.fmp_caps.available_endpoints.len()
+                                        )),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_family(theme::mono_font())
+                                    .text_color(theme::text_secondary())
+                                    .child(avail_text),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(theme::border_subtle())
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div().flex().items_center().gap_2().text_xs().child(
+                                    div()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::text_muted())
+                                        .child(format!(
+                                            "受限 ({})",
+                                            props.fmp_caps.unavailable_endpoints.len()
+                                        )),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_family(theme::mono_font())
+                                    .text_color(theme::text_muted())
+                                    .child(unavail_text),
+                            ),
+                    ),
+            );
         }
         SettingsCategory::Sandbox => {
             let status = props.sandbox_status;
@@ -526,12 +606,17 @@ pub fn render_settings_view(
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .px_2()
                                 .py_0p5()
                                 .rounded_full()
                                 .bg(theme::bg_elevated())
                                 .border_1()
-                                .border_color(theme::border_subtle())
+                                .border_color(if status.installed {
+                                    theme::status_ok()
+                                } else {
+                                    theme::border_subtle()
+                                })
                                 .text_xs()
                                 .text_color(if status.installed {
                                     theme::status_ok()
@@ -547,20 +632,28 @@ pub fn render_settings_view(
                 )
                 .child(
                     div()
-                        .text_xs()
-                        .font_family(theme::mono_font())
-                        .text_color(theme::text_secondary())
-                        .child(format!(
-                            "状态: {} · AOT 缓存: {} · 校验: {} · 占用: {:.1} MB",
-                            status.detail,
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(meta_pill(
+                            "AOT 缓存",
                             if status.cwasm_cached {
                                 "已启用 (.cwasm)"
                             } else {
                                 "待编译"
-                            },
-                            sha_text,
-                            size_mb
-                        )),
+                            }
+                            .to_string(),
+                            false,
+                        ))
+                        .child(meta_pill("校验", sha_text, true))
+                        .child(meta_pill("占用", format!("{size_mb:.1} MB"), true)),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_secondary())
+                        .child(format!("状态: {}", status.detail)),
                 )
                 .child(
                     div()
@@ -623,41 +716,12 @@ pub fn render_settings_view(
                     ..cfg.clone()
                 };
                 let cb = on_update_cfg.clone();
-                mem_row = mem_row.child(
-                    div()
-                        .id(("sbx-mem", mb))
-                        .px_2p5()
-                        .py_1()
-                        .rounded_lg()
-                        .cursor_pointer()
-                        .bg(if active {
-                            theme::accent_bg()
-                        } else {
-                            theme::bg_root()
-                        })
-                        .border_1()
-                        .border_color(if active {
-                            theme::border_focus()
-                        } else {
-                            theme::border_subtle()
-                        })
-                        .hover(|s| s.bg(theme::bg_hover()))
-                        .active(|s| s.bg(theme::bg_active_tab()))
-                        .text_xs()
-                        .font_family(theme::mono_font())
-                        .font_weight(if active {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if active {
-                            theme::accent_text()
-                        } else {
-                            theme::text_secondary()
-                        })
-                        .on_click(move |_, _, cx| cb(next_cfg.clone(), cx))
-                        .child(format!("{mb} MB")),
-                );
+                mem_row = mem_row.child(policy_chip(
+                    ("sbx-mem", mb),
+                    format!("{mb} MB"),
+                    active,
+                    move |cx| cb(next_cfg.clone(), cx),
+                ));
             }
 
             let mut timeout_row = div().flex().flex_wrap().items_center().gap_2();
@@ -668,41 +732,12 @@ pub fn render_settings_view(
                     ..cfg.clone()
                 };
                 let cb = on_update_cfg.clone();
-                timeout_row = timeout_row.child(
-                    div()
-                        .id(("sbx-timeout", secs as usize))
-                        .px_2p5()
-                        .py_1()
-                        .rounded_lg()
-                        .cursor_pointer()
-                        .bg(if active {
-                            theme::accent_bg()
-                        } else {
-                            theme::bg_root()
-                        })
-                        .border_1()
-                        .border_color(if active {
-                            theme::border_focus()
-                        } else {
-                            theme::border_subtle()
-                        })
-                        .hover(|s| s.bg(theme::bg_hover()))
-                        .active(|s| s.bg(theme::bg_active_tab()))
-                        .text_xs()
-                        .font_family(theme::mono_font())
-                        .font_weight(if active {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if active {
-                            theme::accent_text()
-                        } else {
-                            theme::text_secondary()
-                        })
-                        .on_click(move |_, _, cx| cb(next_cfg.clone(), cx))
-                        .child(format!("{secs}s")),
-                );
+                timeout_row = timeout_row.child(policy_chip(
+                    ("sbx-timeout", secs as usize),
+                    format!("{secs}s"),
+                    active,
+                    move |cx| cb(next_cfg.clone(), cx),
+                ));
             }
 
             let toggled_cfg = SandboxConfig {
@@ -726,47 +761,66 @@ pub fn render_settings_view(
                 .child(mem_row)
                 .child(field_label("单次死循环 Epoch 熔断超时"))
                 .child(timeout_row)
-                .child(field_label("代码执行审批策略"))
                 .child(
                     div()
-                        .id("btn-sbx-toggle-approval")
-                        .px_3()
-                        .py_2()
-                        .rounded_lg()
-                        .cursor_pointer()
-                        .bg(theme::bg_root())
-                        .border_1()
-                        .border_color(if cfg.require_approval {
-                            theme::border_focus()
-                        } else {
-                            theme::border_subtle()
-                        })
-                        .hover(|s| s.bg(theme::bg_hover()))
-                        .active(|s| s.bg(theme::bg_active_tab()))
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(theme::border_subtle())
                         .flex()
-                        .items_center()
-                        .justify_between()
-                        .on_click(move |_, _, cx| cb_approval(toggled_cfg.clone(), cx))
+                        .flex_col()
+                        .gap_2()
+                        .child(field_label("代码执行审批策略"))
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(theme::text_primary())
-                                .child("Agent 执行 Python 代码前需人工确认"),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if cfg.require_approval {
-                                    theme::accent_text()
+                                .id("btn-sbx-toggle-approval")
+                                .px_3()
+                                .py_2()
+                                .rounded_lg()
+                                .cursor_pointer()
+                                .bg(theme::bg_root())
+                                .border_1()
+                                .border_color(if cfg.require_approval {
+                                    theme::border_focus()
                                 } else {
-                                    theme::text_muted()
+                                    theme::border_subtle()
                                 })
-                                .child(if cfg.require_approval {
-                                    "已开启 · 弹窗审批"
-                                } else {
-                                    "自动放行（沙箱物理隔离）"
-                                }),
+                                .hover(|s| {
+                                    s.bg(theme::bg_hover())
+                                        .border_color(if cfg.require_approval {
+                                            theme::border_focus()
+                                        } else {
+                                            theme::border_strong()
+                                        })
+                                })
+                                .active(|s| s.bg(theme::bg_active_tab()))
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .on_click(move |_, _, cx| cb_approval(toggled_cfg.clone(), cx))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_primary())
+                                        .child("Agent 执行 Python 代码前需人工确认"),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if cfg.require_approval {
+                                            theme::accent_text()
+                                        } else {
+                                            theme::text_muted()
+                                        })
+                                        .child(if cfg.require_approval {
+                                            "已开启 · 弹窗审批"
+                                        } else {
+                                            "自动放行（沙箱物理隔离）"
+                                        }),
+                                ),
                         ),
                 );
 
@@ -779,7 +833,10 @@ pub fn render_settings_view(
                 .child(policy_card);
 
             if let Some(msg) = props.sandbox_status_msg {
-                content = content.child(info_card("沙箱操作反馈", msg.to_string()));
+                content = content.child(theme::section_reveal_transition(
+                    ("sbx-status-reveal", stable_key(msg)),
+                    info_card("沙箱操作反馈", msg.to_string()),
+                ));
             }
         }
         SettingsCategory::Agent => {
@@ -787,14 +844,22 @@ pub fn render_settings_view(
         }
         SettingsCategory::Privacy => {
             let on_enable_memory_mode = market_cbs.on_enable_memory_mode;
-            let mode_text = match props.credential_status.active_mode {
-                Some(CredentialBackendMode::OsKeyring) => {
-                    "操作系统原生凭据库 (OS Keyring · 已激活)"
-                }
-                Some(CredentialBackendMode::MemorySessionOnly) => {
-                    "仅内存会话模式（退出即销毁，不写磁盘）"
-                }
-                None => "未初始化（系统 Keyring 不可用，等待用户明确授权）",
+            let (mode_text, mode_badge, mode_color) = match props.credential_status.active_mode {
+                Some(CredentialBackendMode::OsKeyring) => (
+                    "操作系统原生凭据库 (OS Keyring · 已激活)",
+                    "已保护",
+                    theme::status_ok(),
+                ),
+                Some(CredentialBackendMode::MemorySessionOnly) => (
+                    "仅内存会话模式（退出即销毁，不写磁盘）",
+                    "仅会话",
+                    theme::text_secondary(),
+                ),
+                None => (
+                    "未初始化（系统 Keyring 不可用，等待用户明确授权）",
+                    "待授权",
+                    theme::status_err(),
+                ),
             };
 
             let mut card = div()
@@ -805,17 +870,58 @@ pub fn render_settings_view(
                 .border_color(theme::border_subtle())
                 .flex()
                 .flex_col()
-                .gap_2()
+                .gap_2p5()
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(theme::icon_sm(IconName::ShieldCheck, mode_color))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::text_primary())
+                                        .child("凭据后端状态"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_full()
+                                .bg(theme::bg_elevated())
+                                .border_1()
+                                .border_color(mode_color)
+                                .text_xs()
+                                .text_color(mode_color)
+                                .child(mode_badge),
+                        ),
+                )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(theme::text_primary())
-                        .child(format!("凭据后端状态: {mode_text}")),
+                        .text_color(theme::text_secondary())
+                        .child(mode_text),
                 );
 
             if let Some(err) = &props.credential_status.os_keyring_error {
                 card = card.child(
                     div()
+                        .px_3()
+                        .py_2()
+                        .rounded_lg()
+                        .bg(theme::bg_root())
+                        .border_1()
+                        .border_color(theme::border_subtle())
                         .text_xs()
                         .text_color(theme::text_secondary())
                         .child(format!("系统凭据库提示: {err}")),
@@ -824,20 +930,46 @@ pub fn render_settings_view(
 
             if props.credential_status.active_mode.is_none() {
                 card = card.child(
-                    Button::new("btn-consent-memory-cred")
-                        .compact()
-                        .warning()
-                        .label("启用仅内存会话密钥模式（不写入本地磁盘）")
-                        .on_click(move |_, _, cx| on_enable_memory_mode(cx)),
+                    div().pt_1().child(
+                        Button::new("btn-consent-memory-cred")
+                            .compact()
+                            .warning()
+                            .label("启用仅内存会话密钥模式（不写入本地磁盘）")
+                            .on_click(move |_, _, cx| on_enable_memory_mode(cx)),
+                    ),
                 );
             }
+
+            let boundaries_card = div()
+                .p_4()
+                .rounded_xl()
+                .bg(theme::bg_surface())
+                .border_1()
+                .border_color(theme::border_subtle())
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .child(field_label("安全隔离边界"))
+                .child(security_boundary_row(
+                    "凭据存储位置",
+                    "仅写入系统原生 Keyring 或进程内存，退出内存模式后自动销毁。",
+                ))
+                .child(security_boundary_row(
+                    "日志与工具脱敏",
+                    "所有 API Key 在工具结果、事件流与结构化 JSON 输出中自动脱敏。",
+                ))
+                .child(security_boundary_row(
+                    "本地数据库与研报",
+                    "SQLite WAL 仅保存行情缓存、会话记录与研究产物，绝不包含明文密钥。",
+                ));
 
             content = content
                 .child(section_header(
                     "隐私保护与密钥脱敏机制",
                     "API Key 仅加密保存于系统凭据库或会话内存，不写入 SQLite、日志或研究报告。",
                 ))
-                .child(card);
+                .child(card)
+                .child(boundaries_card);
         }
     }
 
@@ -853,7 +985,10 @@ pub fn render_settings_view(
                 .min_w_0()
                 .h_full()
                 .overflow_hidden()
-                .child(content),
+                .child(theme::tab_switch_transition(
+                    ("settings-tab-anim", props.category as usize),
+                    content,
+                )),
         )
 }
 
@@ -870,7 +1005,7 @@ fn theme_option_card(
         .flex_1()
         .min_w(px(220.0))
         .p_3()
-        .rounded_xl()
+        .rounded_lg()
         .cursor_pointer()
         .bg(if selected {
             theme::accent_bg()
@@ -883,12 +1018,11 @@ fn theme_option_card(
         } else {
             theme::border_subtle()
         })
-        .hover(|s| {
-            s.bg(if selected {
-                theme::accent_bg()
-            } else {
-                theme::bg_hover()
-            })
+        .when(selected, |el| {
+            el.hover(|s| s.bg(theme::accent_bg()).border_color(theme::border_focus()))
+        })
+        .when(!selected, |el| {
+            el.hover(|s| s.bg(theme::bg_hover()).border_color(theme::border_strong()))
         })
         .active(|s| s.bg(theme::bg_active_tab()))
         .on_click(move |_, _, cx| on_click(cx))
@@ -929,15 +1063,7 @@ fn theme_option_card(
                                         .child(title),
                                 ),
                         )
-                        .when(selected, |el| {
-                            el.child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme::accent_text())
-                                    .child("当前"),
-                            )
-                        }),
+                        .when(selected, |el| el.child(role_badge("当前", true))),
                 )
                 .child(div().text_xs().text_color(theme::text_muted()).child(desc)),
         )
@@ -945,6 +1071,7 @@ fn theme_option_card(
 
 fn section_header(title: &str, subtitle: &str) -> impl IntoElement {
     div()
+        .w_full()
         .flex()
         .flex_col()
         .gap_1()
@@ -964,6 +1091,105 @@ fn section_header(title: &str, subtitle: &str) -> impl IntoElement {
                 .text_color(theme::text_muted())
                 .child(subtitle.to_string()),
         )
+}
+
+fn section_header_with_action(
+    title: &str,
+    subtitle: &str,
+    action: impl IntoElement,
+) -> impl IntoElement {
+    div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .items_end()
+        .justify_between()
+        .gap_3()
+        .pb_2p5()
+        .border_b_1()
+        .border_color(theme::border_subtle())
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(260.0))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text_primary())
+                        .child(title.to_string()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child(subtitle.to_string()),
+                ),
+        )
+        .child(div().flex_shrink_0().child(action))
+}
+
+fn meta_pill(label: &str, value: String, mono: bool) -> impl IntoElement {
+    div()
+        .px_2p5()
+        .py_1()
+        .rounded_lg()
+        .bg(theme::bg_root())
+        .border_1()
+        .border_color(theme::border_subtle())
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .text_xs()
+        .child(
+            div()
+                .text_color(theme::text_muted())
+                .child(format!("{label}:")),
+        )
+        .child(
+            div()
+                .when(mono, |el| el.font_family(theme::mono_font()))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::text_primary())
+                .child(value),
+        )
+}
+
+fn security_boundary_row(title: &str, detail: &str) -> impl IntoElement {
+    div()
+        .pt_2()
+        .border_t_1()
+        .border_color(theme::border_subtle())
+        .flex()
+        .flex_wrap()
+        .items_start()
+        .gap_2()
+        .text_xs()
+        .child(
+            div()
+                .w(px(120.0))
+                .flex_shrink_0()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::text_primary())
+                .child(title.to_string()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(200.0))
+                .text_color(theme::text_secondary())
+                .child(detail.to_string()),
+        )
+}
+
+fn stable_key(s: &str) -> usize {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut hasher);
+    hasher.finish() as usize
 }
 
 fn info_card(title: &str, body: String) -> impl IntoElement {
@@ -1028,11 +1254,14 @@ fn field_label(text: &str) -> impl IntoElement {
 fn check_row(label: &str, ok: bool, detail: &str) -> impl IntoElement {
     div()
         .flex()
-        .items_center()
+        .flex_wrap()
+        .items_start()
         .justify_between()
         .gap_2()
         .child(
             div()
+                .flex_shrink_0()
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(if ok {
                     theme::status_ok()
                 } else {
@@ -1042,6 +1271,7 @@ fn check_row(label: &str, ok: bool, detail: &str) -> impl IntoElement {
         )
         .child(
             div()
+                .min_w_0()
                 .text_color(theme::text_secondary())
                 .child(detail.to_string()),
         )
@@ -1123,37 +1353,19 @@ fn render_model_workbench_section(
     let on_open_model_settings = cbs.on_open_model_settings;
 
     let mut content = div().flex().flex_col().gap_3();
-    content = content.child(
-        div()
-            .flex()
-            .flex_wrap()
-            .items_start()
-            .justify_between()
-            .gap_3()
-            .child(section_header(
-                "工作分工 (按任务选择模型)",
-                "左侧为 Folio 的各项 AI 工作内容，右侧从「模型设置」中已配置好的模型里选择；点击即刻生效并持久化。",
-            ))
-            .child(
-                Button::new("btn-wb-goto-settings")
-                    .compact()
-                    .secondary()
-                    .label("去模型设置配置模型 →")
-                    .on_click(move |_, _, cx| on_open_model_settings(cx)),
-            ),
-    );
+    content = content.child(section_header_with_action(
+        "工作分工 (按任务选择模型)",
+        "左侧为 Folio 的各项 AI 工作内容，右侧从「模型设置」中已配置好的模型里选择；点击即刻生效并持久化。",
+        Button::new("btn-wb-goto-settings")
+            .compact()
+            .secondary()
+            .label("去模型设置配置模型 →")
+            .on_click(move |_, _, cx| on_open_model_settings(cx)),
+    ));
 
-    // 左栏：具体工作内容列表
-    let mut task_list = div()
-        .rounded_xl()
-        .bg(theme::bg_surface())
-        .border_1()
-        .border_color(theme::border_subtle())
-        .overflow_hidden()
-        .flex()
-        .flex_col();
+    // 左栏：具体工作内容列表（独立圆角卡片，避免 overflow_hidden 直角刺穿）
+    let mut task_list = div().flex().flex_col().gap_2();
 
-    let total_tasks = ModelTaskKind::ALL.len();
     for (idx, task) in ModelTaskKind::ALL.into_iter().enumerate() {
         let is_selected = task == selected_task;
         let (_, prof_name, model_id, is_explicit) = resolve_task_effective_model(props, task);
@@ -1163,8 +1375,8 @@ fn render_model_workbench_section(
             div()
                 .id(("wb-task-row", idx))
                 .w_full()
-                .px_3()
-                .py_2p5()
+                .p_3()
+                .rounded_xl()
                 .cursor_pointer()
                 .bg(if is_selected {
                     theme::accent_bg()
@@ -1175,17 +1387,13 @@ fn render_model_workbench_section(
                 .border_color(if is_selected {
                     theme::border_focus()
                 } else {
-                    theme::bg_surface()
+                    theme::border_subtle()
                 })
-                .when(!is_selected && idx + 1 < total_tasks, |el| {
-                    el.border_b_1().border_color(theme::border_subtle())
+                .when(is_selected, |el| {
+                    el.hover(|s| s.bg(theme::accent_bg()).border_color(theme::border_focus()))
                 })
-                .hover(|s| {
-                    s.bg(if is_selected {
-                        theme::accent_bg()
-                    } else {
-                        theme::bg_hover()
-                    })
+                .when(!is_selected, |el| {
+                    el.hover(|s| s.bg(theme::bg_hover()).border_color(theme::border_strong()))
                 })
                 .active(|s| s.bg(theme::bg_active_tab()))
                 .on_click(move |_, _, cx| cb_sel(task, cx))
@@ -1342,6 +1550,7 @@ fn render_model_workbench_section(
                 .border_t_1()
                 .border_color(theme::border_subtle())
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap_2()
                 .child(field_label("当前生效模型"))
@@ -1364,7 +1573,8 @@ fn render_model_workbench_section(
         );
 
     if let Some(msg) = props.workbench_status_msg {
-        right_header = right_header.child(
+        right_header = right_header.child(theme::section_reveal_transition(
+            ("wb-status-reveal", stable_key(msg)),
             div()
                 .px_2p5()
                 .py_1p5()
@@ -1375,13 +1585,12 @@ fn render_model_workbench_section(
                 .text_xs()
                 .text_color(theme::text_secondary())
                 .child(msg.to_string()),
-        );
+        ));
     }
 
     let mut groups_col = div().flex().flex_col().gap_2p5();
     for (p_idx, prof) in props.llm_profiles.iter().enumerate() {
-        let mut model_cards = div().flex().flex_col();
-        let m_count = prof.models.len();
+        let mut model_cards = div().flex().flex_col().gap_1p5();
         for (m_idx, model_id) in prof.models.iter().enumerate() {
             let is_active = cur_pid == prof.id && cur_model == *model_id;
             let caps = prof.model_capabilities.get(model_id);
@@ -1416,21 +1625,24 @@ fn render_model_workbench_section(
                     .w_full()
                     .px_3()
                     .py_2p5()
+                    .rounded_lg()
                     .cursor_pointer()
                     .bg(if is_active {
                         theme::accent_bg()
                     } else {
                         theme::bg_root()
                     })
-                    .when(m_idx + 1 < m_count, |el| {
-                        el.border_b_1().border_color(theme::border_subtle())
+                    .border_1()
+                    .border_color(if is_active {
+                        theme::border_focus()
+                    } else {
+                        theme::border_subtle()
                     })
-                    .hover(|s| {
-                        s.bg(if is_active {
-                            theme::accent_bg()
-                        } else {
-                            theme::bg_hover()
-                        })
+                    .when(is_active, |el| {
+                        el.hover(|s| s.bg(theme::accent_bg()).border_color(theme::border_focus()))
+                    })
+                    .when(!is_active, |el| {
+                        el.hover(|s| s.bg(theme::bg_hover()).border_color(theme::border_strong()))
                     })
                     .active(|s| s.bg(theme::bg_active_tab()))
                     .on_click(move |_, _, cx| {
@@ -1501,18 +1713,17 @@ fn render_model_workbench_section(
 
         groups_col = groups_col.child(
             div()
+                .p_3()
                 .rounded_xl()
                 .bg(theme::bg_surface())
                 .border_1()
                 .border_color(theme::border_subtle())
-                .overflow_hidden()
                 .flex()
                 .flex_col()
+                .gap_2()
                 .child(
                     div()
-                        .px_3()
-                        .py_2()
-                        .bg(theme::bg_elevated())
+                        .pb_2()
                         .border_b_1()
                         .border_color(theme::border_subtle())
                         .flex()
@@ -1537,15 +1748,25 @@ fn render_model_workbench_section(
         );
     }
 
-    let right_col = div()
-        .flex_1()
-        .min_w(px(360.0))
+    let right_col_inner = div()
+        .w_full()
+        .min_w_0()
         .flex()
         .flex_col()
         .gap_2p5()
         .child(right_header)
         .child(field_label("从「模型设置」已配置的模型中选择"))
         .child(groups_col);
+
+    let right_col = div()
+        .flex_1()
+        .min_w(px(360.0))
+        .child(theme::panel_reveal_transition(
+            ("wb-detail-anim", selected_task as usize),
+            4.0,
+            theme::MOTION_DURATION_TAB_MS,
+            right_col_inner,
+        ));
 
     content = content.child(
         div()
@@ -1565,25 +1786,15 @@ fn render_ai_providers_section(
 ) -> gpui_kit::Div {
     let mut content = div().flex().flex_col().gap_3();
     let on_open_workbench = cbs.on_open_workbench;
-    content = content.child(
-        div()
-            .flex()
-            .flex_wrap()
-            .items_start()
-            .justify_between()
-            .gap_3()
-            .child(section_header(
-                "模型设置 (接入与功能配置)",
-                "接入 API 供应方、挂载模型并标注其功能能力标签；完成配置后可在「工作分工」面板为每项工作选择模型。",
-            ))
-            .child(
-                Button::new("btn-ai-goto-workbench")
-                    .compact()
-                    .secondary()
-                    .label("前往工作分工 →")
-                    .on_click(move |_, _, cx| on_open_workbench(cx)),
-            ),
-    );
+    content = content.child(section_header_with_action(
+        "模型设置 (接入与功能配置)",
+        "接入 API 供应方、挂载模型并标注其功能能力标签；完成配置后可在「工作分工」面板为每项工作选择模型。",
+        Button::new("btn-ai-goto-workbench")
+            .compact()
+            .secondary()
+            .label("前往工作分工 →")
+            .on_click(move |_, _, cx| on_open_workbench(cx)),
+    ));
 
     // 1. 紧凑双角色路由摘要条
     let primary_label = props
@@ -1626,18 +1837,10 @@ fn render_ai_providers_section(
             )),
     );
 
-    // 2. 左栏：已配置供应方列表
+    // 2. 左栏：已配置供应方列表（独立圆角卡片，彻底消除 overflow_hidden 直角边框刺穿）
     let on_new_profile = cbs.on_new_profile;
-    let mut profiles_list = div()
-        .rounded_xl()
-        .bg(theme::bg_surface())
-        .border_1()
-        .border_color(theme::border_subtle())
-        .overflow_hidden()
-        .flex()
-        .flex_col();
+    let mut profiles_list = div().flex().flex_col().gap_2();
 
-    let prof_count = props.llm_profiles.len();
     for (idx, prof) in props.llm_profiles.iter().enumerate() {
         let is_editing = props.editing_profile_id == Some(prof.id.as_str());
         let sel_cb = cbs.on_select_profile.clone();
@@ -1663,8 +1866,8 @@ fn render_ai_providers_section(
             div()
                 .id(("llm-profile-card", idx))
                 .w_full()
-                .px_3()
-                .py_2p5()
+                .p_3()
+                .rounded_xl()
                 .cursor_pointer()
                 .bg(if is_editing {
                     theme::accent_bg()
@@ -1675,17 +1878,13 @@ fn render_ai_providers_section(
                 .border_color(if is_editing {
                     theme::border_focus()
                 } else {
-                    theme::bg_surface()
+                    theme::border_subtle()
                 })
-                .when(!is_editing && idx + 1 < prof_count, |el| {
-                    el.border_b_1().border_color(theme::border_subtle())
+                .when(is_editing, |el| {
+                    el.hover(|s| s.bg(theme::accent_bg()).border_color(theme::border_focus()))
                 })
-                .hover(|s| {
-                    s.bg(if is_editing {
-                        theme::accent_bg()
-                    } else {
-                        theme::bg_hover()
-                    })
+                .when(!is_editing, |el| {
+                    el.hover(|s| s.bg(theme::bg_hover()).border_color(theme::border_strong()))
                 })
                 .active(|s| s.bg(theme::bg_active_tab()))
                 .on_click(move |_, window, cx| sel_cb(prof_id.clone(), window, cx))
@@ -1728,6 +1927,8 @@ fn render_ai_providers_section(
                         .text_color(theme::text_muted())
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .truncate()
                                 .child(format!("{} · {key_desc}", prof.kind.protocol_label())),
                         )
@@ -1742,7 +1943,7 @@ fn render_ai_providers_section(
     }
 
     let left_master = div()
-        .w(px(268.0))
+        .w(px(276.0))
         .flex_shrink_0()
         .flex()
         .flex_col()
@@ -1793,7 +1994,12 @@ fn render_ai_providers_section(
                 } else {
                     theme::border_subtle()
                 })
-                .hover(|s| s.bg(theme::bg_hover()).border_color(theme::border_strong()))
+                .when(is_sel, |el| {
+                    el.hover(|s| s.bg(theme::accent_bg()).border_color(theme::border_focus()))
+                })
+                .when(!is_sel, |el| {
+                    el.hover(|s| s.bg(theme::bg_hover()).border_color(theme::border_strong()))
+                })
                 .active(|s| s.bg(theme::bg_active_tab()))
                 .text_color(if is_sel {
                     theme::accent_text()
@@ -1828,25 +2034,21 @@ fn render_ai_providers_section(
         .active_fast_llm
         .map(|c| (c.id.as_str(), c.model.as_str()));
 
-    let mut mounted_models_list = div()
-        .rounded_lg()
-        .bg(theme::bg_root())
-        .border_1()
-        .border_color(theme::border_subtle())
-        .overflow_hidden()
-        .flex()
-        .flex_col();
+    let mut mounted_models_list = div().flex().flex_col().gap_1p5();
     if props.editing_profile_models.is_empty() {
         mounted_models_list = mounted_models_list.child(
             div()
-                .px_2p5()
-                .py_2()
+                .px_3()
+                .py_2p5()
+                .rounded_lg()
+                .bg(theme::bg_root())
+                .border_1()
+                .border_color(theme::border_subtle())
                 .text_xs()
                 .text_color(theme::text_muted())
                 .child("尚未挂载模型，可手动添加或点击「拉取模型」。"),
         );
     } else {
-        let model_total = props.editing_profile_models.len();
         for (m_idx, model_id) in props.editing_profile_models.iter().enumerate() {
             let is_primary_model = props.editing_profile_id.is_some()
                 && active_primary_pair
@@ -1860,6 +2062,7 @@ fn render_ai_providers_section(
                         props.editing_profile_id.unwrap_or_default(),
                         model_id.as_str(),
                     ));
+            let is_highlighted = is_primary_model || is_fast_model;
             let m_cap_id = model_id.clone();
             let m_remove = model_id.clone();
             let cb_remove = cbs.on_remove_model.clone();
@@ -1867,29 +2070,35 @@ fn render_ai_providers_section(
 
             let mut row = div()
                 .id(("mounted-model-row", m_idx))
-                .px_2p5()
-                .py_1p5()
-                .bg(if is_primary_model || is_fast_model {
+                .px_3()
+                .py_2()
+                .rounded_lg()
+                .bg(if is_highlighted {
                     theme::accent_bg()
                 } else {
                     theme::bg_root()
                 })
-                .when(m_idx + 1 < model_total, |el| {
-                    el.border_b_1().border_color(theme::border_subtle())
+                .border_1()
+                .border_color(if is_highlighted {
+                    theme::border_focus()
+                } else {
+                    theme::border_subtle()
                 })
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap_2()
                 .child(
                     div()
                         .flex_1()
-                        .min_w_0()
+                        .min_w(px(160.0))
                         .flex()
                         .items_center()
                         .gap_1p5()
                         .child(
                             div()
+                                .min_w_0()
                                 .text_xs()
                                 .font_family(theme::mono_font())
                                 .text_color(theme::text_primary())
@@ -1902,7 +2111,12 @@ fn render_ai_providers_section(
                         .when(is_fast_model, |el| el.child(role_badge("当前高速", false))),
                 );
 
-            let mut actions = div().flex_shrink_0().flex().items_center().gap_1();
+            let mut actions = div()
+                .flex_shrink_0()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1();
             if is_editing_existing && !is_mock_profile {
                 let editing_prof = props
                     .llm_profiles
@@ -1933,22 +2147,22 @@ fn render_ai_providers_section(
                     cap_row = cap_row.child(
                         div()
                             .id(("btn-cap-chip", m_idx * 10 + bit as usize))
-                            .px_1p5()
+                            .px_2()
                             .py_0p5()
                             .rounded_full()
                             .cursor_pointer()
-                            .border_1()
-                            .border_color(if enabled {
-                                theme::border_focus()
-                            } else {
-                                theme::border_subtle()
+                            .when(enabled, |el| {
+                                el.bg(theme::accent_bg())
+                                    .border_1()
+                                    .border_color(theme::border_focus())
+                                    .hover(|s| s.bg(theme::accent_bg()))
                             })
-                            .bg(if enabled {
-                                theme::accent_bg()
-                            } else {
-                                theme::bg_surface()
+                            .when(!enabled, |el| {
+                                el.bg(theme::bg_elevated()).hover(|s| {
+                                    s.bg(theme::bg_hover()).text_color(theme::text_secondary())
+                                })
                             })
-                            .hover(|s| s.bg(theme::bg_hover()))
+                            .active(|s| s.bg(theme::bg_active_tab()))
                             .text_xs()
                             .text_color(if enabled {
                                 theme::accent_text()
@@ -1967,11 +2181,11 @@ fn render_ai_providers_section(
                 actions = actions.child(
                     div()
                         .id(("btn-rm-model", m_idx))
-                        .px_1p5()
+                        .px_2()
                         .py_0p5()
                         .rounded_full()
                         .cursor_pointer()
-                        .hover(|s| s.bg(theme::bg_hover()))
+                        .hover(|s| s.bg(theme::bg_hover()).text_color(theme::status_err()))
                         .active(|s| s.bg(theme::bg_active_tab()))
                         .text_xs()
                         .text_color(theme::text_muted())
@@ -2021,11 +2235,11 @@ fn render_ai_providers_section(
             div()
                 .flex()
                 .flex_wrap()
-                .gap_2p5()
+                .gap_3()
                 .child(
                     div()
                         .flex_1()
-                        .min_w(px(180.0))
+                        .min_w(px(200.0))
                         .flex()
                         .flex_col()
                         .gap_1()
@@ -2035,7 +2249,7 @@ fn render_ai_providers_section(
                 .child(
                     div()
                         .flex_1()
-                        .min_w(px(180.0))
+                        .min_w(px(200.0))
                         .flex()
                         .flex_col()
                         .gap_1()
@@ -2047,11 +2261,11 @@ fn render_ai_providers_section(
             div()
                 .flex()
                 .flex_wrap()
-                .gap_2p5()
+                .gap_3()
                 .child(
                     div()
                         .flex_1()
-                        .min_w(px(180.0))
+                        .min_w(px(200.0))
                         .flex()
                         .flex_col()
                         .gap_1()
@@ -2061,7 +2275,7 @@ fn render_ai_providers_section(
                 .child(
                     div()
                         .flex_1()
-                        .min_w(px(180.0))
+                        .min_w(px(200.0))
                         .flex()
                         .flex_col()
                         .gap_1()
@@ -2138,7 +2352,12 @@ fn render_ai_providers_section(
                                 } else {
                                     theme::border_subtle()
                                 })
-                                .hover(|s| s.bg(theme::bg_hover()))
+                                .when(already, |el| el.hover(|s| s.bg(theme::accent_bg())))
+                                .when(!already, |el| {
+                                    el.hover(|s| {
+                                        s.bg(theme::bg_hover()).border_color(theme::border_strong())
+                                    })
+                                })
                                 .active(|s| s.bg(theme::bg_active_tab()))
                                 .text_xs()
                                 .font_family(theme::mono_font())
@@ -2157,9 +2376,13 @@ fn render_ai_providers_section(
                                 }),
                         );
                     }
-                    el.child(
+                    el.child(theme::section_reveal_transition(
+                        (
+                            "ai-fetched-models-reveal",
+                            props.fetched_remote_models.len(),
+                        ),
                         div()
-                            .p_2()
+                            .p_2p5()
                             .rounded_lg()
                             .bg(theme::bg_elevated())
                             .flex()
@@ -2172,7 +2395,7 @@ fn render_ai_providers_section(
                                     .child("点击远端模型添加到本配置:"),
                             )
                             .child(chips),
-                    )
+                    ))
                 })
                 .child(mounted_models_list)
                 .child(
@@ -2199,64 +2422,89 @@ fn render_ai_providers_section(
                 .flex()
                 .flex_wrap()
                 .items_center()
+                .justify_between()
                 .gap_2()
-                .pt_2()
+                .pt_2p5()
                 .border_t_1()
                 .border_color(theme::border_subtle())
                 .child(
                     div()
-                        .when(props.llm_testing, |d| d.cursor_not_allowed())
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
                         .child(
-                            Button::new("btn-test-llm")
+                            div()
+                                .when(props.llm_testing, |d| d.cursor_not_allowed())
+                                .child(
+                                    Button::new("btn-test-llm")
+                                        .compact()
+                                        .secondary()
+                                        .disabled(props.llm_testing)
+                                        .label(if props.llm_testing {
+                                            "检测中..."
+                                        } else {
+                                            "测试连接 (3 项)"
+                                        })
+                                        .on_click(move |_, _, cx| on_test_connection(cx)),
+                                ),
+                        )
+                        .child(
+                            Button::new("btn-save-llm-only")
                                 .compact()
                                 .secondary()
-                                .disabled(props.llm_testing)
-                                .label(if props.llm_testing {
-                                    "检测中..."
-                                } else {
-                                    "测试连接 (3 项)"
-                                })
-                                .on_click(move |_, _, cx| on_test_connection(cx)),
+                                .label("仅保存")
+                                .on_click(move |_, window, cx| {
+                                    on_save_only(false, false, window, cx)
+                                }),
+                        )
+                        .child(
+                            Button::new("btn-save-llm-primary")
+                                .compact()
+                                .primary()
+                                .label("保存并设为主力")
+                                .on_click(move |_, window, cx| {
+                                    on_save_primary(true, false, window, cx)
+                                }),
                         ),
-                )
-                .child(
-                    Button::new("btn-save-llm-only")
-                        .compact()
-                        .secondary()
-                        .label("仅保存")
-                        .on_click(move |_, window, cx| on_save_only(false, false, window, cx)),
-                )
-                .child(
-                    Button::new("btn-save-llm-primary")
-                        .compact()
-                        .primary()
-                        .label("保存并设为主力")
-                        .on_click(move |_, window, cx| on_save_primary(true, false, window, cx)),
                 )
                 .when(is_editing_existing && !is_mock_profile, |el| {
                     el.child(
                         Button::new("btn-delete-llm-profile")
                             .compact()
+                            .danger()
                             .label("删除配置")
                             .on_click(move |_, window, cx| on_delete_profile(window, cx)),
                     )
                 }),
         );
 
-    let mut right_detail = div()
-        .flex_1()
-        .min_w(px(360.0))
+    let mut right_detail_inner = div()
+        .w_full()
+        .min_w_0()
         .flex()
         .flex_col()
         .gap_2p5()
         .child(form_card);
 
     if let Some(msg) = props.llm_status_msg {
-        right_detail = right_detail.child(info_card("模型配置状态", msg.to_string()));
+        right_detail_inner = right_detail_inner.child(theme::section_reveal_transition(
+            ("ai-status-reveal", stable_key(msg)),
+            info_card("模型配置状态", msg.to_string()),
+        ));
     }
 
     if let Some(rep) = props.llm_test_report {
-        right_detail = right_detail.child(
+        let rep_sig = format!(
+            "{}:{}:{}:{}:{}",
+            rep.provider_kind.display_name(),
+            rep.model,
+            rep.text_generation_ok,
+            rep.streaming_ok,
+            rep.tool_calling_ok
+        );
+        right_detail_inner = right_detail_inner.child(theme::section_reveal_transition(
+            ("ai-report-reveal", stable_key(&rep_sig)),
             div()
                 .p_3()
                 .rounded_xl()
@@ -2271,11 +2519,16 @@ fn render_ai_providers_section(
                 .flex_col()
                 .gap_1p5()
                 .text_xs()
-                .child(div().text_color(theme::text_primary()).child(format!(
-                    "连接检测报告 · {} ({})",
-                    rep.provider_kind.display_name(),
-                    rep.model
-                )))
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text_primary())
+                        .child(format!(
+                            "连接检测报告 · {} ({})",
+                            rep.provider_kind.display_name(),
+                            rep.model
+                        )),
+                )
                 .child(check_row(
                     "1. 基础文本生成",
                     rep.text_generation_ok,
@@ -2291,8 +2544,19 @@ fn render_ai_providers_section(
                     rep.tool_calling_ok,
                     &rep.tool_calling_detail,
                 )),
-        );
+        ));
     }
+
+    let detail_anim_key = stable_key(props.editing_profile_id.unwrap_or("__new__"));
+    let right_detail = div()
+        .flex_1()
+        .min_w(px(360.0))
+        .child(theme::panel_reveal_transition(
+            ("ai-detail-anim", detail_anim_key),
+            4.0,
+            theme::MOTION_DURATION_TAB_MS,
+            right_detail_inner,
+        ));
 
     content = content.child(
         div()
@@ -2356,6 +2620,7 @@ fn role_summary_card(
 
 fn role_badge(label: &str, is_primary: bool) -> impl IntoElement {
     div()
+        .flex_shrink_0()
         .px_2()
         .py_0p5()
         .rounded_full()
@@ -2474,65 +2739,129 @@ fn render_agent_settings_section(
         .child(tokens_row)
         .child(field_label("单次任务总超时 (total_timeout_secs)"))
         .child(timeout_row)
-        .child(field_label("写操作与工作区变更审批"))
         .child(
             div()
-                .id("btn-agent-toggle-write-approval")
-                .px_3()
-                .py_2()
-                .rounded_lg()
-                .cursor_pointer()
-                .bg(theme::bg_root())
-                .border_1()
-                .border_color(if budget.require_approval_for_writes {
-                    theme::border_focus()
-                } else {
-                    theme::border_subtle()
-                })
-                .hover(|s| s.bg(theme::bg_hover()))
-                .active(|s| s.bg(theme::bg_active_tab()))
+                .pt_2()
+                .border_t_1()
+                .border_color(theme::border_subtle())
                 .flex()
-                .items_center()
-                .justify_between()
-                .on_click(move |_, _, cx| cb_approval(toggled_approval.clone(), cx))
+                .flex_col()
+                .gap_2()
+                .child(field_label("写操作与工作区变更审批"))
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(theme::text_primary())
-                        .child("执行写入/修改自选股/打开图表等操作前需人工审批"),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if budget.require_approval_for_writes {
-                            theme::accent_text()
+                        .id("btn-agent-toggle-write-approval")
+                        .px_3()
+                        .py_2()
+                        .rounded_lg()
+                        .cursor_pointer()
+                        .bg(theme::bg_root())
+                        .border_1()
+                        .border_color(if budget.require_approval_for_writes {
+                            theme::border_focus()
                         } else {
-                            theme::text_muted()
+                            theme::border_subtle()
                         })
-                        .child(if budget.require_approval_for_writes {
-                            "已开启 · 弹窗确认"
-                        } else {
-                            "自动放行"
-                        }),
+                        .hover(|s| {
+                            s.bg(theme::bg_hover()).border_color(
+                                if budget.require_approval_for_writes {
+                                    theme::border_focus()
+                                } else {
+                                    theme::border_strong()
+                                },
+                            )
+                        })
+                        .active(|s| s.bg(theme::bg_active_tab()))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .on_click(move |_, _, cx| cb_approval(toggled_approval.clone(), cx))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_primary())
+                                .child("执行写入/修改自选股/打开图表等操作前需人工审批"),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if budget.require_approval_for_writes {
+                                    theme::accent_text()
+                                } else {
+                                    theme::text_muted()
+                                })
+                                .child(if budget.require_approval_for_writes {
+                                    "已开启 · 弹窗确认"
+                                } else {
+                                    "自动放行"
+                                }),
+                        ),
                 ),
         );
 
-    let mut skills_rows = div()
+    let mut skills_list = div().flex().flex_col().gap_1();
+    for (sk_idx, sk) in props.skills.iter().enumerate() {
+        skills_list = skills_list.child(
+            div()
+                .px_2p5()
+                .py_2()
+                .rounded_lg()
+                .bg(if sk_idx % 2 == 0 {
+                    theme::bg_root()
+                } else {
+                    theme::bg_surface()
+                })
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_3()
+                .text_xs()
+                .child(
+                    div()
+                        .w(px(136.0))
+                        .flex_shrink_0()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::text_primary())
+                        .truncate()
+                        .child(sk.name.clone()),
+                )
+                .child(
+                    div()
+                        .w(px(164.0))
+                        .flex_shrink_0()
+                        .font_family(theme::mono_font())
+                        .text_color(theme::text_muted())
+                        .truncate()
+                        .child(sk.id.clone()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(180.0))
+                        .text_color(theme::text_secondary())
+                        .child(sk.description.clone()),
+                ),
+        );
+    }
+
+    let skills_rows = div()
+        .p_4()
         .rounded_xl()
         .bg(theme::bg_surface())
         .border_1()
         .border_color(theme::border_subtle())
-        .overflow_hidden()
         .flex()
         .flex_col()
+        .gap_2()
         .child(
             div()
-                .px_3()
-                .py_2()
-                .bg(theme::bg_elevated())
+                .pb_2()
                 .border_b_1()
-                .border_color(theme::border_strong())
+                .border_color(theme::border_subtle())
                 .flex()
                 .items_center()
                 .justify_between()
@@ -2543,58 +2872,13 @@ fn render_agent_settings_section(
                 .child("内置投研方法论 (Skills)")
                 .child(
                     div()
+                        .flex_shrink_0()
                         .font_family(theme::mono_font())
                         .text_color(theme::text_muted())
                         .child(format!("{} 套", props.skills.len())),
                 ),
-        );
-
-    let skill_total = props.skills.len();
-    for (sk_idx, sk) in props.skills.iter().enumerate() {
-        skills_rows = skills_rows.child(
-            div()
-                .px_3()
-                .py_2()
-                .bg(if sk_idx % 2 == 0 {
-                    theme::bg_surface()
-                } else {
-                    theme::bg_root()
-                })
-                .when(sk_idx + 1 < skill_total, |el| {
-                    el.border_b_1().border_color(theme::border_subtle())
-                })
-                .flex()
-                .items_center()
-                .gap_3()
-                .text_xs()
-                .child(
-                    div()
-                        .w(px(140.0))
-                        .flex_shrink_0()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::text_primary())
-                        .truncate()
-                        .child(sk.name.clone()),
-                )
-                .child(
-                    div()
-                        .w(px(156.0))
-                        .flex_shrink_0()
-                        .font_family(theme::mono_font())
-                        .text_color(theme::text_muted())
-                        .truncate()
-                        .child(sk.id.clone()),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_color(theme::text_secondary())
-                        .truncate()
-                        .child(sk.description.clone()),
-                ),
-        );
-    }
+        )
+        .child(skills_list);
 
     content = content
         .child(section_header(
@@ -2630,7 +2914,12 @@ fn policy_chip(
         } else {
             theme::border_subtle()
         })
-        .hover(|s| s.bg(theme::bg_hover()))
+        .when(active, |el| {
+            el.hover(|s| s.bg(theme::accent_bg()).border_color(theme::border_focus()))
+        })
+        .when(!active, |el| {
+            el.hover(|s| s.bg(theme::bg_hover()).border_color(theme::border_strong()))
+        })
         .active(|s| s.bg(theme::bg_active_tab()))
         .text_xs()
         .font_family(theme::mono_font())

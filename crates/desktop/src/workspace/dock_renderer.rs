@@ -20,7 +20,7 @@ use gpui_kit::{
 
 use crate::theme;
 
-use super::panels::WorkspaceTabPanel;
+use super::panels::{TabHeaderMeta, WorkspaceTabPanel};
 
 pub struct FolioDragPreview {
     icon: IconName,
@@ -31,12 +31,13 @@ impl Render for FolioDragPreview {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .id("folio-tab-drag-preview")
-            .h(px(30.0))
-            .px_2p5()
-            .rounded_md()
+            .h(px(32.0))
+            .px_3()
+            .rounded_lg()
             .bg(theme::bg_elevated())
             .border_1()
             .border_color(theme::border_focus())
+            .shadow_md()
             .flex()
             .items_center()
             .gap_1p5()
@@ -217,17 +218,51 @@ impl TabGroupRenderer for FolioTabGroupRenderer {
             .h_full()
             .overflow_x_scroll()
             .flex()
-            .items_stretch();
+            .items_center()
+            .gap_1p5();
 
         for ix in visible {
             let panel = &group.panels()[ix];
             let panel_id = panel.panel_id(cx);
             let active = Some(ix) == displayed_ix;
-            let (icon_name, title) = panel
+            let meta = panel
                 .as_any()
                 .downcast_ref::<Entity<WorkspaceTabPanel>>()
-                .map(|entity| entity.read(cx).tab_header(cx))
-                .unwrap_or_else(|| (IconName::FileText, SharedString::from(panel.panel_name(cx))));
+                .map(|entity| entity.read(cx).tab_meta(cx))
+                .unwrap_or_else(|| TabHeaderMeta::Settings {
+                    title: panel.panel_name(cx).to_string(),
+                });
+            let (drag_icon, drag_title, tooltip_text) = match &meta {
+                TabHeaderMeta::Stock {
+                    symbol,
+                    short_name,
+                    tooltip_text,
+                    ..
+                } => {
+                    let t = match short_name {
+                        Some(name) if !name.is_empty() && name != symbol => {
+                            format!("{symbol} {name}")
+                        }
+                        _ => symbol.clone(),
+                    };
+                    (
+                        IconName::ChartCandlestick,
+                        SharedString::from(t),
+                        tooltip_text.clone(),
+                    )
+                }
+                TabHeaderMeta::Report {
+                    icon,
+                    title,
+                    full_title,
+                    ..
+                } => (*icon, SharedString::from(title.clone()), full_title.clone()),
+                TabHeaderMeta::Settings { title } => (
+                    IconName::Settings,
+                    SharedString::from(title.clone()),
+                    title.clone(),
+                ),
+            };
             let can_close = group.is_panel_closable(panel_id, cx);
             let drag = draggable.then(|| group.drag_panel(ix, cx)).flatten();
 
@@ -236,8 +271,10 @@ impl TabGroupRenderer for FolioTabGroupRenderer {
                 .relative()
                 .flex_shrink_0()
                 .whitespace_nowrap()
-                .h_full()
-                .px_3()
+                .h(px(32.0))
+                .px_2p5()
+                .rounded_lg()
+                .border_1()
                 .cursor_pointer()
                 .flex()
                 .items_center()
@@ -249,23 +286,31 @@ impl TabGroupRenderer for FolioTabGroupRenderer {
                     FontWeight::NORMAL
                 })
                 .bg(if active {
-                    theme::bg_root()
+                    theme::bg_elevated()
                 } else {
                     theme::bg_sidebar()
                 })
-                .border_b_2()
                 .border_color(if active {
-                    theme::accent_primary()
+                    theme::border_focus()
                 } else {
                     theme::bg_sidebar()
                 })
-                .hover(|s| s.bg(theme::bg_hover()))
+                .hover(move |s| {
+                    if active {
+                        s.bg(theme::bg_elevated())
+                            .border_color(theme::border_focus())
+                    } else {
+                        s.bg(theme::bg_hover())
+                            .border_color(theme::border_subtle())
+                    }
+                })
                 .active(|s| s.bg(theme::bg_active_tab()))
                 .text_color(if active {
                     theme::text_primary()
                 } else {
                     theme::text_secondary()
                 })
+                .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
                 .on_click({
                     let group = group.clone();
                     let last_active_ix = self.last_active_ix.clone();
@@ -285,13 +330,13 @@ impl TabGroupRenderer for FolioTabGroupRenderer {
                     )
                 })
                 .when_some(drag, |el, drag| {
-                    let drag_title = title.clone();
+                    let drag_title = drag_title.clone();
                     el.on_drag(drag, move |drag, offset, _, cx| {
                         cx.stop_propagation();
                         drag.set_drag_offset(offset);
-                        drag.set_preview_size(size(px(148.0), px(30.0)));
+                        drag.set_preview_size(size(px(164.0), px(32.0)));
                         cx.new(|_| FolioDragPreview {
-                            icon: icon_name,
+                            icon: drag_icon,
                             title: drag_title.clone(),
                         })
                     })
@@ -306,32 +351,136 @@ impl TabGroupRenderer for FolioTabGroupRenderer {
                             ))
                             .absolute()
                             .inset_0()
+                            .rounded_lg()
                             .drag_over::<DragPanel>(|s, _, _, _| {
-                                s.border_l_2()
-                                    .border_color(theme::accent_primary())
+                                s.border_1()
+                                    .border_color(theme::border_focus())
                                     .bg(theme::accent_bg())
                             })
                             .on_drop(move |drag: &DragPanel, window, cx| {
                                 group_drop.drop_panel(drag.clone(), Some(ix), true, window, cx);
                             }),
                     )
-                })
-                .child(theme::icon_xs(
-                    icon_name,
-                    if active {
-                        theme::accent_text()
-                    } else {
-                        theme::text_muted()
-                    },
-                ))
-                .child(title);
+                });
+
+            match meta {
+                TabHeaderMeta::Stock {
+                    symbol,
+                    short_name,
+                    region_short,
+                    change_pct_text,
+                    change_color,
+                    ..
+                } => {
+                    tab_el = tab_el
+                        .child(
+                            div()
+                                .px_1()
+                                .py(px(1.0))
+                                .rounded_sm()
+                                .bg(if active {
+                                    theme::accent_bg()
+                                } else {
+                                    theme::bg_surface()
+                                })
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if active {
+                                    theme::accent_text()
+                                } else {
+                                    theme::text_muted()
+                                })
+                                .child(region_short),
+                        )
+                        .child(
+                            div()
+                                .font_family(theme::mono_font())
+                                .font_weight(if active {
+                                    FontWeight::BOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if active {
+                                    theme::text_primary()
+                                } else {
+                                    theme::text_secondary()
+                                })
+                                .child(symbol),
+                        )
+                        .when_some(short_name, |el, name| {
+                            el.child(
+                                div()
+                                    .max_w(px(72.0))
+                                    .truncate()
+                                    .text_color(if active {
+                                        theme::text_secondary()
+                                    } else {
+                                        theme::text_muted()
+                                    })
+                                    .child(name),
+                            )
+                        })
+                        .when_some(change_pct_text, |el, pct| {
+                            el.child(
+                                div()
+                                    .font_family(theme::mono_font())
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(change_color)
+                                    .child(pct),
+                            )
+                        });
+                }
+                TabHeaderMeta::Report {
+                    icon,
+                    kind_label,
+                    title,
+                    ..
+                } => {
+                    tab_el = tab_el
+                        .child(theme::icon_xs(
+                            icon,
+                            if active {
+                                theme::accent_text()
+                            } else {
+                                theme::text_muted()
+                            },
+                        ))
+                        .child(
+                            div()
+                                .px_1()
+                                .py(px(1.0))
+                                .rounded_sm()
+                                .bg(theme::bg_surface())
+                                .text_xs()
+                                .text_color(if active {
+                                    theme::accent_text()
+                                } else {
+                                    theme::text_muted()
+                                })
+                                .child(kind_label),
+                        )
+                        .child(div().max_w(px(180.0)).truncate().child(title));
+                }
+                TabHeaderMeta::Settings { title } => {
+                    tab_el = tab_el
+                        .child(theme::icon_xs(
+                            IconName::Settings,
+                            if active {
+                                theme::accent_text()
+                            } else {
+                                theme::text_muted()
+                            },
+                        ))
+                        .child(title);
+                }
+            }
 
             if can_close {
                 let group_close = group.clone();
                 tab_el = tab_el.child(
                     div()
                         .id(("folio-tab-close", (node.as_u64() << 16) ^ (ix as u64)))
-                        .ml_1()
+                        .ml_0p5()
                         .size(px(16.0))
                         .rounded_sm()
                         .cursor_pointer()
@@ -379,8 +528,6 @@ impl TabGroupRenderer for FolioTabGroupRenderer {
             actions_box = actions_box
                 .h_full()
                 .px_1p5()
-                .border_l_1()
-                .border_color(theme::border_subtle())
                 .flex()
                 .items_center()
                 .gap_1();
@@ -467,14 +614,17 @@ impl TabGroupRenderer for FolioTabGroupRenderer {
 
         div()
             .id(("folio-tab-bar", node.as_u64()))
-            .h(px(38.0))
+            .h(px(42.0))
             .w_full()
+            .px_2()
+            .py_1()
             .overflow_hidden()
             .bg(theme::bg_sidebar())
             .border_b_1()
             .border_color(theme::border_subtle())
             .flex()
-            .items_stretch()
+            .items_center()
+            .gap_1p5()
             .child(tab_strip)
             .child(actions_box)
             .into_any_element()

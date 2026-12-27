@@ -1,6 +1,6 @@
 use gpui_kit::{
     App, BorderStyle, Bounds, Corners, Edges, Font, FontFeatures, FontStyle, FontWeight, Hsla,
-    Pixels, Point, ShapedLine, SharedString, Size, TextAlign, TextRun, Window, px, quad,
+    Pixels, Point, ShapedLine, SharedString, Size, TextAlign, TextRun, Window, fill, px, quad,
     transparent_black,
 };
 use rust_decimal::prelude::ToPrimitive;
@@ -594,70 +594,88 @@ pub fn accumulate_zoom_step(accum: &mut f32, delta_y: f32) -> Option<f32> {
     }
 }
 
+fn dashed_segments(start: f32, end: f32, dash: f32, gap: f32) -> Vec<(f32, f32)> {
+    if end <= start {
+        return Vec::new();
+    }
+    let dash = dash.max(1.0);
+    let gap = gap.max(1.0);
+    let step = dash + gap;
+    let mut out = Vec::new();
+    let mut pos = start;
+    while pos < end {
+        let seg_end = (pos + dash).min(end);
+        let seg_len = seg_end - pos;
+        if seg_len > 0.0 {
+            out.push((pos, seg_len));
+        }
+        pos += step;
+    }
+    out
+}
+
 pub fn paint_dashed_h_line(
     x_start: Pixels,
     x_end: Pixels,
     y: Pixels,
-    _dash: Pixels,
-    _gap: Pixels,
+    dash: Pixels,
+    gap: Pixels,
     color: Hsla,
     window: &mut Window,
 ) {
-    if x_end <= x_start {
+    let start = f32::from(x_start);
+    let end = f32::from(x_end);
+    if end <= start {
         return;
     }
-    window.paint_quad(quad(
-        Bounds {
-            origin: Point { x: x_start, y },
-            size: Size {
-                width: x_end - x_start,
-                height: px(1.0),
+    let y_snap = px(f32::from(y).round());
+    for (seg_x, seg_w) in dashed_segments(start, end, f32::from(dash), f32::from(gap)) {
+        window.paint_quad(fill(
+            Bounds {
+                origin: Point {
+                    x: px(seg_x),
+                    y: y_snap,
+                },
+                size: Size {
+                    width: px(seg_w),
+                    height: px(1.0),
+                },
             },
-        },
-        Corners::all(px(0.0)),
-        transparent_black(),
-        Edges {
-            top: px(1.0),
-            right: px(0.0),
-            bottom: px(0.0),
-            left: px(0.0),
-        },
-        color,
-        BorderStyle::Dashed,
-    ));
+            color,
+        ));
+    }
 }
 
 pub fn paint_dashed_v_line(
     x: Pixels,
     y_start: Pixels,
     y_end: Pixels,
-    _dash: Pixels,
-    _gap: Pixels,
+    dash: Pixels,
+    gap: Pixels,
     color: Hsla,
     window: &mut Window,
 ) {
-    if y_end <= y_start {
+    let start = f32::from(y_start);
+    let end = f32::from(y_end);
+    if end <= start {
         return;
     }
-    window.paint_quad(quad(
-        Bounds {
-            origin: Point { x, y: y_start },
-            size: Size {
-                width: px(1.0),
-                height: y_end - y_start,
+    let x_snap = px(f32::from(x).round());
+    for (seg_y, seg_h) in dashed_segments(start, end, f32::from(dash), f32::from(gap)) {
+        window.paint_quad(fill(
+            Bounds {
+                origin: Point {
+                    x: x_snap,
+                    y: px(seg_y),
+                },
+                size: Size {
+                    width: px(1.0),
+                    height: px(seg_h),
+                },
             },
-        },
-        Corners::all(px(0.0)),
-        transparent_black(),
-        Edges {
-            top: px(0.0),
-            right: px(0.0),
-            bottom: px(0.0),
-            left: px(1.0),
-        },
-        color,
-        BorderStyle::Dashed,
-    ));
+            color,
+        ));
+    }
 }
 
 fn make_mono_font(weight: FontWeight) -> Font {
@@ -981,5 +999,17 @@ mod tests {
         assert_eq!(accum, 0.0);
         // 单格大滚轮立即触发
         assert_eq!(accumulate_zoom_step(&mut accum, 18.0), Some(18.0));
+    }
+
+    #[test]
+    fn dashed_segments_splits_and_clamps_bounds() {
+        assert!(dashed_segments(10.0, 10.0, 4.0, 3.0).is_empty());
+        assert!(dashed_segments(20.0, 10.0, 4.0, 3.0).is_empty());
+
+        let segs = dashed_segments(0.0, 15.0, 4.0, 3.0);
+        assert_eq!(segs, vec![(0.0, 4.0), (7.0, 4.0), (14.0, 1.0)]);
+
+        let clamped = dashed_segments(0.0, 5.0, 0.0, 0.0);
+        assert_eq!(clamped, vec![(0.0, 1.0), (2.0, 1.0), (4.0, 1.0)]);
     }
 }
